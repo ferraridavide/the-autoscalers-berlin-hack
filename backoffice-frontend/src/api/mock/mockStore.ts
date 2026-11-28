@@ -402,11 +402,34 @@ function createInitialSnapshot(): MockStoreSnapshot {
     updated_at: isoOffsetHours(-26),
   }
 
+  const audDone = buildAuditFromFixture(fixtureSubmitted, {
+    auditId: 'aud_klein_done_004',
+    threadId: 'thr_klein_done_004',
+    phone: '+4915100004004',
+    deadlineHours: -12,
+    agentState: 'completed',
+    statusDetail: 'Approved by planner for PV installation.',
+    online: false,
+    status: 'approved',
+  })
+  audDone.address = 'Schönhauser Allee 118, 10437 Berlin'
+  audDone.homeowner_name = 'Frau Klein'
+  audDone.is_overdue = false
+  audDone.flags = []
+  audDone.mismatch = { score: 0.5, reasons: [], suggestion: 'approve' }
+  audDone.decision = {
+    by: 'Planner (Berlin Office)',
+    at: isoOffsetHours(-2),
+    choice: 'approve',
+    note: 'All photos and meter cabinet verified.',
+  }
+
   return {
     audits: {
       [audInProgress.audit_id]: audInProgress,
       [audSubmitted.audit_id]: audSubmitted,
       [audOverdue.audit_id]: audOverdue,
+      [audDone.audit_id]: audDone,
     },
     media: {
       med_ref_meter_cabinet: {

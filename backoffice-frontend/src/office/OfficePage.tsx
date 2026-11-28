@@ -1,20 +1,50 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertTriangle,
-  CheckCircle2,
-  PhoneCall,
-  Car,
-  RotateCcw,
-  ExternalLink,
   Camera,
+  Car,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ClipboardList,
+  Code2,
+  ExternalLink,
+  Flag as FlagIcon,
   Mic,
+  PhoneCall,
+  RefreshCw,
+  RotateCcw,
+  Search,
 } from 'lucide-react'
-import { fixtureSubmitted } from '../lib/fixtures'
-import type { FilledItem, ItemStatus } from '../types'
-import { HouseTourPanel } from './scene3d/HouseTourPanel'
+import { createPlatformClient } from '../api'
+import type {
+  AuditDetail,
+  AuditStatus,
+  AuditSummary,
+  ChatAttachment,
+  DecisionRequest,
+  ItemStatus,
+  PhotoCheck,
+  PointCheck,
+} from '../api/contracts'
+import { JsonModal } from './JsonModal'
 
-const STATUS_BADGE: Record<ItemStatus, string> = {
+type SidebarTab = 'in_progress' | 'done'
+
+const DONE_STATUSES = new Set<AuditStatus>(['approved', 'call', 'visit'])
+
+const AUDIT_STATUS_BADGE: Record<AuditStatus, string> = {
+  pending_contact: 'bg-slate-100 text-slate-700',
+  in_progress: 'bg-sky-100 text-sky-800',
+  submitted: 'bg-amber-100 text-amber-800',
+  more_requested: 'bg-orange-100 text-orange-800',
+  approved: 'bg-emerald-100 text-emerald-800',
+  call: 'bg-indigo-100 text-indigo-800',
+  visit: 'bg-rose-100 text-rose-800',
+}
+
+const ITEM_STATUS_BADGE: Record<ItemStatus, string> = {
   complete: 'bg-emerald-100 text-emerald-800',
   needs_more: 'bg-amber-100 text-amber-800',
   conflict: 'bg-rose-100 text-rose-800',
@@ -23,273 +53,744 @@ const STATUS_BADGE: Record<ItemStatus, string> = {
   hidden: 'bg-slate-100 text-slate-400',
 }
 
+function formatStatusLabel(status: string): string {
+  return status.replace(/_/g, ' ')
+}
+
+function formatItemValue(value: unknown, displayValue?: string | null): string {
+  if (displayValue) return displayValue
+  if (value === null || value === undefined || value === '') return '—'
+  if (Array.isArray(value)) return value.length > 0 ? value.join(', ') : '—'
+  return String(value)
+}
+
+function resolveAuditDisplayStatus(status: AuditStatus, isOverdue: boolean): {
+  label: string
+  badgeClass: string
+} {
+  if (isOverdue && !DONE_STATUSES.has(status)) {
+    return { label: 'overdue', badgeClass: 'bg-rose-100 text-rose-800' }
+  }
+  return { label: formatStatusLabel(status), badgeClass: AUDIT_STATUS_BADGE[status] }
+}
+
+function resolvePhotoSrc(
+  file: string,
+  attachmentsByCaption: Map<string, ChatAttachment>
+): string {
+  const matched = attachmentsByCaption.get(file)
+  return matched?.thumbnail_url ?? matched?.url ?? `/fixtures/${file}`
+}
+
 export function OfficePage() {
-  const check = fixtureSubmitted
+  const client = useMemo(() => createPlatformClient(), [])
 
-  const allItems = useMemo(() => {
-    const list: Array<{ pointId: string; pointTitle: string; item: FilledItem }> = []
-    for (const [pointId, point] of Object.entries(check.points)) {
-      for (const item of Object.values(point.items)) {
-        list.push({ pointId, pointTitle: point.title || pointId, item })
-      }
+  const [audits, setAudits] = useState<AuditSummary[]>([])
+  const [loadingList, setLoadingList] = useState(true)
+  const [openGroups, setOpenGroups] = useState<Record<SidebarTab, boolean>>({
+    in_progress: true,
+    done: true,
+  })
+  const [search, setSearch] = useState('')
+
+  const [selectedAuditId, setSelectedAuditId] = useState<string | null>(null)
+  const [selectedAudit, setSelectedAudit] = useState<AuditDetail | null>(null)
+  const [loadingDetail, setLoadingDetail] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [jsonModalOpen, setJsonModalOpen] = useState(false)
+
+  const loadAudits = useCallback(async () => {
+    setLoadingList(true)
+    setErrorMsg(null)
+    try {
+      const res = await client.listAudits({ status: 'all', sort: 'updated_desc' })
+      setAudits(res.items)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load site visits')
+    } finally {
+      setLoadingList(false)
     }
-    return list
-  }, [check])
+  }, [client])
 
-  const [selectedItemId, setSelectedItemId] = useState<string>(allItems[0]?.item.item_id ?? '')
-  const selectedEntry = allItems.find((e) => e.item.item_id === selectedItemId) ?? allItems[0]
-
-  const allPhotos = useMemo(
-    () =>
-      Object.values(check.points).flatMap((p) =>
-        p.photo_checks.map((pc) => ({ pointTitle: p.title || p.point_id, photo: pc }))
-      ),
-    [check]
+  const loadAuditDetail = useCallback(
+    async (auditId: string) => {
+      setLoadingDetail(true)
+      setErrorMsg(null)
+      try {
+        const detail = await client.getAudit(auditId)
+        setSelectedAudit(detail)
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load visit details')
+      } finally {
+        setLoadingDetail(false)
+      }
+    },
+    [client]
   )
 
+  useEffect(() => {
+    void loadAudits()
+  }, [loadAudits])
+
+  useEffect(() => {
+    if (!selectedAuditId) {
+      setSelectedAudit(null)
+      return
+    }
+    void loadAuditDetail(selectedAuditId)
+  }, [selectedAuditId, loadAuditDetail])
+
+  useEffect(() => {
+    return client.subscribe(() => {
+      void loadAudits()
+      if (selectedAuditId) {
+        void loadAuditDetail(selectedAuditId)
+      }
+    })
+  }, [client, loadAudits, loadAuditDetail, selectedAuditId])
+
+  const groupedAudits = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const inProgress: AuditSummary[] = []
+    const done: AuditSummary[] = []
+
+    for (const a of audits) {
+      if (q) {
+        const matches =
+          a.address.toLowerCase().includes(q) ||
+          (a.homeowner_name ?? '').toLowerCase().includes(q) ||
+          a.homeowner_phone.toLowerCase().includes(q)
+        if (!matches) continue
+      }
+      if (DONE_STATUSES.has(a.status)) done.push(a)
+      else inProgress.push(a)
+    }
+
+    return [
+      { key: 'in_progress' as const, label: 'In Progress', items: inProgress },
+      { key: 'done' as const, label: 'Done', items: done },
+    ]
+  }, [audits, search])
+
+  const orderedPoints = useMemo<PointCheck[]>(() => {
+    if (!selectedAudit) return []
+    const { ordered_point_ids, points } = selectedAudit.checklist
+    const seen = new Set<string>()
+    const list: PointCheck[] = []
+    for (const id of ordered_point_ids) {
+      if (points[id]) {
+        seen.add(id)
+        list.push(points[id])
+      }
+    }
+    for (const [id, pt] of Object.entries(points)) {
+      if (!seen.has(id)) list.push(pt)
+    }
+    return list
+  }, [selectedAudit])
+
+  const attachmentsByCaption = useMemo(() => {
+    const map = new Map<string, ChatAttachment>()
+    if (!selectedAudit) return map
+    for (const msg of selectedAudit.messages) {
+      for (const att of msg.attachments) {
+        if (att.kind === 'image' && att.caption) {
+          map.set(att.caption, att)
+        }
+      }
+    }
+    return map
+  }, [selectedAudit])
+
+  async function handleDecision(choice: DecisionRequest['choice']) {
+    if (!selectedAudit) return
+    setActionBusy(true)
+    setErrorMsg(null)
+    try {
+      const updated = await client.submitDecision(selectedAudit.audit_id, {
+        by: 'Planner',
+        choice,
+      })
+      setSelectedAudit(updated)
+      await loadAudits()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to submit decision')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function handleRequestMore() {
+    if (!selectedAudit) return
+    const pointIds = orderedPoints
+      .filter((p) => p.verdict !== 'complete')
+      .map((p) => p.point_id)
+    setActionBusy(true)
+    setErrorMsg(null)
+    try {
+      const updated = await client.requestMore(selectedAudit.audit_id, {
+        by: 'Planner',
+        point_ids: pointIds.length > 0 ? pointIds : [orderedPoints[0]?.point_id ?? 'pv_meter_cabinet'],
+        note: 'Please provide the missing or clearer details requested.',
+      })
+      setSelectedAudit(updated)
+      await loadAudits()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to request more information')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   return (
-    <div className="min-h-screen bg-slate-50">
-      {/* Top nav */}
-      <header className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between">
-        <div className="flex items-center gap-6">
-          <span className="font-bold text-slate-900">Remote Site Check · Back Office</span>
-          <nav className="flex items-center gap-4 text-sm">
-            <Link to="/office" className="font-semibold text-emerald-700">
-              Queue &amp; Review
-            </Link>
-            <Link to="/office/3d" className="text-slate-600 hover:text-slate-900">
-              3D House Tour
-            </Link>
-            <Link to="/office/eval" className="text-slate-600 hover:text-slate-900">
-              Eval Tab
-            </Link>
-            <Link
-              to="/home/demo-token-becker"
-              className="text-slate-600 hover:text-slate-900"
-            >
-              Homeowner App Preview
-            </Link>
-          </nav>
+    <div className="flex h-screen flex-col bg-slate-50 text-slate-900">
+      {/* Header */}
+      <header className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
+        <div className="flex items-center gap-3">
+          <h1 className="text-lg font-bold tracking-tight text-slate-900">Site Visit Dashboard</h1>
+          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+            {client.mode === 'mock' ? 'Mock Data' : 'Live API'}
+          </span>
         </div>
-        <span className="text-xs rounded-full bg-slate-100 px-3 py-1 text-slate-600">
-          Phase 0 Fixture
-        </span>
+        <button
+          type="button"
+          onClick={() => {
+            void loadAudits()
+            if (selectedAuditId) void loadAuditDetail(selectedAuditId)
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
       </header>
 
-      <main className="max-w-7xl mx-auto p-6 space-y-6">
-        {/* Queue summary + Mismatch & Manual Decision banner */}
-        <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase text-slate-500">Submitted Check</span>
-              <span className="text-xs font-semibold rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5">
-                {check.status}
-              </span>
-            </div>
-            <h1 className="text-lg font-bold text-slate-900">{check.address}</h1>
-            <p className="text-sm text-slate-600">
-              {check.homeowner_name} · {check.completed_points}/{check.total_points} points complete
-            </p>
-          </div>
-
-          <div className="lg:col-span-2 rounded-2xl bg-white border border-rose-200 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5 text-rose-600" />
-                <span className="font-semibold text-slate-900">
-                  Mismatch score: {check.mismatch.score.toFixed(1)}
-                </span>
-                <span className="text-xs font-semibold uppercase rounded-full bg-rose-100 text-rose-800 px-2.5 py-0.5">
-                  Suggested: {check.mismatch.suggestion}
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 text-white px-3 py-1.5 text-xs font-semibold hover:bg-emerald-700">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Approve
-                </button>
-                <button className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 text-white px-3 py-1.5 text-xs font-semibold hover:bg-amber-700">
-                  <PhoneCall className="w-3.5 h-3.5" /> Approve after call
-                </button>
-                <button className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 text-white px-3 py-1.5 text-xs font-semibold hover:bg-rose-700">
-                  <Car className="w-3.5 h-3.5" /> Physical visit needed
-                </button>
-                <button className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50">
-                  <RotateCcw className="w-3.5 h-3.5" /> Ask homeowner for more
-                </button>
-              </div>
-            </div>
-            <ul className="text-xs text-slate-700 space-y-1">
-              {check.mismatch.reasons.map((r, idx) => (
-                <li key={idx} className="flex items-center justify-between">
-                  <span>• {r.text}</span>
-                  <span className="font-mono text-rose-700">+{r.weight.toFixed(1)}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </section>
-
-        {/* Flags row */}
-        <section className="space-y-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Domain Flags ({check.flags.length})
-          </h2>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {check.flags.map((flag) => (
-              <div
-                key={flag.flag_id}
-                className={`rounded-xl border p-3.5 text-sm space-y-1.5 ${
-                  flag.level === 'high'
-                    ? 'bg-rose-50 border-rose-200'
-                    : 'bg-amber-50 border-amber-200'
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs font-semibold uppercase">
-                  <span className={flag.level === 'high' ? 'text-rose-700' : 'text-amber-700'}>
-                    {flag.level} {flag.needs_site_visit ? '· Site visit required' : ''}
-                  </span>
-                  {flag.guidance_url && (
-                    <a
-                      href={flag.guidance_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-slate-700 hover:underline normal-case"
-                    >
-                      Guidance <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
-                </div>
-                <p className="text-slate-900">{flag.text}</p>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* 3D House Tour (Gaussian Splatting) */}
-        <section>
-          <HouseTourPanel auditId={check.check_id ?? 'demo-audit-becker'} compact />
-        </section>
-
-        {/* 3-column detail: Left photo slots · Middle checklist · Right evidence pane */}
-        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Photo slots */}
-          <div className="lg:col-span-3 rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Photo Slots ({allPhotos.length})
-            </h2>
-            <div className="space-y-2.5">
-              {allPhotos.map(({ pointTitle, photo }) => (
-                <div
-                  key={photo.file}
-                  className="rounded-xl border border-slate-200 p-3 text-xs space-y-1.5 bg-slate-50"
-                >
-                  <div className="flex items-center justify-between font-medium text-slate-900">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Camera className="w-3.5 h-3.5 text-slate-500" />
-                      {pointTitle}
-                    </span>
-                    <span className="text-emerald-700">{Math.round(photo.slot_confidence * 100)}%</span>
-                  </div>
-                  <p className="font-mono text-slate-600">{photo.file}</p>
-                  <div className="flex flex-wrap gap-1">
-                    {photo.observations.map((obs) => (
-                      <span
-                        key={`${obs.key}-${String(obs.value)}`}
-                        className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-700"
-                      >
-                        {obs.key}: {String(obs.value)}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
+      {/* Main Split View */}
+      <div className="flex min-h-0 flex-1">
+        {/* Sidebar */}
+        <aside className="flex w-80 shrink-0 flex-col border-r border-slate-200 bg-white">
+          <div className="border-b border-slate-200 p-3.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-slate-400" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search address or homeowner..."
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-none"
+              />
             </div>
           </div>
 
-          {/* Checklist */}
-          <div className="lg:col-span-5 rounded-2xl bg-white border border-slate-200 p-4 space-y-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Checklist Items ({allItems.length})
-            </h2>
-            <div className="divide-y divide-slate-100">
-              {allItems.map(({ pointTitle, item }) => {
-                const isSelected = selectedEntry?.item.item_id === item.item_id
+          <div className="flex-1 overflow-y-auto">
+            {loadingList && audits.length === 0 ? (
+              <p className="p-4 text-xs text-slate-500">Loading visits...</p>
+            ) : (
+              groupedAudits.map((group) => {
+                const isOpen = openGroups[group.key]
                 return (
-                  <button
-                    key={item.item_id}
-                    type="button"
-                    onClick={() => setSelectedItemId(item.item_id)}
-                    className={`w-full text-left p-3 rounded-xl transition-colors ${
-                      isSelected ? 'bg-emerald-50 ring-1 ring-emerald-300' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs text-slate-500">{pointTitle}</span>
-                      <span
-                        className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${STATUS_BADGE[item.status]}`}
-                      >
-                        {item.status}
+                  <div key={group.key} className="border-b border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                      }
+                      className="flex w-full items-center justify-between bg-slate-50 px-3.5 py-2 text-left text-xs font-semibold uppercase tracking-wide text-slate-600 hover:bg-slate-100"
+                    >
+                      <span>
+                        {group.label} ({group.items.length})
                       </span>
-                    </div>
-                    <p className="text-sm font-semibold text-slate-900 mt-0.5">{item.title}</p>
-                    <p className="text-sm text-slate-700 mt-0.5">
-                      {item.display_value ?? (item.value ? String(item.value) : '—')}
-                    </p>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
+                      {isOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+                      )}
+                    </button>
 
-          {/* Evidence pane */}
-          <div className="lg:col-span-4 rounded-2xl bg-white border border-slate-200 p-4 space-y-3">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-              Evidence &amp; Provenance
-            </h2>
-            {selectedEntry ? (
-              <div className="space-y-3 text-sm">
-                <div>
-                  <p className="font-semibold text-slate-900">{selectedEntry.item.title}</p>
-                  <p className="text-xs text-slate-500">
-                    Confidence: {Math.round(selectedEntry.item.confidence * 100)}% · Source:{' '}
-                    {selectedEntry.item.source}
-                  </p>
-                </div>
-                {selectedEntry.item.note && (
-                  <p className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900">
-                    {selectedEntry.item.note}
-                  </p>
-                )}
-                <div className="space-y-2">
-                  {selectedEntry.item.evidence.length === 0 ? (
-                    <p className="text-xs text-slate-500">No homeowner evidence recorded yet.</p>
-                  ) : (
-                    selectedEntry.item.evidence.map((ev, idx) => (
-                      <div
-                        key={idx}
-                        className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1 text-xs"
-                      >
-                        <div className="flex items-center gap-1.5 font-semibold uppercase text-slate-600">
-                          {ev.type === 'voice' ? (
-                            <Mic className="w-3.5 h-3.5" />
-                          ) : (
-                            <Camera className="w-3.5 h-3.5" />
-                          )}
-                          <span>{ev.type}</span>
-                          {ev.file && <span className="font-mono normal-case">· {ev.file}</span>}
-                        </div>
-                        {ev.quote && (
-                          <blockquote className="text-slate-800 italic">“{ev.quote}”</blockquote>
+                    {isOpen && (
+                      <div className="divide-y divide-slate-100">
+                        {group.items.length === 0 ? (
+                          <p className="px-3.5 py-3 text-xs text-slate-400">No visits</p>
+                        ) : (
+                          group.items.map((audit) => {
+                            const isSelected = audit.audit_id === selectedAuditId
+                            const flagCount =
+                              audit.flags_summary.high +
+                              audit.flags_summary.medium +
+                              audit.flags_summary.low
+                            const displayStatus = resolveAuditDisplayStatus(
+                              audit.status,
+                              audit.is_overdue
+                            )
+                            return (
+                              <button
+                                key={audit.audit_id}
+                                type="button"
+                                onClick={() => setSelectedAuditId(audit.audit_id)}
+                                className={`w-full space-y-1.5 p-3.5 text-left transition-colors ${
+                                  isSelected
+                                    ? 'bg-emerald-50/80 ring-1 ring-inset ring-emerald-300'
+                                    : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <p className="truncate text-sm font-semibold text-slate-900">
+                                    {audit.address}
+                                  </p>
+                                  <span
+                                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${displayStatus.badgeClass}`}
+                                  >
+                                    {displayStatus.label}
+                                  </span>
+                                </div>
+
+                                <p className="truncate text-xs text-slate-500">
+                                  {audit.homeowner_name || audit.homeowner_phone}
+                                </p>
+
+                                <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-slate-600">
+                                  <span>
+                                    {audit.checklist_summary.completed_points}/
+                                    {audit.checklist_summary.total_points} pts
+                                  </span>
+                                  {flagCount > 0 && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="font-semibold text-rose-700">
+                                        {flagCount} flags
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </button>
+                            )
+                          })
                         )}
                       </div>
-                    ))
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </aside>
+
+        {/* Main Content */}
+        <main className="flex-1 overflow-y-auto p-6">
+          {errorMsg && (
+            <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+              {errorMsg}
+            </div>
+          )}
+
+          {!selectedAuditId ? (
+            <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
+              <ClipboardList className="mb-3 h-10 w-10 text-slate-300" />
+              <p className="text-sm font-medium text-slate-600">select an visit to view data</p>
+            </div>
+          ) : loadingDetail && !selectedAudit ? (
+            <div className="flex h-full min-h-[320px] items-center justify-center text-sm text-slate-500">
+              Loading visit data...
+            </div>
+          ) : selectedAudit ? (
+            <div className="mx-auto max-w-6xl space-y-6">
+              {/* Visit Overview & Decision */}
+              <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                <div className="space-y-2 rounded-2xl border border-slate-200 bg-white p-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Site Visit
+                    </span>
+                    {(() => {
+                      const displayStatus = resolveAuditDisplayStatus(
+                        selectedAudit.status,
+                        selectedAudit.is_overdue
+                      )
+                      return (
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase ${displayStatus.badgeClass}`}
+                        >
+                          {displayStatus.label}
+                        </span>
+                      )
+                    })()}
+                  </div>
+                  <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
+                  <p className="text-sm text-slate-600">
+                    {selectedAudit.homeowner_name || 'Homeowner'} · {selectedAudit.homeowner_phone}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {selectedAudit.checklist.completed_points}/{selectedAudit.checklist.total_points} checklist
+                    points complete
+                  </p>
+                  {selectedAudit.installer_note && (
+                    <p className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">
+                      Note: {selectedAudit.installer_note}
+                    </p>
                   )}
                 </div>
+
+                <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle
+                        className={`h-5 w-5 ${
+                          selectedAudit.mismatch.score >= 3 ? 'text-rose-600' : 'text-amber-500'
+                        }`}
+                      />
+                      <span className="font-semibold text-slate-900">
+                        Mismatch Score: {selectedAudit.mismatch.score.toFixed(1)}
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold uppercase text-slate-700">
+                        Suggested: {selectedAudit.mismatch.suggestion}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleDecision('approve')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleDecision('call')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        <PhoneCall className="h-3.5 w-3.5" /> Call
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleDecision('visit')}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        <Car className="h-3.5 w-3.5" /> Visit Needed
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleRequestMore()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> Request More
+                      </button>
+                    </div>
+                  </div>
+
+                  {selectedAudit.mismatch.reasons.length > 0 ? (
+                    <ul className="space-y-1 text-xs text-slate-700">
+                      {selectedAudit.mismatch.reasons.map((r, idx) => (
+                        <li key={idx} className="flex items-center justify-between gap-4">
+                          <span>• {r.text}</span>
+                          <span className="font-mono text-rose-700">+{r.weight.toFixed(1)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-xs text-slate-500">No mismatch reasons recorded.</p>
+                  )}
+
+                  {selectedAudit.decision && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+                      Decision: <strong className="uppercase">{selectedAudit.decision.choice}</strong> by{' '}
+                      {selectedAudit.decision.by}
+                      {selectedAudit.decision.note ? ` — ${selectedAudit.decision.note}` : ''}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Flags */}
+              <section className="space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <FlagIcon className="h-4 w-4 text-slate-500" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Flags ({selectedAudit.flags.length})
+                  </h3>
+                </div>
+                {selectedAudit.flags.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
+                    No flags raised for this visit.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                    {selectedAudit.flags.map((flag) => (
+                      <div
+                        key={flag.flag_id}
+                        className={`space-y-1.5 rounded-xl border p-4 text-sm ${
+                          flag.level === 'high'
+                            ? 'border-rose-200 bg-rose-50'
+                            : flag.level === 'medium'
+                              ? 'border-amber-200 bg-amber-50'
+                              : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs font-semibold uppercase">
+                          <span
+                            className={
+                              flag.level === 'high'
+                                ? 'text-rose-700'
+                                : flag.level === 'medium'
+                                  ? 'text-amber-700'
+                                  : 'text-slate-600'
+                            }
+                          >
+                            {flag.level}
+                            {flag.needs_site_visit ? ' · Site visit required' : ''}
+                          </span>
+                          {flag.guidance_url && (
+                            <a
+                              href={flag.guidance_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 normal-case text-slate-700 hover:underline"
+                            >
+                              Guidance <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                        <p className="text-sm text-slate-900">{flag.text}</p>
+                        {flag.item_ids.length > 0 && (
+                          <p className="font-mono text-[11px] text-slate-500">
+                            Items: {flag.item_ids.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Checklist Items */}
+              <section className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <ClipboardList className="h-4 w-4 text-slate-500" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Checklist Items ({orderedPoints.length} points)
+                  </h3>
+                </div>
+
+                {orderedPoints.length === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
+                    No checklist items recorded yet.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {orderedPoints.map((point) => {
+                      const items = Object.values(point.items)
+                      return (
+                        <div
+                          key={point.point_id}
+                          className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2.5">
+                            <div className="flex items-center gap-2">
+                              <span className="text-sm font-bold text-slate-900">
+                                {point.title || point.point_id}
+                              </span>
+                              <span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-[11px] font-semibold uppercase text-slate-700">
+                                {formatStatusLabel(point.verdict)}
+                              </span>
+                            </div>
+                            <span className="text-xs text-slate-500">
+                              {items.length} items · {point.attempts} attempts
+                            </span>
+                          </div>
+
+                          {point.conflicts.length > 0 && (
+                            <div className="border-b border-rose-100 bg-rose-50 px-4 py-2 text-xs text-rose-800">
+                              {point.conflicts.join(' · ')}
+                            </div>
+                          )}
+
+                          <div className="divide-y divide-slate-100">
+                            {items.map((item) => {
+                              const photoFiles = Array.from(
+                                new Set([
+                                  ...item.evidence
+                                    .filter((ev) => ev.type === 'photo' && ev.file)
+                                    .map((ev) => ev.file as string),
+                                  ...(Array.isArray(item.value)
+                                    ? item.value.filter(
+                                        (v): v is string =>
+                                          typeof v === 'string' && /\.(jpe?g|png|webp|gif|svg)$/i.test(v)
+                                      )
+                                    : []),
+                                ])
+                              )
+                              const matchedChecks = new Map<string, PhotoCheck>(
+                                point.photo_checks.map((pc) => [pc.file, pc])
+                              )
+                              return (
+                                <div key={item.item_id} className="space-y-2 px-4 py-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-sm font-semibold text-slate-900">
+                                      {item.title}
+                                    </span>
+                                    <span
+                                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${ITEM_STATUS_BADGE[item.status]}`}
+                                    >
+                                      {formatStatusLabel(item.status)}
+                                    </span>
+                                  </div>
+
+                                  <p className="text-sm text-slate-700">
+                                    {formatItemValue(item.value, item.display_value)}
+                                  </p>
+
+                                  {photoFiles.length > 0 && (
+                                    <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-3">
+                                      {photoFiles.map((file) => {
+                                        const pc = matchedChecks.get(file)
+                                        return (
+                                          <div
+                                            key={file}
+                                            className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
+                                          >
+                                            <div className="aspect-video bg-slate-100">
+                                              <img
+                                                src={resolvePhotoSrc(file, attachmentsByCaption)}
+                                                alt={file}
+                                                className="h-full w-full object-cover"
+                                                onError={(e) => {
+                                                  e.currentTarget.style.display = 'none'
+                                                }}
+                                              />
+                                            </div>
+                                            <div className="space-y-1 p-2.5 text-xs">
+                                              <p className="truncate font-mono text-[11px] text-slate-600">
+                                                {file}
+                                              </p>
+                                              {pc?.what_is_wrong && (
+                                                <p className="text-amber-800">{pc.what_is_wrong}</p>
+                                              )}
+                                              {pc && pc.observations.length > 0 && (
+                                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                                  {pc.observations.map((obs) => (
+                                                    <span
+                                                      key={`${obs.key}-${String(obs.value)}`}
+                                                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] text-slate-700"
+                                                    >
+                                                      {obs.key}: {String(obs.value)}
+                                                    </span>
+                                                  ))}
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+                                        )
+                                      })}
+                                    </div>
+                                  )}
+
+                                  {item.note && (
+                                    <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                                      {item.note}
+                                    </p>
+                                  )}
+
+                                  {item.evidence.length > 0 && (
+                                    <div className="flex flex-wrap gap-2 pt-1">
+                                      {item.evidence.map((ev, idx) => (
+                                        <span
+                                          key={idx}
+                                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700"
+                                        >
+                                          {ev.type === 'voice' ? (
+                                            <Mic className="h-3 w-3 text-slate-500" />
+                                          ) : (
+                                            <Camera className="h-3 w-3 text-slate-500" />
+                                          )}
+                                          <span className="font-semibold uppercase text-slate-500">
+                                            {ev.type}
+                                          </span>
+                                          {ev.file && <span className="font-mono">{ev.file}</span>}
+                                          {ev.quote && <span className="italic">“{ev.quote}”</span>}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Property & Roof Intelligence (if available) */}
+              {selectedAudit.property_metadata?.roof && (
+                <section className="rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-600">
+                  <p className="mb-1.5 font-semibold uppercase tracking-wide text-slate-500">
+                    Property &amp; Roof Intelligence
+                  </p>
+                  <div className="flex flex-wrap gap-4">
+                    {selectedAudit.property_metadata.roof.true_roof_area_m2 != null && (
+                      <span>
+                        Roof area: <strong>{selectedAudit.property_metadata.roof.true_roof_area_m2} m²</strong>
+                      </span>
+                    )}
+                    {selectedAudit.property_metadata.roof.roof_pitch_deg != null && (
+                      <span>
+                        Pitch: <strong>{selectedAudit.property_metadata.roof.roof_pitch_deg}°</strong>
+                      </span>
+                    )}
+                    {selectedAudit.property_metadata.roof.estimated_pv_capacity_kwp != null && (
+                      <span>
+                        Est. PV:{' '}
+                        <strong>
+                          {selectedAudit.property_metadata.roof.estimated_pv_capacity_kwp} kWp
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* Bottom View JSON button */}
+              <div className="flex justify-end border-t border-slate-200 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setJsonModalOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  <Code2 className="h-4 w-4" />
+                  View JSON
+                </button>
               </div>
-            ) : null}
-          </div>
-        </section>
-      </main>
+            </div>
+          ) : null}
+        </main>
+      </div>
+
+      {/* Footer */}
+      <footer className="flex shrink-0 items-center justify-between border-t border-slate-200 bg-white px-6 py-2.5 text-xs text-slate-500">
+        <span>Site Visit Dashboard</span>
+        <div className="flex items-center gap-4">
+          <Link to="/office/eval" className="font-medium text-slate-600 hover:text-slate-900">
+            Eval Tab
+          </Link>
+          <Link
+            to="/home/demo-token-becker"
+            className="font-medium text-slate-600 hover:text-slate-900"
+          >
+            Homeowner App
+          </Link>
+        </div>
+      </footer>
+
+      {jsonModalOpen && selectedAudit && (
+        <JsonModal audit={selectedAudit} onClose={() => setJsonModalOpen(false)} />
+      )}
     </div>
   )
 }

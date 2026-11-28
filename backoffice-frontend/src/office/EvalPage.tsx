@@ -18,28 +18,21 @@ export function EvalPage() {
   ]
 
   return (
-    <div className="min-h-screen bg-slate-50">
-      <header className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between">
-        <div className="flex items-center gap-6">
-          <span className="font-bold text-slate-900">Remote Site Check · Evaluation</span>
-          <nav className="flex items-center gap-4 text-sm">
-            <Link to="/office" className="text-slate-600 hover:text-slate-900">
-              Queue &amp; Review
-            </Link>
-            <Link to="/office/eval" className="font-semibold text-emerald-700">
-              Eval Tab
-            </Link>
-            <Link to="/home/demo-token-becker" className="text-slate-600 hover:text-slate-900">
-              Homeowner App Preview
-            </Link>
-          </nav>
+    <div className="flex min-h-screen flex-col bg-slate-50">
+      <header className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
+        <div className="flex items-center gap-3">
+          <Link to="/office" className="text-lg font-bold tracking-tight text-slate-900 hover:text-slate-700">
+            Site Visit Dashboard
+          </Link>
+          <span className="text-xs font-medium text-slate-400">/</span>
+          <span className="text-sm font-semibold text-slate-700">Evaluation</span>
         </div>
-        <span className="text-xs rounded-full bg-slate-100 px-3 py-1 text-slate-600">
+        <span className="rounded-full bg-slate-100 px-3 py-1 text-xs text-slate-600">
           {data.is_fixture ? 'Phase 0 Fixture' : `Updated ${data.generated_at}`}
         </span>
       </header>
 
-      <main className="max-w-7xl mx-auto p-6 space-y-6">
+      <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 p-6">
         {/* KPI grid */}
         <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           {kpis.map((kpi) => (
@@ -131,6 +124,24 @@ export function EvalPage() {
           </div>
         </section>
       </main>
+
+      <footer className="flex items-center justify-between border-t border-slate-200 bg-white px-6 py-2.5 text-xs text-slate-500">
+        <span>Site Visit Dashboard</span>
+        <div className="flex items-center gap-4">
+          <Link to="/office" className="font-medium text-slate-600 hover:text-slate-900">
+            Dashboard
+          </Link>
+          <Link to="/office/eval" className="font-semibold text-slate-900">
+            Eval Tab
+          </Link>
+          <Link
+            to="/home/demo-token-becker"
+            className="font-medium text-slate-600 hover:text-slate-900"
+          >
+            Homeowner App
+          </Link>
+        </div>
+      </footer>
     </div>
   )
 }

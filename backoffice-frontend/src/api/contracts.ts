@@ -58,7 +58,13 @@ export function normalizePhoneNumber(phone: string): string {
 // ---------------------------------------------------------------------------
 
 export type AttachmentKind = 'image' | 'audio' | 'document'
-export type AttachmentRole = 'homeowner_photo' | 'reference_example' | 'annotated_retake'
+export type AttachmentRole =
+  | 'homeowner_photo'
+  | 'homeowner_voice'
+  | 'agent_voice'
+  | 'reference_example'
+  | 'annotated_retake'
+export type TranscriptionStatus = 'pending' | 'processing' | 'completed' | 'failed'
 export type SenderRole = 'homeowner' | 'agent' | 'installer'
 export type MessageDeliveryStatus =
   | 'sending'
@@ -346,6 +352,24 @@ export interface MismatchSummary {
   suggestion: DecisionSuggestion
 }
 
+export interface PropertyMetadata {
+  status: 'pending' | 'ready' | 'partial' | 'failed'
+  roof?: {
+    flat_footprint_m2?: number | null
+    roof_pitch_deg?: number | null
+    true_roof_area_m2?: number | null
+    usable_pv_area_m2?: number | null
+    estimated_pv_capacity_kwp?: number | null
+    roof_shape?: string | null
+    max_panel_count?: number | null
+  }
+  solar?: {
+    annual_yield_kwh_per_kwp?: number | null
+    estimated_annual_generation_kwh?: number | null
+  }
+  disclaimer?: string
+}
+
 export interface AuditSummary {
   audit_id: string
   thread_id: string
@@ -360,6 +384,7 @@ export interface AuditSummary {
   checklist_summary: ChecklistSummary
   flags_summary: FlagsSummary
   mismatch: MismatchSummary
+  property_metadata?: PropertyMetadata | null
   created_at: string
   updated_at: string
 }
@@ -384,6 +409,7 @@ export interface AuditDetail {
   is_overdue: boolean
   installer_note?: string | null
   requested_point_ids: string[]
+  property_metadata?: PropertyMetadata | null
   session: AuditSessionState
   checklist: AuditChecklist
   flags: Flag[]
