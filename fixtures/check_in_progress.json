@@ -1,0 +1,176 @@
+{
+  "check_id": "chk_becker_live_001",
+  "token": "demo-token-becker",
+  "address": "Birkenweg 14, 14195 Berlin",
+  "homeowner_name": "Fam. Becker",
+  "mode": "homeowner",
+  "status": "in_progress",
+  "current_point_id": "pv_meter_cabinet",
+  "requested_point_ids": [],
+  "installer_note": null,
+  "total_points": 16,
+  "completed_points": 3,
+  "points": {
+    "hp_hot_water": {
+      "point_id": "hp_hot_water",
+      "title": "Hot water supply",
+      "verdict": "complete",
+      "missing": [],
+      "retake": [],
+      "conflicts": [],
+      "attempts": 1,
+      "items": {
+        "hp_hot_water_type": {
+          "item_id": "hp_hot_water_type",
+          "title": "How is hot water supplied?",
+          "value": ["hot_water_storage_tank", "instantaneous_water_heater"],
+          "display_value": "Hot water storage tank, Instantaneous water heater",
+          "confidence": 0.94,
+          "evidence": [
+            {
+              "type": "voice",
+              "turn_id": "t_002",
+              "file": null,
+              "quote": "Downstairs we have a 160 litre tank on the gas boiler, and upstairs in the attic shower there is an electric instantaneous heater."
+            }
+          ],
+          "superseded": [],
+          "status": "complete",
+          "source": "ai",
+          "note": null
+        }
+      },
+      "photo_checks": [],
+      "reply_text": "Got it — a storage tank downstairs and an electric heater in the attic. Next, let's check the meter cabinet."
+    },
+    "pv_meter_cabinet": {
+      "point_id": "pv_meter_cabinet",
+      "title": "Meter cabinet",
+      "verdict": "needs_more",
+      "missing": ["Clear photo of the open meter cabinet"],
+      "retake": [
+        {
+          "file": "47_z587n9.jpeg",
+          "reason": "Too dark — please turn on the hallway light and take one more photo of the whole open cabinet."
+        }
+      ],
+      "conflicts": [],
+      "attempts": 1,
+      "items": {
+        "pv_meter_cabinet_photo": {
+          "item_id": "pv_meter_cabinet_photo",
+          "title": "Photo of the open meter cabinet",
+          "value": [],
+          "display_value": "Retake requested",
+          "confidence": 0.25,
+          "evidence": [
+            {
+              "type": "photo",
+              "turn_id": "t_004",
+              "file": "47_z587n9.jpeg",
+              "quote": null
+            }
+          ],
+          "superseded": [],
+          "status": "needs_more",
+          "source": "ai",
+          "note": "Image rejected by brightness check (mean luminance 28/255)."
+        },
+        "pv_meter_cabinet_replacement": {
+          "item_id": "pv_meter_cabinet_replacement",
+          "title": "Meter cabinet replacement needed?",
+          "value": null,
+          "display_value": null,
+          "confidence": 0.0,
+          "evidence": [],
+          "superseded": [],
+          "status": "needs_more",
+          "source": "ai",
+          "note": "Derived automatically once a clear open-cabinet photo is uploaded."
+        }
+      },
+      "photo_checks": [
+        {
+          "file": "47_z587n9.jpeg",
+          "sha": "e3b0c44298fc1c149afbf4c8996fb924",
+          "slot_part_id": "slot_meter_cabinet_open",
+          "slot_confidence": 0.42,
+          "on_target": false,
+          "what_is_wrong": "The basement is too dark to read the fuses and meter space.",
+          "quality": {
+            "blur": 64.2,
+            "brightness": 28.4,
+            "width": 1280,
+            "height": 960,
+            "issues": ["too_dark"],
+            "spoken_reasons": ["too dark: turn on the light and try again"]
+          },
+          "clear": false,
+          "observations": []
+        }
+      ],
+      "reply_text": "That photo is too dark to see inside the cabinet. Could you turn on the light, open the door without touching anything inside, and take one more photo?"
+    }
+  },
+  "turns": [
+    {
+      "turn_id": "t_001",
+      "check_id": "chk_becker_live_001",
+      "point_id": "hp_hot_water",
+      "speaker": "bot",
+      "text": "How is your hot water heated today — by a storage tank, an electric instantaneous heater, or both?",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:10:00Z"
+    },
+    {
+      "turn_id": "t_002",
+      "check_id": "chk_becker_live_001",
+      "point_id": "hp_hot_water",
+      "speaker": "homeowner",
+      "text": "Downstairs we have a 160 litre tank on the gas boiler, and upstairs in the attic shower there is an electric instantaneous heater.",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:10:18Z"
+    },
+    {
+      "turn_id": "t_003",
+      "check_id": "chk_becker_live_001",
+      "point_id": "pv_meter_cabinet",
+      "speaker": "bot",
+      "text": "Please open the door of your meter cabinet. Only the door — don't touch anything inside — and take one photo showing the whole cabinet.",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:10:24Z"
+    },
+    {
+      "turn_id": "t_004",
+      "check_id": "chk_becker_live_001",
+      "point_id": "pv_meter_cabinet",
+      "speaker": "homeowner",
+      "text": "Here is the cabinet in the basement hallway.",
+      "audio_file": null,
+      "photo_files": ["47_z587n9.jpeg"],
+      "at": "2026-11-28T13:10:52Z"
+    },
+    {
+      "turn_id": "t_005",
+      "check_id": "chk_becker_live_001",
+      "point_id": "pv_meter_cabinet",
+      "speaker": "bot",
+      "text": "That photo is too dark to see inside the cabinet. Could you turn on the light, open the door without touching anything inside, and take one more photo?",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:10:56Z"
+    }
+  ],
+  "flags": [],
+  "mismatch": {
+    "score": 0.0,
+    "reasons": [],
+    "suggestion": "approve"
+  },
+  "decision": null,
+  "created_at": "2026-11-28T13:09:00Z",
+  "updated_at": "2026-11-28T13:10:56Z"
+}

@@ -1,0 +1,49 @@
+idx,file_suffix,slot_guess,key_facts,flags,quality
+00,1l7ird,PV: Meter cabinet > Open meter cabinet,old cabinet; wooden board; screw-in fuses; Ferraris meter,meter cabinet replacement likely,ok
+01,1q04fs,PV: Roof surfaces,house exterior; panels already on roof (PV or solar thermal?),existing system on roof,ok
+02,299wuk,PV: Meter cabinet > Open meter cabinet,plastic cabinet; Ferraris meter; few breakers; tight,not sure about replacement,ok
+03,2ev91n,PV: Roof surfaces / overview,house front; large tree in front of roof,shading from tree,ok
+04,2lwd9u,HP: Current heating system,oil boiler; oil tanks behind wall,oil heating,ok
+05,3pcwxa,HP: Indoor unit location,basement room; pipes; shelving,,dark
+06,5cq8xi,HP: Outdoor unit location,side garden lawn; fence; neighbour house visible,,ok
+07,63anpk,Scaffolding area,house with conservatory; overgrown garden,scaffolding access difficult?,ok
+08,6rqpx3,PV: Roof surfaces / overview,house front from street; roof windows,,ok
+09,7fn4l1,Grid: Meter 1.8.0,digital meter 1.8.0 = 48312.7 kWh; meter number not visible,meter number missing,slightly blurred
+10,7y7qae,HP: Solar thermal outside,two collectors on roof,existing solar thermal,ok
+11,89lk0k,PV: Roof surfaces,flat gravel roof; skylight; vent,tile type Other (flat roof),wide-angle distortion
+12,a7y88l,Grid: Meter 1.8.0,Ferraris meter reading 27519,old meter,ok
+13,b30evs,HP: Indoor unit location,cleared basement room; boiler in corner; marked floor area,,ok
+14,boe3nl,Scaffolding area,house side; paved path; hedge,,ok
+15,dick59,PV: Meter cabinet > Open meter cabinet,modern cabinet; smart meter; breakers,replacement not needed,ok
+16,djus69,HP: Wall penetration outside,exterior wall; marked cross; light-well grate,,ok
+17,dojgfx,Grid: Meter 1.8.0,eBZ digital meter; display unreadable from glare,,reflection
+18,dp3avy,HP: Current heating / indoor location,cluttered basement; wall-hung gas boiler; washing machine,access cluttered,ok
+19,fyapcn,(none - reject),house exterior,,finger in frame; sun glare
+20,g965f0,PV: Roof surfaces,rear of house; red pantiles; dormer; satellite dish,roof obstacles,ok
+21,g9h527,Grid: Service connection box,connection box open; 3 NH fuses,checklist wants it closed with sticker,ok
+22,hsizg1,PV: Meter cabinet > Open meter cabinet,old cabinet; wooden board; screw-in fuses; Ferraris meter,meter cabinet replacement likely,ok
+23,j2dsl7,PV: Roof surfaces,corrugated fibre cement roof,POSSIBLE ASBESTOS; tile type Other,ok
+24,jjtt1y,PV: Meter cabinet > Open meter cabinet,mixed: screw fuses + new digital meter + breakers on wooden board,replacement likely / not sure,ok
+25,jqbxgm,Grid: Service connection box,connection box open; label 3 x 35 A,main fuse 35 A,ok
+26,lqvh9l,(existing wallbox - Freetext),garage; wallbox installed; car,existing wallbox,ok
+27,lvx4om,PV: Roof surfaces / overview,house front; carport; roof windows; chimney,,ok
+28,lzqddu,HP: Current heating system,wall-hung gas boiler; hot water tank; expansion vessel,hot water tank present,ok
+29,n1y805,HP: Solar thermal outside,two flat collectors on roof,existing solar thermal,ok
+30,n3dyrx,PV: Roof tile,beaver tail tiles (through roof window),tile = Beaver tail,ok
+31,nae5z2,Scaffolding area,wooden terrace; covered furniture; plant pot,,ok
+32,o3qo1s,HP: Outdoor unit location,narrow side passage; bin; gravel,narrow access,ok
+33,pg4729,Scaffolding area / HP wall penetration outside,side path; basement window; hedge,,ok
+34,qej4l7,PV: Meter cabinet > Open meter cabinet,modern cabinet; digital meter; breakers,replacement not needed,ok
+35,qodve7,HP: Outdoor unit location,side lawn; fence; neighbour close,distance to neighbour small,ok
+36,qonin4,PV: Roof surfaces / overview,half-timbered house (Fachwerk),possibly listed building,composite / stitched
+37,qsucfr,PV: Roof tile,beaver tail tiles close-up,tile = Beaver tail,ok
+38,r6syot,Grid: Meter 1.8.0,digital meter 1.8.0 = 48312.7 kWh; number not visible,meter number missing,ok
+39,rmd9u5,(meter location context),hallway; meter cabinet behind coats; door open,meter location = hallway,ok
+40,sevd9x,PV: Meter cabinet > Open meter cabinet,new cabinet; digital meter; breakers,replacement not needed,ok
+41,ts3bdc,HP: Wall penetration inside,block wall; marked cross; pipe,,ok
+42,ud0zlw,PV: Roof tile,concrete double-S pan tiles from ladder,tile = Frankfurt pan tile?,ok
+43,vytndz,(hot water - Checkbox evidence),instantaneous water heater under sink,hot water = instantaneous,ok
+44,x5hset,PV: Roof tile,concrete pan tiles; ladder; glove in frame,tile = Frankfurt pan tile?,glove in frame
+45,xue694,HP: Current heating system,gas boiler; hot water tank; meter on wall,hot water tank present,ok
+46,y6e1xe,HP: Current heating system,gas combi boiler in kitchen cabinet; no tank,no hot water tank -> heat pump needs new tank,ok
+47,z587n9,Grid: Service connection box,dark basement; grey box on wall; stairs,,too dark

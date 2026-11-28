@@ -1,0 +1,31 @@
+[project]
+name = "remote-site-check-backend"
+version = "0.1.0"
+description = "Remote Site Check FastAPI backend (Reonic Track, Big Berlin Hack 2026)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "python-multipart>=0.0.12",
+    "pyyaml>=6.0.2",
+    "python-dotenv>=1.0.1",
+    "httpx>=0.27.2",
+    "google-genai>=1.0.0",
+    "gradium>=0.1.0",
+    "tavily-python>=0.5.0",
+    "clickhouse-connect>=0.8.0",
+    "opencv-python-headless>=4.10.0.84",
+    "numpy>=1.26.4",
+    "pillow>=11.0.0",
+    "qrcode>=8.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

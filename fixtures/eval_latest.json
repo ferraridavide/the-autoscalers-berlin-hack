@@ -1,0 +1,100 @@
+{
+  "generated_at": "2026-11-28T14:00:00Z",
+  "is_fixture": true,
+  "point_cases": {
+    "total": 20,
+    "verdict_accuracy": 0.9,
+    "missing_recall": 0.92,
+    "retake_precision": 0.88,
+    "value_accuracy": 0.86,
+    "flag_recall": 1.0,
+    "median_turn_seconds": 3.8,
+    "failures": [
+      {
+        "case_id": "pc_014_tile_close",
+        "point_id": "pv_roof_tile",
+        "expected": "Frankfurt pan tile",
+        "got": "Pantile",
+        "reason": "Concrete double-S tile shot from a steep ladder angle (42_ud0zlw.jpeg)"
+      },
+      {
+        "case_id": "pc_019_mixed_cabinet",
+        "point_id": "pv_meter_cabinet",
+        "expected": "conflict",
+        "got": "complete",
+        "reason": "Mixed screw fuses + modern breakers (24_jjtt1y.jpeg) judged conservatively as Not sure"
+      }
+    ]
+  },
+  "simulated_homeowners": {
+    "decision_accuracy": 0.83,
+    "runs": [
+      {
+        "case_id": "becker_accurate",
+        "home": "Becker (T1)",
+        "persona": "accurate",
+        "value_accuracy": 0.91,
+        "expected_decision": "approve",
+        "suggested_decision": "approve",
+        "turns": 18,
+        "mismatch_score": 1.0,
+        "passed": true
+      },
+      {
+        "case_id": "becker_sloppy",
+        "home": "Becker (T1)",
+        "persona": "sloppy",
+        "value_accuracy": 0.84,
+        "expected_decision": "visit",
+        "suggested_decision": "visit",
+        "turns": 24,
+        "mismatch_score": 7.5,
+        "passed": true
+      },
+      {
+        "case_id": "fischer_accurate",
+        "home": "Fischer (T2)",
+        "persona": "accurate",
+        "value_accuracy": 0.89,
+        "expected_decision": "approve",
+        "suggested_decision": "call",
+        "turns": 19,
+        "mismatch_score": 2.5,
+        "passed": false
+      },
+      {
+        "case_id": "fischer_sloppy",
+        "home": "Fischer (T2)",
+        "persona": "sloppy",
+        "value_accuracy": 0.82,
+        "expected_decision": "call",
+        "suggested_decision": "call",
+        "turns": 25,
+        "mismatch_score": 4.0,
+        "passed": true
+      },
+      {
+        "case_id": "hoffmann_accurate",
+        "home": "Hoffmann (T3)",
+        "persona": "accurate",
+        "value_accuracy": 0.93,
+        "expected_decision": "approve",
+        "suggested_decision": "approve",
+        "turns": 15,
+        "mismatch_score": 0.5,
+        "passed": true
+      },
+      {
+        "case_id": "hoffmann_sloppy",
+        "home": "Hoffmann (T3)",
+        "persona": "sloppy",
+        "value_accuracy": 0.85,
+        "expected_decision": "visit",
+        "suggested_decision": "visit",
+        "turns": 22,
+        "mismatch_score": 6.5,
+        "passed": true
+      }
+    ]
+  }
+}

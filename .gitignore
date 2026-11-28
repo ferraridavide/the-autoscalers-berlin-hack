@@ -404,3 +404,14 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.toptal.com/developers/gitignore/api/windows,macos,linux,python,node,visualstudiocode
+
+.env
+
+### Remote Site Check (project-specific) ###
+!frontend/src/lib/
+!frontend/src/lib/**
+data/
+state/
+backend/cache/
+*.wav
+*.pcm

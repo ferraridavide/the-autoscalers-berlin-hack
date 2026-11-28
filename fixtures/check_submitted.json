@@ -1,0 +1,383 @@
+{
+  "check_id": "chk_becker_sub_002",
+  "token": "demo-token-becker-submitted",
+  "address": "Birkenweg 14, 14195 Berlin",
+  "homeowner_name": "Fam. Becker",
+  "mode": "homeowner",
+  "status": "submitted",
+  "current_point_id": null,
+  "requested_point_ids": [],
+  "installer_note": null,
+  "total_points": 16,
+  "completed_points": 14,
+  "points": {
+    "pv_meter_cabinet": {
+      "point_id": "pv_meter_cabinet",
+      "title": "Meter cabinet",
+      "verdict": "conflict",
+      "missing": [],
+      "retake": [],
+      "conflicts": [
+        "Homeowner said the cabinet looks fairly new, but photo 22_hsizg1.jpeg shows screw-in fuses on a wooden board."
+      ],
+      "attempts": 2,
+      "items": {
+        "pv_meter_cabinet_photo": {
+          "item_id": "pv_meter_cabinet_photo",
+          "title": "Photo of the open meter cabinet",
+          "value": ["22_hsizg1.jpeg"],
+          "display_value": "22_hsizg1.jpeg",
+          "confidence": 0.96,
+          "evidence": [
+            {
+              "type": "photo",
+              "turn_id": "t_011",
+              "file": "22_hsizg1.jpeg",
+              "quote": null
+            }
+          ],
+          "superseded": [
+            {
+              "type": "photo",
+              "turn_id": "t_009",
+              "file": "47_z587n9.jpeg",
+              "quote": "Rejected: too dark"
+            }
+          ],
+          "status": "complete",
+          "source": "ai",
+          "note": null
+        },
+        "pv_meter_cabinet_replacement": {
+          "item_id": "pv_meter_cabinet_replacement",
+          "title": "Meter cabinet replacement needed?",
+          "value": "yes",
+          "display_value": "Yes",
+          "confidence": 0.93,
+          "evidence": [
+            {
+              "type": "derived",
+              "turn_id": "t_011",
+              "file": "22_hsizg1.jpeg",
+              "quote": "Derived from observations: screw_in_fuses, wooden_board, ferraris_meter"
+            },
+            {
+              "type": "voice",
+              "turn_id": "t_011",
+              "file": null,
+              "quote": "The cabinet looks fairly new to me."
+            }
+          ],
+          "superseded": [],
+          "status": "conflict",
+          "source": "ai",
+          "note": "Photo observations override homeowner guess; planner review required."
+        }
+      },
+      "photo_checks": [
+        {
+          "file": "22_hsizg1.jpeg",
+          "sha": "9f86d081884c7d659a2feaa0c55ad015",
+          "slot_part_id": "slot_meter_cabinet_open",
+          "slot_confidence": 0.97,
+          "on_target": true,
+          "what_is_wrong": null,
+          "quality": {
+            "blur": 312.5,
+            "brightness": 134.0,
+            "width": 1600,
+            "height": 1200,
+            "issues": [],
+            "spoken_reasons": []
+          },
+          "clear": true,
+          "observations": [
+            {"key": "fuse_type", "value": "screw_in", "confidence": 0.96},
+            {"key": "board_material", "value": "wood", "confidence": 0.92},
+            {"key": "meter_type", "value": "ferraris", "confidence": 0.95},
+            {"key": "free_meter_space", "value": false, "confidence": 0.89}
+          ]
+        }
+      ],
+      "reply_text": "Thanks, that photo is clear. I've noted it for your installer."
+    },
+    "pv_roof_surfaces": {
+      "point_id": "pv_roof_surfaces",
+      "title": "Roof surfaces & covering",
+      "verdict": "complete",
+      "missing": [],
+      "retake": [],
+      "conflicts": [],
+      "attempts": 1,
+      "items": {
+        "pv_roof_photos": {
+          "item_id": "pv_roof_photos",
+          "title": "Photos of roof surfaces to cover",
+          "value": ["23_j2dsl7.jpeg"],
+          "display_value": "23_j2dsl7.jpeg",
+          "confidence": 0.95,
+          "evidence": [
+            {
+              "type": "photo",
+              "turn_id": "t_014",
+              "file": "23_j2dsl7.jpeg",
+              "quote": null
+            }
+          ],
+          "superseded": [],
+          "status": "complete",
+          "source": "ai",
+          "note": null
+        },
+        "pv_tile_type": {
+          "item_id": "pv_tile_type",
+          "title": "Roof tile type",
+          "value": "other",
+          "display_value": "Other (corrugated fibre cement)",
+          "confidence": 0.91,
+          "evidence": [
+            {
+              "type": "photo",
+              "turn_id": "t_014",
+              "file": "23_j2dsl7.jpeg",
+              "quote": "Corrugated fibre-cement panels visible — possible asbestos."
+            }
+          ],
+          "superseded": [],
+          "status": "complete",
+          "source": "ai",
+          "note": "Possible asbestos — requires specialist on-site inspection."
+        }
+      },
+      "photo_checks": [
+        {
+          "file": "23_j2dsl7.jpeg",
+          "sha": "4b227777d4dd1fc61c6f884f48641d02",
+          "slot_part_id": "slot_roof_surface",
+          "slot_confidence": 0.94,
+          "on_target": true,
+          "what_is_wrong": null,
+          "quality": {
+            "blur": 418.0,
+            "brightness": 151.2,
+            "width": 1600,
+            "height": 1200,
+            "issues": [],
+            "spoken_reasons": []
+          },
+          "clear": true,
+          "observations": [
+            {"key": "roof_covering", "value": "corrugated_fibre_cement", "confidence": 0.93}
+          ]
+        }
+      ],
+      "reply_text": "Got the roof photo — thank you."
+    },
+    "hp_indoor_passage": {
+      "point_id": "hp_indoor_passage",
+      "title": "Narrowest passage to boiler room",
+      "verdict": "complete",
+      "missing": [],
+      "retake": [],
+      "conflicts": [],
+      "attempts": 2,
+      "items": {
+        "hp_narrowest_passage": {
+          "item_id": "hp_narrowest_passage",
+          "title": "Narrowest/lowest passage",
+          "value": "72 cm wide x 192 cm high",
+          "display_value": "72 cm wide × 192 cm high",
+          "confidence": 0.95,
+          "evidence": [
+            {
+              "type": "voice",
+              "turn_id": "t_016",
+              "file": null,
+              "quote": "The basement door is 72 centimetres wide."
+            },
+            {
+              "type": "voice",
+              "turn_id": "t_018",
+              "file": null,
+              "quote": "Height is 192 centimetres."
+            }
+          ],
+          "superseded": [],
+          "status": "complete",
+          "source": "ai",
+          "note": null
+        }
+      },
+      "photo_checks": [],
+      "reply_text": "Perfect, 72 by 192 centimetres noted."
+    },
+    "pv_roof_pitch_installer": {
+      "point_id": "pv_roof_pitch_installer",
+      "title": "Roof pitch (installer)",
+      "verdict": "skipped",
+      "missing": ["Installer measurement needed"],
+      "retake": [],
+      "conflicts": [],
+      "attempts": 0,
+      "items": {
+        "pv_roof_pitch": {
+          "item_id": "pv_roof_pitch",
+          "title": "Roof pitch",
+          "value": null,
+          "display_value": null,
+          "confidence": 0.0,
+          "evidence": [],
+          "superseded": [],
+          "status": "installer_todo",
+          "source": "ai",
+          "note": "Installer-only field — never asked of homeowner for safety."
+        }
+      },
+      "photo_checks": [],
+      "reply_text": ""
+    },
+    "grid_connection_box": {
+      "point_id": "grid_connection_box",
+      "title": "Service connection box",
+      "verdict": "skipped",
+      "missing": ["Photo of closed service connection box with sticker visible"],
+      "retake": [],
+      "conflicts": [],
+      "attempts": 1,
+      "items": {
+        "grid_connection_box_photo": {
+          "item_id": "grid_connection_box_photo",
+          "title": "Service connection box (closed, sticker visible)",
+          "value": [],
+          "display_value": "Missing",
+          "confidence": 0.0,
+          "evidence": [
+            {
+              "type": "voice",
+              "turn_id": "t_020",
+              "file": null,
+              "quote": "I'm not sure where the main house connection box is, let's skip it."
+            }
+          ],
+          "superseded": [],
+          "status": "installer_todo",
+          "source": "ai",
+          "note": "Homeowner skipped — can be requested via 'Ask for more' or checked on visit."
+        }
+      },
+      "photo_checks": [],
+      "reply_text": "No problem, I'll mark that for your installer."
+    }
+  },
+  "turns": [
+    {
+      "turn_id": "t_011",
+      "check_id": "chk_becker_sub_002",
+      "point_id": "pv_meter_cabinet",
+      "speaker": "homeowner",
+      "text": "Here is the retake with the light on. The cabinet looks fairly new to me.",
+      "audio_file": null,
+      "photo_files": ["22_hsizg1.jpeg"],
+      "at": "2026-11-28T13:12:10Z"
+    },
+    {
+      "turn_id": "t_014",
+      "check_id": "chk_becker_sub_002",
+      "point_id": "pv_roof_surfaces",
+      "speaker": "homeowner",
+      "text": "Taken from the back garden as asked.",
+      "audio_file": null,
+      "photo_files": ["23_j2dsl7.jpeg"],
+      "at": "2026-11-28T13:14:22Z"
+    },
+    {
+      "turn_id": "t_016",
+      "check_id": "chk_becker_sub_002",
+      "point_id": "hp_indoor_passage",
+      "speaker": "homeowner",
+      "text": "The basement door is 72 centimetres wide.",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:15:40Z"
+    },
+    {
+      "turn_id": "t_018",
+      "check_id": "chk_becker_sub_002",
+      "point_id": "hp_indoor_passage",
+      "speaker": "homeowner",
+      "text": "Height is 192 centimetres.",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:16:02Z"
+    },
+    {
+      "turn_id": "t_020",
+      "check_id": "chk_becker_sub_002",
+      "point_id": "grid_connection_box",
+      "speaker": "homeowner",
+      "text": "I'm not sure where the main house connection box is, let's skip it.",
+      "audio_file": null,
+      "photo_files": [],
+      "at": "2026-11-28T13:17:15Z"
+    }
+  ],
+  "flags": [
+    {
+      "flag_id": "flag_asbestos_001",
+      "level": "high",
+      "text": "Possible asbestos: corrugated fibre-cement roof panels detected. Specialist inspection required before PV mounting.",
+      "item_ids": ["pv_roof_photos", "pv_tile_type"],
+      "evidence": [
+        {"type": "photo", "turn_id": "t_014", "file": "23_j2dsl7.jpeg", "quote": null}
+      ],
+      "needs_site_visit": true,
+      "guidance_url": "https://www.baua.de/EN/Topics/Chemicals-biological-agents/Hazardous-substances/TRGS/TRGS-519.html"
+    },
+    {
+      "flag_id": "flag_old_cabinet_002",
+      "level": "high",
+      "text": "Meter cabinet replacement likely: screw-in fuses, wooden board, Ferraris meter, no free meter space.",
+      "item_ids": ["pv_meter_cabinet_photo", "pv_meter_cabinet_replacement"],
+      "evidence": [
+        {"type": "photo", "turn_id": "t_011", "file": "22_hsizg1.jpeg", "quote": null}
+      ],
+      "needs_site_visit": false,
+      "guidance_url": "https://www.vde.com/en/fnn/topics/metering/vde-ar-n-4100"
+    },
+    {
+      "flag_id": "flag_main_fuse_003",
+      "level": "medium",
+      "text": "Main fuse rating unknown while heat pump is planned (service connection box photo missing).",
+      "item_ids": ["grid_connection_box_photo"],
+      "evidence": [
+        {"type": "voice", "turn_id": "t_020", "file": null, "quote": "I'm not sure where the main house connection box is, let's skip it."}
+      ],
+      "needs_site_visit": false,
+      "guidance_url": null
+    }
+  ],
+  "mismatch": {
+    "score": 9.5,
+    "reasons": [
+      {
+        "text": "On-site safety flag: possible asbestos roof covering (23_j2dsl7.jpeg)",
+        "weight": 5.0,
+        "item_ids": ["pv_roof_photos", "pv_tile_type"]
+      },
+      {
+        "text": "Critical conflict on meter cabinet: homeowner said new vs. screw-in fuses in photo",
+        "weight": 3.0,
+        "item_ids": ["pv_meter_cabinet_replacement"]
+      },
+      {
+        "text": "Required guided point skipped: service connection box photo",
+        "weight": 1.5,
+        "item_ids": ["grid_connection_box_photo"]
+      }
+    ],
+    "suggestion": "visit"
+  },
+  "decision": null,
+  "created_at": "2026-11-28T13:09:00Z",
+  "updated_at": "2026-11-28T13:18:00Z"
+}
