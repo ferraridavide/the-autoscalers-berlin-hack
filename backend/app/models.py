@@ -321,3 +321,382 @@ class RequestMoreRequest(BaseModel):
     by: str
     point_ids: list[str]
     note: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Phase 0 v2: Messaging (WhatsApp stand-in) & Auditor Platform Contracts
+# ---------------------------------------------------------------------------
+
+
+def normalize_phone_number(phone: str) -> str:
+    """Normalize arbitrary demo phone numbers by stripping formatting characters."""
+    cleaned = "".join(ch for ch in phone.strip() if ch.isdigit() or ch == "+")
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    return cleaned or phone.strip()
+
+
+AttachmentKind = Literal["image", "audio", "document"]
+AttachmentRole = Literal["homeowner_photo", "reference_example", "annotated_retake"]
+SenderRole = Literal["homeowner", "agent", "installer"]
+MessageDeliveryStatus = Literal[
+    "sending",
+    "sent",
+    "delivered",
+    "read",
+    "processing",
+    "failed",
+]
+ThreadStatus = Literal["active", "waiting_review", "more_requested", "completed"]
+
+
+class ChatAttachment(BaseModel):
+    media_id: str
+    kind: AttachmentKind = "image"
+    url: str
+    thumbnail_url: str | None = None
+    mime_type: str
+    width: int | None = None
+    height: int | None = None
+    caption: str | None = None
+    role: AttachmentRole | None = None
+
+
+class AttachmentRef(BaseModel):
+    media_id: str
+    caption: str | None = None
+
+
+class MessageSender(BaseModel):
+    role: SenderRole
+    name: str
+    avatar_url: str | None = None
+
+
+class QuickReply(BaseModel):
+    id: str
+    label: str
+    value: str
+
+
+class ChatMessage(BaseModel):
+    message_id: str
+    client_msg_id: str | None = None
+    thread_id: str
+    audit_id: str
+    sender: MessageSender
+    text: str | None = None
+    attachments: list[ChatAttachment] = Field(default_factory=list)
+    point_id: str | None = None
+    reply_to_message_id: str | None = None
+    delivery_status: MessageDeliveryStatus = "sent"
+    quick_replies: list[QuickReply] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ThreadSummary(BaseModel):
+    thread_id: str
+    audit_id: str
+    title: str
+    installer_company: str = "Reonic Partner Installer"
+    status: ThreadStatus = "active"
+    deadline_at: datetime
+    unread_count: int = 0
+    completed_points: int = 0
+    total_points: int = 0
+    last_message_preview: str | None = None
+    last_message_at: datetime | None = None
+
+
+# -- Interface 1 REST payloads (Homeowner Messaging App <-> Backend) --------
+
+
+class RegisterMessagingRequest(BaseModel):
+    phone_number: str
+    display_name: str | None = None
+
+
+class RegisterMessagingResponse(BaseModel):
+    homeowner_id: str
+    phone_number: str
+    display_name: str | None = None
+    session_token: str
+    ws_url: str
+    threads: list[ThreadSummary] = Field(default_factory=list)
+
+
+class MediaUploadResponse(BaseModel):
+    media_id: str
+    kind: AttachmentKind = "image"
+    mime_type: str
+    url: str
+    thumbnail_url: str | None = None
+    size_bytes: int
+    width: int | None = None
+    height: int | None = None
+    sha256: str
+
+
+class MessageListResponse(BaseModel):
+    messages: list[ChatMessage] = Field(default_factory=list)
+    has_more: bool = False
+
+
+# -- Interface 1 WebSocket envelope & event payloads ------------------------
+
+
+class WsFrame(BaseModel):
+    id: str
+    type: str
+    ts: datetime = Field(default_factory=utc_now)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class WsSendMessagePayload(BaseModel):
+    client_msg_id: str
+    thread_id: str
+    text: str | None = None
+    attachments: list[AttachmentRef] = Field(default_factory=list)
+    reply_to_message_id: str | None = None
+
+
+class WsMarkReadPayload(BaseModel):
+    thread_id: str
+    last_read_message_id: str
+
+
+class WsTypingUpdatePayload(BaseModel):
+    thread_id: str
+    is_typing: bool
+
+
+class WsSessionConnectedPayload(BaseModel):
+    homeowner_id: str
+    phone_number: str
+    threads: list[ThreadSummary] = Field(default_factory=list)
+    server_time: datetime = Field(default_factory=utc_now)
+
+
+class WsIncomingAuditNotificationPayload(BaseModel):
+    thread: ThreadSummary
+    title: str
+    body: str
+
+
+class WsMessageAckPayload(BaseModel):
+    client_msg_id: str
+    message_id: str
+    thread_id: str
+    delivery_status: Literal["sent", "processing"] = "sent"
+
+
+class WsMessageReceivedPayload(BaseModel):
+    message: ChatMessage
+
+
+class WsMessageStatusPayload(BaseModel):
+    thread_id: str
+    message_id: str
+    delivery_status: MessageDeliveryStatus
+    photo_verdict: Literal["accepted", "retake_needed"] | None = None
+    reason: str | None = None
+
+
+class WsAgentTypingPayload(BaseModel):
+    thread_id: str
+    is_typing: bool
+    status_hint: str | None = None
+
+
+class WsThreadUpdatedPayload(BaseModel):
+    thread_id: str
+    status: ThreadStatus
+    completed_points: int
+    total_points: int
+    deadline_at: datetime
+
+
+class WsErrorPayload(BaseModel):
+    code: str
+    message: str
+    ref_event_id: str | None = None
+    retryable: bool = True
+
+
+# -- Interface 2 payloads (Auditor / Installer Platform <-> Backend) --------
+
+AuditStatus = Literal[
+    "pending_contact",
+    "in_progress",
+    "submitted",
+    "more_requested",
+    "approved",
+    "call",
+    "visit",
+]
+
+AgentState = Literal[
+    "queued",
+    "awaiting_homeowner",
+    "analyzing_input",
+    "waiting_retake",
+    "ready_for_review",
+    "awaiting_followup",
+    "paused",
+    "completed",
+    "error",
+]
+
+
+class AuditConnectionState(BaseModel):
+    homeowner_phone: str
+    homeowner_online: bool = False
+    last_seen_at: datetime | None = None
+    unread_by_homeowner_count: int = 0
+
+
+class AuditAgentState(BaseModel):
+    state: AgentState = "queued"
+    status_detail: str | None = None
+    current_point_id: str | None = None
+    current_point_title: str | None = None
+    step_index: int = 0
+    total_steps: int = 0
+    attempts_on_current_point: int = 0
+    last_turn_at: datetime | None = None
+    last_error: str | None = None
+
+
+class ChecklistSummary(BaseModel):
+    total_points: int = 0
+    completed_points: int = 0
+    needs_more_points: int = 0
+    conflict_points: int = 0
+    skipped_points: int = 0
+    installer_todo_items: int = 0
+    pending_retakes: int = 0
+
+
+class FlagsSummary(BaseModel):
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+    needs_site_visit: bool = False
+
+
+class AuditSessionState(BaseModel):
+    audit_id: str
+    thread_id: str
+    version: int = 1
+    status: AuditStatus = "pending_contact"
+    deadline_at: datetime
+    is_overdue: bool = False
+    connection: AuditConnectionState
+    agent: AuditAgentState = Field(default_factory=AuditAgentState)
+    checklist_summary: ChecklistSummary = Field(default_factory=ChecklistSummary)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class AuditSessionBadge(BaseModel):
+    homeowner_online: bool = False
+    agent_state: AgentState = "queued"
+    current_point_id: str | None = None
+    current_point_title: str | None = None
+    last_activity_at: datetime | None = None
+
+
+class MismatchSummary(BaseModel):
+    score: float = 0.0
+    suggestion: DecisionSuggestion = "approve"
+
+
+class AuditSummary(BaseModel):
+    audit_id: str
+    thread_id: str
+    address: str
+    homeowner_name: str | None = None
+    homeowner_phone: str
+    status: AuditStatus = "pending_contact"
+    deadline_at: datetime
+    is_overdue: bool = False
+    time_remaining_seconds: int = 0
+    session_state: AuditSessionBadge = Field(default_factory=AuditSessionBadge)
+    checklist_summary: ChecklistSummary = Field(default_factory=ChecklistSummary)
+    flags_summary: FlagsSummary = Field(default_factory=FlagsSummary)
+    mismatch: MismatchSummary = Field(default_factory=MismatchSummary)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class AuditChecklist(BaseModel):
+    template_id: str = "reonic_pv_hp_v1"
+    total_points: int = 0
+    completed_points: int = 0
+    ordered_point_ids: list[str] = Field(default_factory=list)
+    points: dict[str, PointCheck] = Field(default_factory=dict)
+
+
+class AuditDetail(BaseModel):
+    audit_id: str
+    thread_id: str
+    address: str
+    homeowner_name: str | None = None
+    homeowner_phone: str
+    mode: CheckMode = "homeowner"
+    status: AuditStatus = "pending_contact"
+    deadline_at: datetime
+    is_overdue: bool = False
+    installer_note: str | None = None
+    requested_point_ids: list[str] = Field(default_factory=list)
+    session: AuditSessionState
+    checklist: AuditChecklist = Field(default_factory=AuditChecklist)
+    flags: list[Flag] = Field(default_factory=list)
+    mismatch: Mismatch = Field(default_factory=Mismatch)
+    decision: Decision | None = None
+    messages: list[ChatMessage] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class AuditListResponse(BaseModel):
+    items: list[AuditSummary] = Field(default_factory=list)
+    total: int = 0
+    counts_by_status: dict[str, int] = Field(default_factory=dict)
+
+
+class OnlinePhone(BaseModel):
+    phone_number: str
+    display_name: str | None = None
+    connected_at: datetime = Field(default_factory=utc_now)
+
+
+class OnlinePhonesResponse(BaseModel):
+    phones: list[OnlinePhone] = Field(default_factory=list)
+
+
+class CreateAuditRequest(BaseModel):
+    homeowner_phone: str
+    homeowner_name: str | None = None
+    address: str
+    deadline_at: datetime
+    checklist_template_id: str = "reonic_pv_hp_v1"
+    mode: CheckMode = "homeowner"
+    installer_name: str | None = None
+    initial_note: str | None = None
+
+
+class UpdateAuditRequest(BaseModel):
+    deadline_at: datetime | None = None
+    agent_paused: bool | None = None
+    installer_note: str | None = None
+
+
+class SendInstallerMessageRequest(BaseModel):
+    by: str
+    text: str | None = None
+    attachments: list[AttachmentRef] = Field(default_factory=list)
+
+
+class NudgeRequest(BaseModel):
+    by: str
+    custom_text: str | None = None
