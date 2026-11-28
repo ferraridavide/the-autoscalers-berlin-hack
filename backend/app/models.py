@@ -658,6 +658,8 @@ class RoofAnalysis(BaseModel):
     roof_shape: str | None = None
     building_function: str | None = None
     floors_above_ground: int | None = None
+    building_height_m: float | None = None
+    nearest_neighbour_m: float | None = None
     cadastre_id: str | None = None
     footprint_polygon: list[list[float]] = Field(default_factory=list)
     segments: list[RoofSegmentEstimate] = Field(default_factory=list)

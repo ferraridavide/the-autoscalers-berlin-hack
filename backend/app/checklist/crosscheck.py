@@ -2,9 +2,50 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from app.models import Evidence, FilledItem, PhotoCheck, PointCheck
+from app.models import Evidence, FilledItem, PhotoCheck, PointCheck, PropertyMetadata
+
+
+def parse_desired_kwp(raw: Any) -> float | None:
+    """Extract desired PV system size in kWp from free-text values like '15 kWp' or '12-15 kW'."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if 0.5 <= val <= 500.0 else None
+    text = str(raw).strip().replace(",", ".")
+    if not text:
+        return None
+    # Prefer numbers explicitly tagged with kWp / kW, otherwise fall back to first standalone number.
+    tagged = re.findall(r"(\d+(?:\.\d+)?)\s*(?:-\s*(\d+(?:\.\d+)?))?\s*kwp?", text, flags=re.I)
+    if tagged:
+        val = float(tagged[0][0])
+        return val if 0.5 <= val <= 500.0 else None
+    nums = re.findall(r"\b(\d+(?:\.\d+)?)\b", text)
+    if nums:
+        val = float(nums[0])
+        return val if 0.5 <= val <= 500.0 else None
+    return None
+
+
+def _stated_neighbour_min_m(raw: Any) -> float | None:
+    """Return the lower bound (m) of a stated hp_neighbour_distance selection."""
+    if raw is None:
+        return None
+    s = str(raw).lower().replace("–", "-").replace(" ", "")
+    if "50" in s and (">" in s or "over" in s or "more" in s):
+        return 50.0
+    if "20-50" in s or "20_50" in s:
+        return 20.0
+    if "10-20" in s or "10_20" in s:
+        return 10.0
+    if "5-10" in s or "5_10" in s:
+        return 5.0
+    if "<5" in s or "under5" in s or "below5" in s:
+        return 0.0
+    return None
 
 
 def _all_observations(points: dict[str, PointCheck]) -> list[tuple[str, PhotoCheck, str, Any]]:
@@ -40,8 +81,12 @@ def _record_conflict(
             item.note = (item.note + " | " if item.note else "") + conflict_text
 
 
-def run_cross_checks(points: dict[str, PointCheck]) -> dict[str, PointCheck]:
-    """Run cross-point contradiction checks and return updated points dict."""
+def run_cross_checks(
+    points: dict[str, PointCheck],
+    *,
+    property_metadata: PropertyMetadata | None = None,
+) -> dict[str, PointCheck]:
+    """Run cross-point and aerial/cadastre contradiction checks and return updated points dict."""
     updated: dict[str, PointCheck] = {
         pid: pc.model_copy(deep=True) for pid, pc in points.items()
     }
@@ -137,5 +182,51 @@ def run_cross_checks(points: dict[str, PointCheck]) -> dict[str, PointCheck]:
                 )
                 ev = Evidence(type="photo", file=ph.file, quote=f"Photo shows tile type: {obs_tile}")
                 _record_conflict(updated, tile_pid, "pv_tile_type", msg, ev)
+
+    # 5. Desired PV size vs. 3D LoD2 / cadastre estimated roof PV capacity
+    if property_metadata and property_metadata.roof:
+        roof = property_metadata.roof
+        if "pv_desired_size" in items_by_id and roof.estimated_pv_capacity_kwp:
+            size_pid, size_item = items_by_id["pv_desired_size"]
+            desired_kwp = parse_desired_kwp(size_item.value)
+            est_kwp = roof.estimated_pv_capacity_kwp
+            if desired_kwp is not None and est_kwp > 0 and desired_kwp > est_kwp * 1.25:
+                pitch_txt = (
+                    f"{roof.roof_pitch_deg:.1f}°"
+                    if roof.roof_pitch_deg is not None
+                    else "estimated"
+                )
+                area_txt = (
+                    f"{roof.true_roof_area_m2:.1f} m²"
+                    if roof.true_roof_area_m2 is not None
+                    else "unknown area"
+                )
+                msg = (
+                    f"Homeowner requested ~{desired_kwp:.1f} kWp, but 3D roof analysis "
+                    f"({area_txt} sloped roof at {pitch_txt}) estimates max ~{est_kwp:.1f} kWp."
+                )
+                ev = Evidence(
+                    type="derived",
+                    quote=(
+                        f"3D roof estimate: {area_txt} sloped, usable "
+                        f"{roof.usable_pv_area_m2 or 0:.1f} m² (~{est_kwp:.1f} kWp)"
+                    ),
+                )
+                _record_conflict(updated, size_pid, "pv_desired_size", msg, ev)
+
+        # 6. Stated heat pump neighbour distance vs. ALKIS/LoD2 nearest building distance
+        if "hp_neighbour_distance" in items_by_id and roof.nearest_neighbour_m is not None:
+            nd_pid, nd_item = items_by_id["hp_neighbour_distance"]
+            stated_min = _stated_neighbour_min_m(nd_item.value)
+            if stated_min is not None and stated_min >= 10.0 and roof.nearest_neighbour_m < 5.0:
+                msg = (
+                    f"Homeowner stated neighbour distance '{nd_item.display_value or nd_item.value}', "
+                    f"but cadastre building footprints show an adjacent building ~{roof.nearest_neighbour_m:.1f} m away."
+                )
+                ev = Evidence(
+                    type="derived",
+                    quote=f"Cadastre nearest neighbour building: ~{roof.nearest_neighbour_m:.1f} m",
+                )
+                _record_conflict(updated, nd_pid, "hp_neighbour_distance", msg, ev)
 
     return updated

@@ -70,3 +70,27 @@ rules:
       - pv_roof_photos
     tavily_query: "solar PV roof shading chimney dormer layout planning"
     fallback_guidance_url: null
+
+  - flag_id: flag_pv_size_exceeds_roof
+    level: medium
+    needs_site_visit: false
+    text: >-
+      Desired PV system size exceeds aerial/3D roof capacity estimate — review roof
+      layout and adjust system sizing with the homeowner.
+    item_ids:
+      - pv_desired_size
+      - pv_roof_photos
+    tavily_query: "solar PV roof area sizing kWp m2 Germany"
+    fallback_guidance_url: null
+
+  - flag_id: flag_neighbour_distance_mismatch
+    level: medium
+    needs_site_visit: false
+    text: >-
+      Cadastre building geometry shows a neighbouring building closer than stated —
+      verify heat pump outdoor unit placement and TA Lärm noise clearance.
+    item_ids:
+      - hp_neighbour_distance
+      - hp_outdoor_location_photo
+    tavily_query: "heat pump TA Laerm neighbour distance noise regulations Germany"
+    fallback_guidance_url: "https://www.waermepumpe.de/schallrechner/"

@@ -263,7 +263,12 @@ class AgentOrchestrator:
             if meta.status == "pending":
                 meta.status = "partial"
             meta.enriched_at = utc_now()
-            meta = recompute_roof_and_solar_metrics(meta)
+            manual_geometry_override = (
+                req.flat_footprint_m2 is not None or req.roof_pitch_deg is not None
+            )
+            meta = recompute_roof_and_solar_metrics(
+                meta, prefer_segments=not manual_geometry_override
+            )
 
             audit = self._store.save_installation_state(
                 audit_id=audit.audit_id,

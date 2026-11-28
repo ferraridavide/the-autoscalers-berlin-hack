@@ -352,22 +352,57 @@ export interface MismatchSummary {
   suggestion: DecisionSuggestion
 }
 
+export interface RoofSegmentEstimate {
+  segment_id: string
+  pitch_deg: number
+  azimuth_deg: number
+  area_m2: number
+  usable_area_m2?: number | null
+  sunshine_hours_year?: number | null
+}
+
+export interface SatelliteImagery {
+  provider: string
+  license?: string | null
+  resolution_cm?: number | null
+  media_id?: string | null
+  image_url?: string | null
+  thumbnail_url?: string | null
+  bbox?: number[]
+  captured_at?: string | null
+}
+
 export interface PropertyMetadata {
   status: 'pending' | 'ready' | 'partial' | 'failed'
   roof?: {
     flat_footprint_m2?: number | null
     roof_pitch_deg?: number | null
+    pitch_is_assumed?: boolean
     true_roof_area_m2?: number | null
     usable_pv_area_m2?: number | null
     estimated_pv_capacity_kwp?: number | null
+    dominant_azimuth_deg?: number | null
     roof_shape?: string | null
+    building_function?: string | null
+    floors_above_ground?: number | null
+    building_height_m?: number | null
+    nearest_neighbour_m?: number | null
+    cadastre_id?: string | null
+    segments?: RoofSegmentEstimate[]
     max_panel_count?: number | null
   }
   solar?: {
     annual_yield_kwh_per_kwp?: number | null
     estimated_annual_generation_kwh?: number | null
+    optimal_tilt_deg?: number | null
+    optimal_azimuth_deg?: number | null
+    radiation_db?: string | null
   }
+  imagery?: SatelliteImagery | null
+  data_sources?: string[]
   disclaimer?: string
+  agent_context_summary?: string | null
+  enriched_at?: string | null
 }
 
 export interface AuditSummary {

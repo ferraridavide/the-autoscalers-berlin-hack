@@ -10,7 +10,8 @@ from typing import Any
 
 import yaml
 
-from app.models import Evidence, FilledItem, Flag, PhotoCheck, PointCheck
+from app.checklist.crosscheck import _stated_neighbour_min_m, parse_desired_kwp
+from app.models import Evidence, FilledItem, Flag, PhotoCheck, PointCheck, PropertyMetadata
 
 RULES_YAML_PATH = Path(__file__).resolve().parent / "rules.yaml"
 TAVILY_CACHE_PATH = Path(__file__).resolve().parents[2] / "cache" / "tavily_guidance.json"
@@ -100,8 +101,9 @@ def evaluate_flags(
     points: dict[str, PointCheck],
     *,
     allow_live_tavily: bool = True,
+    property_metadata: PropertyMetadata | None = None,
 ) -> list[Flag]:
-    """Evaluate all 6 domain flag rules across checklist items and photo observations."""
+    """Evaluate domain flag rules across checklist items, photo observations, and 3D roof intel."""
     rules = load_flag_rules()
     items, photos = _collect_all(points)
     flags: list[Flag] = []
@@ -299,5 +301,87 @@ def evaluate_flags(
                 guidance_url=None,
             )
         )
+
+    # 7. Desired PV size exceeds 3D LoD2 / cadastre estimated roof capacity
+    if property_metadata and property_metadata.roof:
+        roof = property_metadata.roof
+        size_item = items.get("pv_desired_size")
+        if (
+            size_item
+            and size_item.status != "not_applicable"
+            and roof.estimated_pv_capacity_kwp
+            and "flag_pv_size_exceeds_roof" in rules
+        ):
+            desired_kwp = parse_desired_kwp(size_item.value)
+            est_kwp = roof.estimated_pv_capacity_kwp
+            if desired_kwp is not None and est_kwp > 0 and desired_kwp > est_kwp * 1.25:
+                rule = rules["flag_pv_size_exceeds_roof"]
+                pitch_part = (
+                    f" at {roof.roof_pitch_deg:.1f}° pitch"
+                    if roof.roof_pitch_deg is not None
+                    else ""
+                )
+                area_part = (
+                    f"{roof.true_roof_area_m2:.1f} m² sloped roof{pitch_part}"
+                    if roof.true_roof_area_m2 is not None
+                    else "aerial roof model"
+                )
+                ev = [
+                    Evidence(
+                        type="derived",
+                        quote=f"Requested ~{desired_kwp:.1f} kWp vs. est. capacity ~{est_kwp:.1f} kWp ({area_part})",
+                    )
+                ]
+                if size_item.evidence:
+                    ev.extend(size_item.evidence[:1])
+                flags.append(
+                    Flag(
+                        flag_id="flag_pv_size_exceeds_roof",
+                        level=rule["level"],
+                        text=(
+                            f"Desired PV size (~{desired_kwp:.1f} kWp) exceeds estimated roof capacity "
+                            f"(~{est_kwp:.1f} kWp from {area_part}). Review sizing before quoting."
+                        ),
+                        item_ids=list(rule["item_ids"]),
+                        evidence=ev,
+                        needs_site_visit=bool(rule["needs_site_visit"]),
+                        guidance_url=rule.get("fallback_guidance_url"),
+                    )
+                )
+
+        # 8. Heat pump neighbour distance discrepancy vs. ALKIS/LoD2 cadastre polygons
+        nd_item = items.get("hp_neighbour_distance")
+        if (
+            hp_relevant
+            and nd_item
+            and nd_item.status != "not_applicable"
+            and roof.nearest_neighbour_m is not None
+            and "flag_neighbour_distance_mismatch" in rules
+        ):
+            stated_min = _stated_neighbour_min_m(nd_item.value)
+            if stated_min is not None and stated_min >= 10.0 and roof.nearest_neighbour_m < 5.0:
+                rule = rules["flag_neighbour_distance_mismatch"]
+                ev = [
+                    Evidence(
+                        type="derived",
+                        quote=f"Cadastre shows nearest neighbouring building ~{roof.nearest_neighbour_m:.1f} m away",
+                    )
+                ]
+                if nd_item.evidence:
+                    ev.extend(nd_item.evidence[:1])
+                flags.append(
+                    Flag(
+                        flag_id="flag_neighbour_distance_mismatch",
+                        level=rule["level"],
+                        text=(
+                            f"Cadastre footprints show a neighbouring building ~{roof.nearest_neighbour_m:.1f} m away "
+                            f"(homeowner stated {nd_item.display_value or nd_item.value}). Verify TA Lärm noise clearance."
+                        ),
+                        item_ids=list(rule["item_ids"]),
+                        evidence=ev,
+                        needs_site_visit=bool(rule["needs_site_visit"]),
+                        guidance_url=rule.get("fallback_guidance_url"),
+                    )
+                )
 
     return flags

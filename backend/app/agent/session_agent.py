@@ -39,6 +39,7 @@ from app.models import (
     ChatMessage,
     ChecklistItem,
     ChecklistPart,
+    Evidence,
     FilledItem,
     MessageSender,
     PhotoCheck,
@@ -208,7 +209,11 @@ class SiteCheckSessionAgent:
         return "\n".join(p for p in parts if p)
 
     def _build_installer_todo_points(self, audit: AuditDetail) -> dict[str, PointCheck]:
-        """Pre-populate installer-only points as installer_todo in homeowner mode."""
+        """Pre-populate installer-only points as installer_todo in homeowner mode.
+
+        If 3D LoD2 / LiDAR property enrichment already measured a non-assumed roof pitch,
+        pre-fill pv_roof_pitch with derived evidence so planners immediately see the angle.
+        """
         if audit.mode != "homeowner":
             return {}
         # If caller explicitly scoped ordered_point_ids without installer points, don't inject extras
@@ -218,12 +223,47 @@ class SiteCheckSessionAgent:
         else:
             installer_pts = get_installer_points()
 
+        measured_pitch_item: FilledItem | None = None
+        if audit.property_metadata and audit.property_metadata.roof:
+            roof = audit.property_metadata.roof
+            if roof.roof_pitch_deg is not None and not roof.pitch_is_assumed:
+                pitch_meta = self._items_by_id.get("pv_roof_pitch")
+                area_bit = (
+                    f", sloped area ~{roof.true_roof_area_m2:.1f} m²"
+                    if roof.true_roof_area_m2 is not None
+                    else ""
+                )
+                shape_bit = f", shape: {roof.roof_shape}" if roof.roof_shape else ""
+                sources_bit = ", ".join(audit.property_metadata.data_sources) or "3D LoD2"
+                measured_pitch_item = FilledItem(
+                    item_id="pv_roof_pitch",
+                    title=pitch_meta.title if pitch_meta else "Roof pitch",
+                    value=f"{roof.roof_pitch_deg:.1f}°",
+                    display_value=f"{roof.roof_pitch_deg:.1f}° (3D aerial estimate)",
+                    confidence=0.85,
+                    evidence=[
+                        Evidence(
+                            type="derived",
+                            quote=(
+                                f"Measured roof pitch {roof.roof_pitch_deg:.1f}°{area_bit}"
+                                f"{shape_bit} ({sources_bit})"
+                            ),
+                        )
+                    ],
+                    status="complete",
+                    source="ai",
+                    note="Pre-filled from 3D LoD2 / aerial roof geometry (planning estimate; verify on site).",
+                )
+
         result: dict[str, PointCheck] = {}
         for pt in installer_pts:
             if pt.point_id in audit.checklist.points:
                 continue
             items_map: dict[str, FilledItem] = {}
             for iid in pt.item_ids:
+                if iid == "pv_roof_pitch" and measured_pitch_item is not None:
+                    items_map[iid] = measured_pitch_item
+                    continue
                 meta = self._items_by_id.get(iid)
                 items_map[iid] = FilledItem(
                     item_id=iid,
@@ -233,11 +273,14 @@ class SiteCheckSessionAgent:
                     source="ai",
                     note="Installer-only field — never asked of homeowner for safety.",
                 )
+            all_prefilled = bool(items_map) and all(
+                it.status == "complete" for it in items_map.values()
+            )
             result[pt.point_id] = PointCheck(
                 point_id=pt.point_id,
                 title=pt.title,
-                verdict="skipped",
-                missing=["Installer technical verification needed"],
+                verdict="complete" if all_prefilled else "skipped",
+                missing=[] if all_prefilled else ["Installer technical verification needed"],
                 items=items_map,
                 attempts=0,
             )
@@ -735,9 +778,15 @@ class SiteCheckSessionAgent:
 
     async def finalize(self, audit: AuditDetail) -> FinalizeResult:
         """Compute cross-point contradictions, domain risk flags, and explainable mismatch score."""
-        checked = run_cross_checks(audit.checklist.points)
+        checked = run_cross_checks(
+            audit.checklist.points, property_metadata=audit.property_metadata
+        )
         checked = self._apply_mirroring_and_photo_quality(checked)
-        flags = evaluate_flags(checked, allow_live_tavily=self.allow_live_tavily)
+        flags = evaluate_flags(
+            checked,
+            allow_live_tavily=self.allow_live_tavily,
+            property_metadata=audit.property_metadata,
+        )
         mismatch = compute_mismatch(checked, flags)
         return FinalizeResult(flags=flags, mismatch=mismatch)
 
@@ -792,9 +841,13 @@ class SiteCheckSessionAgent:
                 turn_id=f"transcript_{pid}",
             )
 
-        checked = run_cross_checks(all_points)
+        checked = run_cross_checks(all_points, property_metadata=audit.property_metadata)
         checked = self._apply_mirroring_and_photo_quality(checked)
-        flags = evaluate_flags(checked, allow_live_tavily=self.allow_live_tavily)
+        flags = evaluate_flags(
+            checked,
+            allow_live_tavily=self.allow_live_tavily,
+            property_metadata=audit.property_metadata,
+        )
         mismatch = compute_mismatch(checked, flags)
         return AgentResult(
             outbound_messages=[
