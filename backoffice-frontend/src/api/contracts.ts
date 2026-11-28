@@ -378,9 +378,12 @@ export interface PropertyMetadata {
     flat_footprint_m2?: number | null
     roof_pitch_deg?: number | null
     pitch_is_assumed?: boolean
+    pitch_error_deg?: number | null
     true_roof_area_m2?: number | null
+    roof_area_error_pct?: number | null
     usable_pv_area_m2?: number | null
     estimated_pv_capacity_kwp?: number | null
+    pv_capacity_error_pct?: number | null
     dominant_azimuth_deg?: number | null
     roof_shape?: string | null
     building_function?: string | null

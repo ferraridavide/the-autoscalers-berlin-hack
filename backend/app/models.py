@@ -651,9 +651,12 @@ class RoofAnalysis(BaseModel):
     flat_footprint_m2: float | None = None
     roof_pitch_deg: float | None = None
     pitch_is_assumed: bool = True
+    pitch_error_deg: float | None = None
     true_roof_area_m2: float | None = None
+    roof_area_error_pct: float | None = None
     usable_pv_area_m2: float | None = None
     estimated_pv_capacity_kwp: float | None = None
+    pv_capacity_error_pct: float | None = None
     dominant_azimuth_deg: float | None = None
     roof_shape: str | None = None
     building_function: str | None = None

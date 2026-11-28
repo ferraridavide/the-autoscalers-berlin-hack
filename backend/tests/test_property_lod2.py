@@ -183,7 +183,23 @@ def test_parse_lod2_gable_building_and_neighbour_distance() -> None:
     # Only south half (~61 m^2 * 0.65 ~= 39.7 m^2) is usable; north 35 deg slope is excluded
     assert meta.roof.usable_pv_area_m2 == pytest.approx((expected_total_3d / 2.0) * 0.65, abs=0.5)
     assert meta.roof.max_panel_count is not None and meta.roof.max_panel_count >= 15
+    assert meta.roof.pitch_error_deg == 3.0
+    assert meta.roof.roof_area_error_pct == 8.0
+    assert meta.roof.pv_capacity_error_pct == 15.0
     assert "3D measured" in (meta.agent_context_summary or "")
+
+    # Verify assumed-pitch fallback reports wider uncertainty margins
+    assumed_meta = recompute_roof_and_solar_metrics(
+        PropertyMetadata(
+            status="ready",
+            roof=RoofAnalysis(flat_footprint_m2=100.0),
+            data_sources=["berlin_gdi_alkis_wfs"],
+        )
+    )
+    assert assumed_meta.roof.pitch_is_assumed is True
+    assert assumed_meta.roof.pitch_error_deg == 15.0
+    assert assumed_meta.roof.roof_area_error_pct == 20.0
+    assert assumed_meta.roof.pv_capacity_error_pct == 25.0
 
 
 def test_roof_shape_normalizer_and_neighbour_distance_helper() -> None:

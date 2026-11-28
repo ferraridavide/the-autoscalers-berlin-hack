@@ -456,6 +456,31 @@ def recompute_roof_and_solar_metrics(
             roof.estimated_pv_capacity_kwp * solar.annual_yield_kwh_per_kwp, 0
         )
 
+    # Estimate realistic measurement uncertainty bounds based on data provenance.
+    sources = set(updated.data_sources)
+    if roof.flat_footprint_m2 is not None or roof.true_roof_area_m2 is not None:
+        if "google_solar_api" in sources and prefer_segments and not roof.pitch_is_assumed:
+            roof.pitch_error_deg = 2.0
+            roof.roof_area_error_pct = 5.0
+            roof.pv_capacity_error_pct = 10.0
+        elif (
+            ("germany_lod2_3d_roof" in sources or (prefer_segments and bool(roof.segments)))
+            and not roof.pitch_is_assumed
+        ):
+            roof.pitch_error_deg = 3.0
+            roof.roof_area_error_pct = 8.0
+            roof.pv_capacity_error_pct = 15.0
+        elif not roof.pitch_is_assumed:
+            # Installer-supplied pitch + cadastre/manual footprint
+            roof.pitch_error_deg = 2.0
+            roof.roof_area_error_pct = 8.0
+            roof.pv_capacity_error_pct = 15.0
+        else:
+            # 2D footprint with assumed default 35 deg pitch
+            roof.pitch_error_deg = 15.0
+            roof.roof_area_error_pct = 20.0
+            roof.pv_capacity_error_pct = 25.0
+
     updated.agent_context_summary = build_agent_context_summary(updated)
     return updated
 

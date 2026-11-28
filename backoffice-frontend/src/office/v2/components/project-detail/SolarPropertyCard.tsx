@@ -211,6 +211,24 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
   const segments = roof?.segments ?? []
   const dataSources = metadata.data_sources ?? []
 
+  // Resolve error margins from backend (with provenance-aware fallback for cached audits)
+  const hasGoogleSolar = dataSources.includes('google_solar_api')
+  const hasLod2 = dataSources.includes('germany_lod2_3d_roof') || segments.length > 0
+  const pitchErrorDeg =
+    roof?.pitch_error_deg ??
+    (pitchIsAssumed ? 15 : hasGoogleSolar ? 2 : hasLod2 ? 3 : 2)
+  const roofAreaErrorPct =
+    roof?.roof_area_error_pct ??
+    (pitchIsAssumed ? 20 : hasGoogleSolar ? 5 : 8)
+  const pvErrorPct =
+    roof?.pv_capacity_error_pct ??
+    (pitchIsAssumed ? 25 : hasGoogleSolar ? 10 : 15)
+
+  const capacityMin =
+    capacityKwp != null ? capacityKwp * (1 - pvErrorPct / 100) : null
+  const capacityMax =
+    capacityKwp != null ? capacityKwp * (1 + pvErrorPct / 100) : null
+
   const utilizationPct =
     trueArea != null && usableArea != null && trueArea > 0
       ? Math.min(100, Math.round((usableArea / trueArea) * 100))
@@ -282,9 +300,19 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
       {/* Primary Solar KPI Grid */}
       <div className="mt-4 grid grid-cols-2 gap-2.5">
         <div className="rounded-lg border border-emerald-200/70 bg-emerald-50/45 px-3 py-2.5">
-          <div className="flex items-center gap-1 text-[11px] font-medium text-emerald-800/80">
-            <Zap className="h-3 w-3 text-emerald-600" />
-            Est. PV Capacity
+          <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-emerald-800/80">
+            <span className="inline-flex items-center gap-1">
+              <Zap className="h-3 w-3 text-emerald-600" />
+              Est. PV Capacity
+            </span>
+            {capacityKwp != null && (
+              <span
+                className="rounded bg-emerald-100/80 px-1 py-0.25 font-mono text-[10px] font-semibold text-emerald-800 tabular-nums"
+                title="Estimated uncertainty margin before obstacle/shading survey"
+              >
+                ±{formatNumber(pvErrorPct, 0)}%
+              </span>
+            )}
           </div>
           <p className="mt-1 font-mono text-lg font-bold tracking-tight text-slate-900 tabular-nums">
             {capacityKwp != null ? `${formatNumber(capacityKwp, 1)}` : '—'}
@@ -292,12 +320,24 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
               <span className="ml-1 text-xs font-medium text-slate-500">kWp</span>
             )}
           </p>
+          {capacityMin != null && capacityMax != null && (
+            <p className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+              Range: {formatNumber(capacityMin, 1)}–{formatNumber(capacityMax, 1)} kWp
+            </p>
+          )}
         </div>
 
         <div className="rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2.5">
-          <div className="flex items-center gap-1 text-[11px] font-medium text-slate-600">
-            <Sparkles className="h-3 w-3 text-amber-500" />
-            Est. Annual Gen
+          <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-600">
+            <span className="inline-flex items-center gap-1">
+              <Sparkles className="h-3 w-3 text-amber-500" />
+              Est. Annual Gen
+            </span>
+            {annualGenKwh != null && (
+              <span className="rounded bg-slate-200/70 px-1 py-0.25 font-mono text-[10px] font-semibold text-slate-600 tabular-nums">
+                ±{formatNumber(pvErrorPct, 0)}%
+              </span>
+            )}
           </div>
           <p className="mt-1 font-mono text-lg font-bold tracking-tight text-slate-900 tabular-nums">
             {annualGenKwh != null ? formatNumber(annualGenKwh, 0) : '—'}
@@ -342,6 +382,14 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
             <div className="flex flex-wrap items-baseline gap-2">
               <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
                 {formatNumber(pitch, 1)}°
+              </span>
+              <span
+                className={`font-mono text-xs font-semibold tabular-nums ${
+                  pitchIsAssumed ? 'text-amber-700' : 'text-slate-500'
+                }`}
+                title="Estimated roof angle error margin"
+              >
+                ±{formatNumber(pitchErrorDeg, 0)}°
               </span>
               <span className="text-xs text-slate-500">
                 {pitch <= 10 ? 'Flat / low slope' : pitch <= 38 ? 'Optimal PV pitch' : 'Steep pitch'}
@@ -393,12 +441,22 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
               <strong className="font-semibold text-slate-800">
                 {usableArea != null ? `${formatNumber(usableArea, 1)} m²` : '—'}
               </strong>
+              {usableArea != null && (
+                <span className="ml-1 font-mono text-[10px] text-slate-400">
+                  (±{formatNumber(pvErrorPct, 0)}%)
+                </span>
+              )}
             </span>
             <span>
               True Roof:{' '}
               <strong className="font-semibold text-slate-800">
                 {trueArea != null ? `${formatNumber(trueArea, 1)} m²` : '—'}
               </strong>
+              {trueArea != null && (
+                <span className="ml-1 font-mono text-[10px] text-slate-400">
+                  (±{formatNumber(roofAreaErrorPct, 0)}%)
+                </span>
+              )}
             </span>
           </div>
         </div>
@@ -471,6 +529,30 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
           )}
         </div>
       )}
+
+      {/* Error Margin Summary */}
+      <div
+        className={`mt-3 rounded-lg border px-3 py-2 text-[11px] leading-snug ${
+          pitchIsAssumed
+            ? 'border-amber-200/80 bg-amber-50/60 text-amber-900'
+            : 'border-slate-200/80 bg-slate-50/70 text-slate-600'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+          <span>Estimated Error Margin</span>
+          <span className="font-mono text-[10px] tabular-nums">
+            Angle ±{formatNumber(pitchErrorDeg, 0)}° · Area ±{formatNumber(roofAreaErrorPct, 0)}% · PV ±
+            {formatNumber(pvErrorPct, 0)}%
+          </span>
+        </div>
+        <p className="mt-0.5 text-[10px] opacity-85">
+          {pitchIsAssumed
+            ? 'Default 35° pitch assumed from 2D footprint — confirm actual slope, dormers, and shading during review.'
+            : hasGoogleSolar
+              ? 'Derived from aerial LiDAR DSM; verify small roof obstructions and shading on site.'
+              : 'Derived from generalized German 3D LoD2 laser-scan models; small dormers, chimneys, skylights, and tree shading are not modeled.'}
+        </p>
+      </div>
 
       {/* Data Sources & Disclaimer */}
       {dataSources.length > 0 && (
