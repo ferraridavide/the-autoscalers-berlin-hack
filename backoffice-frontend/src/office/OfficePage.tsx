@@ -19,6 +19,7 @@ import {
   RotateCcw,
   Search,
   User,
+  XCircle,
 } from 'lucide-react'
 import { createPlatformClient } from '../api'
 import type {
@@ -460,10 +461,8 @@ export function OfficePage() {
                                 key={audit.audit_id}
                                 type="button"
                                 onClick={() => setSelectedAuditId(audit.audit_id)}
-                                className={`w-full space-y-1.5 p-3.5 text-left transition-colors ${
-                                  isSelected
-                                    ? 'bg-emerald-50/80 ring-1 ring-inset ring-emerald-300'
-                                    : 'hover:bg-slate-50'
+                                className={`w-full space-y-1.5 p-3.5 text-left transition-colors focus:outline-none ${
+                                  isSelected ? 'bg-slate-200/80' : 'hover:bg-slate-50'
                                 }`}
                               >
                                 <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
@@ -513,11 +512,9 @@ export function OfficePage() {
           )}
 
           {!selectedAuditId ? (
-            <div className="h-full p-6">
-              <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-                <ClipboardList className="mb-3 h-10 w-10 text-slate-300" />
-                <p className="text-sm font-medium text-slate-600">select an visit to view data</p>
-              </div>
+            <div className="flex h-full min-h-[320px] flex-col items-center justify-center p-8 text-center">
+              <ClipboardList className="mb-3 h-10 w-10 text-slate-300" />
+              <p className="text-sm font-medium text-slate-500">Select a visit to view data</p>
             </div>
           ) : loadingDetail && !selectedAudit ? (
             <div className="flex h-full min-h-[320px] items-center justify-center p-6 text-sm text-slate-500">
@@ -561,6 +558,12 @@ export function OfficePage() {
                     </div>
 
                     <div className="flex flex-wrap items-start gap-2">
+                      {(() => {
+                        const anyPointRequiresVisit = orderedPoints.some((p) =>
+                          Object.values(p.items).some((it) => it.status === 'installer_todo')
+                        )
+                        return (
+                          <>
                       <div className="flex flex-col items-center gap-0.5">
                         {selectedAudit.status === 'approved' ? (
                           <button
@@ -581,7 +584,8 @@ export function OfficePage() {
                             <CheckCircle2 className="h-3.5 w-3.5" /> Approve
                           </button>
                         )}
-                        {selectedAudit.status !== 'approved' &&
+                        {!anyPointRequiresVisit &&
+                          selectedAudit.status !== 'approved' &&
                           selectedAudit.mismatch.suggestion === 'approve' &&
                           orderedPoints.some((p) => p.verdict !== 'skipped') &&
                           orderedPoints.every(
@@ -599,7 +603,8 @@ export function OfficePage() {
                         >
                           <PhoneCall className="h-3.5 w-3.5" /> Call Client
                         </button>
-                        {selectedAudit.status !== 'approved' &&
+                        {!anyPointRequiresVisit &&
+                          selectedAudit.status !== 'approved' &&
                           selectedAudit.mismatch.suggestion === 'call' && (
                             <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                           )}
@@ -626,7 +631,8 @@ export function OfficePage() {
                         )}
                         {selectedAudit.status !== 'approved' &&
                           selectedAudit.status !== 'visit' &&
-                          selectedAudit.mismatch.suggestion === 'visit' && (
+                          (anyPointRequiresVisit ||
+                            selectedAudit.mismatch.suggestion === 'visit') && (
                             <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                           )}
                       </div>
@@ -639,7 +645,8 @@ export function OfficePage() {
                         >
                           <RotateCcw className="h-3.5 w-3.5" /> Request More Info
                         </button>
-                        {selectedAudit.status !== 'approved' &&
+                        {!anyPointRequiresVisit &&
+                          selectedAudit.status !== 'approved' &&
                           (orderedPoints.some((p) => p.verdict === 'needs_more') ||
                             !orderedPoints.some((p) => p.verdict !== 'skipped') ||
                             orderedPoints.some(
@@ -648,6 +655,9 @@ export function OfficePage() {
                             <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                           )}
                       </div>
+                          </>
+                        )
+                      })()}
                     </div>
                   </div>
 
@@ -773,6 +783,7 @@ export function OfficePage() {
                     {orderedPoints.map((point) => {
                       const items = Object.values(point.items)
                       const isPointOpen = Boolean(openPoints[point.point_id])
+                      const hasRequiresVisit = items.some((it) => it.status === 'installer_todo')
                       return (
                         <div key={point.point_id} className="bg-white">
                           <button
@@ -798,19 +809,29 @@ export function OfficePage() {
                                 {point.title || point.point_id}
                               </span>
                             </div>
-                            <span
-                              title={formatStatusLabel(point.verdict)}
-                              aria-label={formatStatusLabel(point.verdict)}
-                              className={`inline-flex items-center justify-center rounded-full p-1 ${POINT_VERDICT_BADGE[point.verdict]}`}
-                            >
-                              {point.verdict === 'complete' ? (
-                                <CheckCircle2 className="h-3.5 w-3.5" />
-                              ) : point.verdict === 'skipped' ? (
-                                <MinusCircle className="h-3.5 w-3.5" />
-                              ) : (
-                                <AlertCircle className="h-3.5 w-3.5" />
-                              )}
-                            </span>
+                            {hasRequiresVisit ? (
+                              <span
+                                title="requires visit"
+                                aria-label="requires visit"
+                                className="inline-flex items-center justify-center rounded-full bg-rose-100 p-1 text-rose-800"
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                              </span>
+                            ) : (
+                              <span
+                                title={formatStatusLabel(point.verdict)}
+                                aria-label={formatStatusLabel(point.verdict)}
+                                className={`inline-flex items-center justify-center rounded-full p-1 ${POINT_VERDICT_BADGE[point.verdict]}`}
+                              >
+                                {point.verdict === 'complete' ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                ) : point.verdict === 'skipped' ? (
+                                  <MinusCircle className="h-3.5 w-3.5" />
+                                ) : (
+                                  <AlertCircle className="h-3.5 w-3.5" />
+                                )}
+                              </span>
+                            )}
                           </button>
 
                           {isPointOpen && (
