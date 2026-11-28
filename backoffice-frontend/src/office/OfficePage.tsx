@@ -554,14 +554,20 @@ export function OfficePage() {
                   </div>
 
                   {selectedAudit.mismatch.reasons.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                      {selectedAudit.mismatch.reasons.map((r, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-1.5">
-                          <span>• {r.text}</span>
-                          <span className="font-mono text-rose-700">+{r.weight.toFixed(1)}</span>
-                        </span>
-                      ))}
-                    </div>
+                    <details className="group">
+                      <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-700">
+                        <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                        Mismatch reasons ({selectedAudit.mismatch.reasons.length})
+                      </summary>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                        {selectedAudit.mismatch.reasons.map((r, idx) => (
+                          <span key={idx} className="inline-flex items-center gap-1.5">
+                            <span>• {r.text}</span>
+                            <span className="font-mono text-rose-700">+{r.weight.toFixed(1)}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </details>
                   )}
 
                   {selectedAudit.installer_note && (
