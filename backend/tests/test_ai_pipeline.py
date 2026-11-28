@@ -348,6 +348,75 @@ def test_session_agent_full_loop_retake_followup_and_request_more(tmp_path: Path
     assert "stair beam" in (req_res.outbound_messages[0].text or "")
 
 
+def test_pre_transcribed_voice_memo_skips_duplicate_stt_and_ignores_pdf(tmp_path: Path) -> None:
+    from app.models import ChatAttachment
+
+    agent = create_session_agent(use_llm=False, use_vision_cache=False, allow_live_tavily=False)
+    audit = _make_audit(ordered_point_ids=["hp_indoor_passage"])
+    start_res = asyncio.run(agent.start_session(audit))
+    _apply_result(audit, start_res)
+
+    fake_audio = tmp_path / "memo.wav"
+    fake_audio.write_bytes(b"RIFF0000WAVE")
+    fake_pdf = tmp_path / "floorplan.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%test\n")
+
+    # Case 1: Track 1 VoiceMemoProcessor already transcribed the audio -> must NOT call transcribe_audio
+    msg_pre = ChatMessage(
+        message_id="msg_voice_pre",
+        thread_id=audit.thread_id,
+        audit_id=audit.audit_id,
+        sender=MessageSender(role="homeowner", name="Fam. Becker"),
+        text="The basement door is 72 cm wide and 192 cm high.",
+        point_id="hp_indoor_passage",
+        attachments=[
+            ChatAttachment(
+                media_id="med_voice_1",
+                kind="audio",
+                url="/api/v1/media/med_voice_1",
+                mime_type="audio/wav",
+                transcript="The basement door is 72 cm wide and 192 cm high.",
+                transcription_status="completed",
+            ),
+            ChatAttachment(
+                media_id="med_pdf_1",
+                kind="document",
+                url="/api/v1/media/med_pdf_1",
+                mime_type="application/pdf",
+            ),
+        ],
+    )
+    audit.messages.append(msg_pre)
+
+    with patch("app.agent.session_agent.transcribe_audio") as mock_stt:
+        res = asyncio.run(agent.handle_homeowner_message(audit, msg_pre, [fake_audio, fake_pdf]))
+        assert mock_stt.call_count == 0
+    assert res.audit_status == "submitted"
+    assert res.updated_points["hp_indoor_passage"].items["hp_narrowest_passage"].value == "72 cm wide x 192 cm high"
+
+    # Case 2: Standalone untranscribed audio file -> fallback transcribe_audio DOES run
+    audit2 = _make_audit(ordered_point_ids=["hp_indoor_passage"])
+    _apply_result(audit2, asyncio.run(agent.start_session(audit2)))
+    msg_raw = ChatMessage(
+        message_id="msg_voice_raw",
+        thread_id=audit2.thread_id,
+        audit_id=audit2.audit_id,
+        sender=MessageSender(role="homeowner", name="Fam. Becker"),
+        text=None,
+        point_id="hp_indoor_passage",
+    )
+    audit2.messages.append(msg_raw)
+
+    async def _fake_stt(_path: Path) -> str:
+        return "Door is 76 cm wide and 185 cm high."
+
+    with patch("app.agent.session_agent.transcribe_audio", side_effect=_fake_stt) as mock_stt2:
+        res2 = asyncio.run(agent.handle_homeowner_message(audit2, msg_raw, [fake_audio]))
+        assert mock_stt2.call_count == 1
+    assert res2.audit_status == "submitted"
+    assert res2.updated_points["hp_indoor_passage"].items["hp_narrowest_passage"].value == "76 cm wide x 185 cm high"
+
+
 def test_eval_suite_point_cases_and_simulations() -> None:
     eval_dir = Path(__file__).resolve().parents[2] / "eval"
     if str(eval_dir) not in sys.path:

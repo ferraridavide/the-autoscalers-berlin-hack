@@ -373,15 +373,37 @@ class SiteCheckSessionAgent:
         point_items = self._items_for_point(point)
         candidate_slots = self._candidate_slots_for_point(point)
 
-        # 1. Separate audio vs image media paths; transcribe audio via Gradium STT if present
+        # 1. Separate audio vs image media paths; avoid double-transcribing memos already
+        # transcribed by Track 1's VoiceMemoProcessor.
+        image_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
         audio_paths = [p for p in media_paths if p.exists() and is_audio_file(p)]
-        image_paths = [p for p in media_paths if p.exists() and not is_audio_file(p)]
+        image_paths = [
+            p for p in media_paths if p.exists() and p.suffix.lower() in image_exts
+        ]
+
+        audio_attachments = [a for a in message.attachments if a.kind == "audio"]
+        pre_transcribed = [
+            a
+            for a in audio_attachments
+            if getattr(a, "transcription_status", None) == "completed"
+            or bool((getattr(a, "transcript", None) or "").strip())
+        ]
+        all_audio_already_transcribed = bool(audio_attachments) and len(pre_transcribed) == len(
+            audio_attachments
+        )
 
         transcript_parts: list[str] = []
-        for ap in audio_paths:
-            txt = await transcribe_audio(ap)
-            if txt:
-                transcript_parts.append(txt)
+        existing_msg_text = (message.text or "").strip()
+        for att in pre_transcribed:
+            att_text = (getattr(att, "transcript", None) or "").strip()
+            if att_text and att_text not in existing_msg_text:
+                transcript_parts.append(att_text)
+
+        if audio_paths and not all_audio_already_transcribed:
+            for ap in audio_paths:
+                txt = await transcribe_audio(ap)
+                if txt and txt not in existing_msg_text:
+                    transcript_parts.append(txt)
         extra_transcript = " ".join(transcript_parts)
 
         # 2. Inspect uploaded photos concurrently (code quality + cached Gemini Vision)
