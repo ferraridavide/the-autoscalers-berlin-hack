@@ -226,6 +226,30 @@ def test_derive_flags_crosscheck_and_mismatch() -> None:
     assert mismatch.score >= 5.0
     assert len(mismatch.reasons) >= 2
 
+    # Retake-capped photo point must NOT also be double-counted as skipped_required_guided
+    failed_photo = PhotoCheck(
+        file="dark.jpg",
+        sha="shadark",
+        slot_part_id="slot_meter_cabinet_open",
+        slot_confidence=0.2,
+        on_target=False,
+        quality=PhotoQuality(blur=20.0, brightness=15.0, issues=["too_dark"]),
+        clear=False,
+    )
+    retake_capped_pts = {
+        "pv_meter_cabinet": PointCheck(
+            point_id="pv_meter_cabinet",
+            title="Meter cabinet",
+            verdict="skipped",
+            attempts=2,
+            photo_checks=[failed_photo, failed_photo],
+        )
+    }
+    mm_capped = compute_mismatch(retake_capped_pts, [])
+    assert mm_capped.score == 2.0
+    assert len(mm_capped.reasons) == 1
+    assert "after 2 attempts" in mm_capped.reasons[0].text
+
 
 def test_pii_masking_and_meter_number_normalization() -> None:
     raw = "DOB 17.03.1966, meter 1ESY1161204937, IBAN DE89370400440532013000, phone +49 151 98234410"

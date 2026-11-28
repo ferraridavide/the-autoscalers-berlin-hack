@@ -102,9 +102,11 @@ def compute_mismatch(
                 seen_conflicts[conflict] = (w, is_critical, pc.title or pid, item_ids)
 
         # Photos failed after max retakes
+        photo_failed_after_retakes = False
         if pc.attempts >= max_retakes and pc.photo_checks:
             any_accepted = any(ph.clear and ph.on_target for ph in pc.photo_checks)
             if not any_accepted:
+                photo_failed_after_retakes = True
                 reasons.append(
                     MismatchReason(
                         text=f"Photo still unclear after {pc.attempts} attempts on {pc.title or pid}",
@@ -113,8 +115,8 @@ def compute_mismatch(
                     )
                 )
 
-        # Required guided point skipped by homeowner
-        if pc.verdict == "skipped" and is_guided and pc.attempts > 0:
+        # Required guided point skipped by homeowner (don't double-count retake-capped points)
+        if pc.verdict == "skipped" and is_guided and pc.attempts > 0 and not photo_failed_after_retakes:
             reasons.append(
                 MismatchReason(
                     text=f"Required guided point skipped: {pc.title or pid}",
