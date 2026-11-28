@@ -29,7 +29,8 @@ interface ThreadListProps {
   onSelectThread: (threadId: string) => void
   onSwitchApiMode: (mode: ApiMode) => void
   onLogout: () => void
-  onSimulateIncomingAudit: () => void
+  isStartingAudit: boolean
+  onTriggerDemoAudit: () => void
   onResetMockDemo: () => void
 }
 
@@ -50,7 +51,8 @@ export function ThreadList({
   onSelectThread,
   onSwitchApiMode,
   onLogout,
-  onSimulateIncomingAudit,
+  isStartingAudit,
+  onTriggerDemoAudit,
   onResetMockDemo,
 }: ThreadListProps) {
   const [search, setSearch] = useState('')
@@ -187,16 +189,19 @@ export function ThreadList({
                 will pop up here automatically.
               </p>
             </div>
-            {apiMode === 'mock' && (
-              <button
-                type="button"
-                onClick={onSimulateIncomingAudit}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#00a884] hover:bg-[#008f70] text-white text-xs font-semibold px-3.5 py-2 transition-colors cursor-pointer"
-              >
-                <BellPlus className="w-3.5 h-3.5" />
-                Simulate incoming audit
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={isStartingAudit}
+              onClick={onTriggerDemoAudit}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[#00a884] hover:bg-[#008f70] disabled:opacity-60 text-white text-xs font-semibold px-3.5 py-2 transition-colors cursor-pointer"
+            >
+              <BellPlus className="w-3.5 h-3.5" />
+              {isStartingAudit
+                ? 'Starting audit…'
+                : apiMode === 'live'
+                  ? 'Start live demo audit'
+                  : 'Simulate incoming audit'}
+            </button>
           </div>
         ) : (
           filtered.map((thread) => {
@@ -268,17 +273,22 @@ export function ThreadList({
         )}
       </div>
 
-      {/* Mock Mode demo footer */}
-      {apiMode === 'mock' && (
-        <div className="p-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onSimulateIncomingAudit}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold py-1.5 px-2.5 transition-colors cursor-pointer"
-          >
-            <BellPlus className="w-3.5 h-3.5" />
-            Simulate audit
-          </button>
+      {/* Demo footer (works in both Live WS and Mock mode) */}
+      <div className="p-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <button
+          type="button"
+          disabled={isStartingAudit}
+          onClick={onTriggerDemoAudit}
+          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 text-emerald-800 text-xs font-semibold py-1.5 px-2.5 transition-colors cursor-pointer"
+        >
+          <BellPlus className="w-3.5 h-3.5" />
+          {isStartingAudit
+            ? 'Starting…'
+            : apiMode === 'live'
+              ? 'New live audit'
+              : 'Simulate audit'}
+        </button>
+        {apiMode === 'mock' && (
           <button
             type="button"
             onClick={onResetMockDemo}
@@ -288,8 +298,8 @@ export function ThreadList({
             <RotateCcw className="w-3.5 h-3.5" />
             Reset
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </aside>
   )
 }

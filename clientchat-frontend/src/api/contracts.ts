@@ -58,7 +58,13 @@ export function normalizePhoneNumber(phone: string): string {
 // ---------------------------------------------------------------------------
 
 export type AttachmentKind = 'image' | 'audio' | 'document'
-export type AttachmentRole = 'homeowner_photo' | 'reference_example' | 'annotated_retake'
+export type AttachmentRole =
+  | 'homeowner_photo'
+  | 'homeowner_voice'
+  | 'agent_voice'
+  | 'reference_example'
+  | 'annotated_retake'
+export type TranscriptionStatus = 'pending' | 'processing' | 'completed' | 'failed'
 export type SenderRole = 'homeowner' | 'agent' | 'installer'
 export type MessageDeliveryStatus =
   | 'sending'
@@ -77,8 +83,11 @@ export interface ChatAttachment {
   mime_type: string
   width?: number | null
   height?: number | null
+  duration_seconds?: number | null
   caption?: string | null
   role?: AttachmentRole | null
+  transcript?: string | null
+  transcription_status?: TranscriptionStatus | null
 }
 
 export interface AttachmentRef {

@@ -1,0 +1,32 @@
+# Remote Cloud Build pipeline for the SiteCheck 3DGS GPU worker image.
+# Usage:
+#   gcloud builds submit ./worker --config=./worker/cloudbuild.yaml \
+#     --substitutions=_REGION=europe-west4,_REPO=sitecheck-3dgs,_TAG=latest,_INSTALL_ML_BACKENDS=0
+
+substitutions:
+  _REGION: europe-west4
+  _REPO: sitecheck-3dgs
+  _TAG: latest
+  _INSTALL_ML_BACKENDS: "0"
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build-worker-image
+    args:
+      - build
+      - --build-arg
+      - INSTALL_ML_BACKENDS=${_INSTALL_ML_BACKENDS}
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/sitecheck-3dgs-worker:${_TAG}
+      - -f
+      - Dockerfile
+      - .
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/sitecheck-3dgs-worker:${_TAG}
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 3600s

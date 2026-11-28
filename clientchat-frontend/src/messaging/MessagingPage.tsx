@@ -32,7 +32,8 @@ export function MessagingPage() {
     uploadMedia,
     sendMessage,
     setTyping,
-    simulateIncomingAudit,
+    isStartingAudit,
+    triggerDemoAudit,
     resetMockDemo,
     dismissToast,
   } = useMessagingSession()
@@ -106,7 +107,8 @@ export function MessagingPage() {
             onSelectThread={(id) => selectThread(id)}
             onSwitchApiMode={switchApiMode}
             onLogout={logout}
-            onSimulateIncomingAudit={simulateIncomingAudit}
+            isStartingAudit={isStartingAudit}
+            onTriggerDemoAudit={() => void triggerDemoAudit()}
             onResetMockDemo={resetMockDemo}
           />
         </div>
@@ -140,20 +142,23 @@ export function MessagingPage() {
                     <span className="font-mono font-semibold text-slate-800">
                       {session.phoneNumber}
                     </span>
-                    . Select a conversation on the left, or wait for your installer to start a new
-                    site check.
+                    . Select a conversation on the left, or start a live site check to receive
+                    voice instructions and photo prompts.
                   </p>
                 </div>
-                {apiMode === 'mock' && (
-                  <button
-                    type="button"
-                    onClick={simulateIncomingAudit}
-                    className="inline-flex items-center gap-2 rounded-full bg-[#00a884] hover:bg-[#008f70] text-white text-sm font-semibold px-5 py-2.5 shadow-sm transition-colors cursor-pointer"
-                  >
-                    <BellPlus className="w-4 h-4" />
-                    Simulate incoming audit
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={isStartingAudit}
+                  onClick={() => void triggerDemoAudit()}
+                  className="inline-flex items-center gap-2 rounded-full bg-[#00a884] hover:bg-[#008f70] disabled:opacity-60 text-white text-sm font-semibold px-5 py-2.5 shadow-sm transition-colors cursor-pointer"
+                >
+                  <BellPlus className="w-4 h-4" />
+                  {isStartingAudit
+                    ? 'Starting audit…'
+                    : apiMode === 'live'
+                      ? 'Start live demo audit'
+                      : 'Simulate incoming audit'}
+                </button>
               </div>
             </div>
           )}

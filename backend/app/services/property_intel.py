@@ -1,0 +1,728 @@
+"""Property, roof surface, satellite orthophoto, and solar intelligence service.
+
+Integrates official open-data German geoportals and European solar APIs:
+1. OpenStreetMap Nominatim — address geocoding to WGS84 (lat, lon) + structured location.
+2. Berlin GDI ALKIS WFS (Open Data) — official cadastre building footprint polygons, floor count,
+   and building function for Berlin addresses.
+3. Google Solar API (optional, when GOOGLE_SOLAR_API_KEY / GOOGLE_MAPS_API_KEY is set) —
+   LiDAR roof segments, pitch, azimuth, and panel capacity.
+4. EU JRC PVGIS v5.3 — official European Commission solar irradiance, optimal tilt, and annual
+   kWh/kWp yield.
+5. Berlin GDI TrueDOP 2024 WMS (20 cm official distortion-free orthophoto for Berlin) with
+   Esri World Imagery fallback (Germany/global) — persisted directly to local object storage
+   so both the installer platform and the AI vision agent can inspect the rooftop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import httpx
+
+from app.models import (
+    GeoLocation,
+    PropertyMetadata,
+    RoofAnalysis,
+    RoofSegmentEstimate,
+    SatelliteImagery,
+    SolarPotential,
+    utc_now,
+)
+
+logger = logging.getLogger(__name__)
+
+USER_AGENT = "ReonicRemoteSiteCheck/0.2 (+https://github.com/the-autoscalers-berlin-hack)"
+EARTH_RADIUS_M = 6_371_000.0
+DEFAULT_ASSUMED_PITCH_DEG = 35.0
+USABLE_ROOF_FRACTION_PITCHED = 0.65
+USABLE_ROOF_FRACTION_FLAT = 0.55
+# Typical modern ~430 Wp PV module (~2.0 m^2) -> ~0.21 kWp / m^2 of usable roof area.
+KWP_PER_USABLE_M2 = 0.21
+
+# Bounding box of Berlin (WGS84) for official Berlin GDI open-data services.
+BERLIN_BBOX = (13.08, 52.33, 13.77, 52.68)
+
+
+@dataclass(frozen=True)
+class ImageryFetchResult:
+    """Raw satellite/orthophoto image bytes + provider metadata returned before persisting."""
+
+    image_bytes: bytes
+    mime_type: str
+    filename: str
+    imagery: SatelliteImagery
+
+
+@dataclass(frozen=True)
+class PropertyEnrichmentResult:
+    """Combined structured property metadata and optional satellite image bytes."""
+
+    metadata: PropertyMetadata
+    imagery_fetch: ImageryFetchResult | None = None
+
+
+class PropertyIntelProvider(Protocol):
+    """Pluggable provider interface for property/roof/satellite enrichment."""
+
+    async def enrich(
+        self,
+        *,
+        address: str,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        roof_pitch_deg: float | None = None,
+        flat_footprint_m2: float | None = None,
+        fetch_imagery: bool = True,
+    ) -> PropertyEnrichmentResult:
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Pure geometry & solar calculations
+# ---------------------------------------------------------------------------
+
+
+def is_in_berlin(lat: float, lon: float) -> bool:
+    min_lon, min_lat, max_lon, max_lat = BERLIN_BBOX
+    return min_lat <= lat <= max_lat and min_lon <= lon <= max_lon
+
+
+def compute_true_roof_area_m2(flat_footprint_m2: float, roof_pitch_deg: float) -> float:
+    """Compute true sloped roof surface area: flat_area / cos(pitch)."""
+    clamped = max(0.0, min(roof_pitch_deg, 75.0))
+    return round(flat_footprint_m2 / math.cos(math.radians(clamped)), 2)
+
+
+def polygon_area_m2(ring_lon_lat: list[list[float]]) -> float:
+    """Approximate geodesic area (m^2) of a small WGS84 polygon via local equirectangular projection."""
+    if len(ring_lon_lat) < 3:
+        return 0.0
+    lat0 = math.radians(sum(pt[1] for pt in ring_lon_lat) / len(ring_lon_lat))
+    m_per_deg_lat = 111_132.92
+    m_per_deg_lon = 111_412.84 * math.cos(lat0)
+
+    pts = [(pt[0] * m_per_deg_lon, pt[1] * m_per_deg_lat) for pt in ring_lon_lat]
+    area = 0.0
+    for idx in range(len(pts)):
+        x1, y1 = pts[idx]
+        x2, y2 = pts[(idx + 1) % len(pts)]
+        area += x1 * y2 - x2 * y1
+    return round(abs(area) * 0.5, 2)
+
+
+def point_in_ring(lon: float, lat: float, ring_lon_lat: list[list[float]]) -> bool:
+    """Ray-casting point-in-polygon check for [lon, lat] rings."""
+    inside = False
+    n = len(ring_lon_lat)
+    if n < 3:
+        return False
+    j = n - 1
+    for i in range(n):
+        xi, yi = ring_lon_lat[i][0], ring_lon_lat[i][1]
+        xj, yj = ring_lon_lat[j][0], ring_lon_lat[j][1]
+        intersects = ((yi > lat) != (yj > lat)) and (
+            lon < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi
+        )
+        if intersects:
+            inside = not inside
+        j = i
+    return inside
+
+
+def ring_centroid(ring_lon_lat: list[list[float]]) -> tuple[float, float]:
+    if not ring_lon_lat:
+        return 0.0, 0.0
+    pts = ring_lon_lat[:-1] if len(ring_lon_lat) > 1 and ring_lon_lat[0] == ring_lon_lat[-1] else ring_lon_lat
+    return (
+        sum(p[0] for p in pts) / len(pts),
+        sum(p[1] for p in pts) / len(pts),
+    )
+
+
+def estimate_dominant_roof_azimuth(ring_lon_lat: list[list[float]]) -> float | None:
+    """Estimate facing azimuth (degrees clockwise from North, 180=South) perpendicular to longest edge."""
+    if len(ring_lon_lat) < 3:
+        return None
+    lat0 = math.radians(sum(pt[1] for pt in ring_lon_lat) / len(ring_lon_lat))
+    m_per_deg_lat = 111_132.92
+    m_per_deg_lon = 111_412.84 * math.cos(lat0)
+
+    best_len = 0.0
+    best_dx = 0.0
+    best_dy = 0.0
+    for i in range(len(ring_lon_lat) - 1):
+        dx = (ring_lon_lat[i + 1][0] - ring_lon_lat[i][0]) * m_per_deg_lon
+        dy = (ring_lon_lat[i + 1][1] - ring_lon_lat[i][1]) * m_per_deg_lat
+        length = math.hypot(dx, dy)
+        if length > best_len:
+            best_len = length
+            best_dx, best_dy = dx, dy
+
+    if best_len <= 0.1:
+        return None
+    # Edge bearing clockwise from North (0..360); roof slope faces perpendicular (+90 deg).
+    edge_bearing = (math.degrees(math.atan2(best_dx, best_dy)) + 360.0) % 360.0
+    cand1 = (edge_bearing + 90.0) % 360.0
+    cand2 = (edge_bearing + 270.0) % 360.0
+    # Prefer the more southern-facing slope (closest to 180 deg) as primary PV orientation.
+    diff1 = abs(((cand1 - 180.0 + 180.0) % 360.0) - 180.0)
+    diff2 = abs(((cand2 - 180.0 + 180.0) % 360.0) - 180.0)
+    return round(cand1 if diff1 <= diff2 else cand2, 1)
+
+
+def compute_square_bbox(lat: float, lon: float, half_size_m: float = 24.0) -> list[float]:
+    """Return [min_lon, min_lat, max_lon, max_lat] for a square centered on (lat, lon)."""
+    d_lat = half_size_m / 111_132.92
+    d_lon = half_size_m / (111_412.84 * max(math.cos(math.radians(lat)), 0.1))
+    return [
+        round(lon - d_lon, 7),
+        round(lat - d_lat, 7),
+        round(lon + d_lon, 7),
+        round(lat + d_lat, 7),
+    ]
+
+
+def recompute_roof_and_solar_metrics(metadata: PropertyMetadata) -> PropertyMetadata:
+    """Recompute true sloped roof area, usable PV area, kWp, annual kWh, and agent summary."""
+    updated = metadata.model_copy(deep=True)
+    roof = updated.roof
+    solar = updated.solar
+
+    if roof.flat_footprint_m2 is not None and roof.flat_footprint_m2 > 0:
+        if roof.roof_pitch_deg is None:
+            roof.roof_pitch_deg = DEFAULT_ASSUMED_PITCH_DEG
+            roof.pitch_is_assumed = True
+        roof.true_roof_area_m2 = compute_true_roof_area_m2(
+            roof.flat_footprint_m2, roof.roof_pitch_deg
+        )
+        usable_ratio = (
+            USABLE_ROOF_FRACTION_FLAT
+            if roof.roof_pitch_deg < 10.0
+            else USABLE_ROOF_FRACTION_PITCHED
+        )
+        roof.usable_pv_area_m2 = round(roof.true_roof_area_m2 * usable_ratio, 2)
+        roof.estimated_pv_capacity_kwp = round(roof.usable_pv_area_m2 * KWP_PER_USABLE_M2, 2)
+
+    if (
+        roof.estimated_pv_capacity_kwp is not None
+        and solar.annual_yield_kwh_per_kwp is not None
+    ):
+        solar.estimated_annual_generation_kwh = round(
+            roof.estimated_pv_capacity_kwp * solar.annual_yield_kwh_per_kwp, 0
+        )
+
+    updated.agent_context_summary = build_agent_context_summary(updated)
+    return updated
+
+
+def build_agent_context_summary(metadata: PropertyMetadata) -> str:
+    """Build a concise plain-text brief for the AI SessionAgent to reason over."""
+    parts: list[str] = []
+    if metadata.location:
+        loc = metadata.location
+        addr = loc.formatted_address or f"{loc.latitude:.5f}, {loc.longitude:.5f}"
+        parts.append(f"Location: {addr} ({loc.latitude:.5f}, {loc.longitude:.5f}).")
+
+    roof = metadata.roof
+    if roof.flat_footprint_m2 is not None:
+        pitch_label = (
+            f"{roof.roof_pitch_deg:.0f}° assumed"
+            if roof.pitch_is_assumed and roof.roof_pitch_deg is not None
+            else (f"{roof.roof_pitch_deg:.1f}° measured" if roof.roof_pitch_deg is not None else "unknown pitch")
+        )
+        roof_bits = [f"flat footprint ~{roof.flat_footprint_m2:.1f} m²"]
+        if roof.true_roof_area_m2 is not None:
+            roof_bits.append(f"true sloped roof area ~{roof.true_roof_area_m2:.1f} m² ({pitch_label})")
+        if roof.usable_pv_area_m2 is not None:
+            roof_bits.append(f"est. usable PV area ~{roof.usable_pv_area_m2:.1f} m²")
+        if roof.estimated_pv_capacity_kwp is not None:
+            roof_bits.append(f"est. capacity ~{roof.estimated_pv_capacity_kwp:.1f} kWp")
+        if roof.dominant_azimuth_deg is not None:
+            roof_bits.append(f"primary slope azimuth ~{roof.dominant_azimuth_deg:.0f}°")
+        if roof.floors_above_ground is not None:
+            roof_bits.append(f"{roof.floors_above_ground} above-ground floor(s)")
+        if roof.building_function:
+            roof_bits.append(f"building type: {roof.building_function}")
+        parts.append("Roof/Cadastre: " + ", ".join(roof_bits) + ".")
+
+    solar = metadata.solar
+    if solar.annual_yield_kwh_per_kwp is not None:
+        solar_bits = [f"PVGIS specific yield ~{solar.annual_yield_kwh_per_kwp:.0f} kWh/kWp/yr"]
+        if solar.optimal_tilt_deg is not None:
+            solar_bits.append(f"optimal tilt {solar.optimal_tilt_deg:.0f}°")
+        if solar.estimated_annual_generation_kwh is not None:
+            solar_bits.append(f"est. output ~{solar.estimated_annual_generation_kwh:,.0f} kWh/yr")
+        parts.append("Solar: " + ", ".join(solar_bits) + ".")
+
+    if metadata.imagery:
+        parts.append(
+            f"Aerial imagery available ({metadata.imagery.provider}, "
+            f"media_id={metadata.imagery.media_id or 'pending'})."
+        )
+
+    if not parts:
+        return "No external geospatial/satellite property data available yet."
+
+    parts.append("Note: Satellite/cadastre values are non-binding planning estimates.")
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Live geospatial/satellite/solar provider implementation
+# ---------------------------------------------------------------------------
+
+
+class LivePropertyIntelService:
+    """Async geospatial + cadastre + satellite orthophoto + solar enrichment service."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 8.0,
+        google_solar_api_key: str | None = None,
+    ) -> None:
+        self._timeout = timeout_seconds
+        self._google_solar_api_key = (
+            google_solar_api_key
+            or os.getenv("GOOGLE_SOLAR_API_KEY")
+            or os.getenv("GOOGLE_MAPS_API_KEY")
+        )
+
+    async def enrich(
+        self,
+        *,
+        address: str,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        roof_pitch_deg: float | None = None,
+        flat_footprint_m2: float | None = None,
+        fetch_imagery: bool = True,
+    ) -> PropertyEnrichmentResult:
+        errors: list[str] = []
+        data_sources: list[str] = []
+
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(self._timeout),
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+        ) as client:
+            location: GeoLocation | None = None
+            if latitude is not None and longitude is not None:
+                location = GeoLocation(
+                    latitude=latitude,
+                    longitude=longitude,
+                    formatted_address=address,
+                    geocoder_source="provided",
+                )
+            else:
+                try:
+                    location = await self._geocode_nominatim(client, address)
+                    if location is not None:
+                        data_sources.append("osm_nominatim")
+                except Exception as exc:
+                    logger.warning("Nominatim geocoding failed for %r: %s", address, exc)
+                    errors.append(f"Geocoding failed: {exc}")
+
+            if location is None:
+                meta = PropertyMetadata(
+                    status="failed",
+                    data_sources=data_sources,
+                    errors=errors or [f"Could not geocode address: {address}"],
+                    enriched_at=utc_now(),
+                )
+                meta = recompute_roof_and_solar_metrics(meta)
+                return PropertyEnrichmentResult(metadata=meta, imagery_fetch=None)
+
+            lat, lon = location.latitude, location.longitude
+
+            tasks: list[Any] = [
+                self._fetch_pvgis(client, lat, lon),
+                self._fetch_cadastre_footprint(client, lat, lon),
+                self._fetch_google_solar(client, lat, lon)
+                if self._google_solar_api_key
+                else _noop_none(),
+                self._fetch_satellite_imagery(client, lat, lon)
+                if fetch_imagery
+                else _noop_none(),
+            ]
+            pvgis_res, cadastre_res, google_res, imagery_res = await asyncio.gather(
+                *tasks, return_exceptions=True
+            )
+
+        roof = RoofAnalysis()
+        solar = SolarPotential()
+        imagery_fetch: ImageryFetchResult | None = None
+
+        # 1. Process cadastre footprint (Berlin ALKIS Open Data)
+        if isinstance(cadastre_res, Exception):
+            logger.warning("Cadastre lookup failed: %s", cadastre_res)
+            errors.append(f"Cadastre lookup failed: {cadastre_res}")
+        elif isinstance(cadastre_res, dict):
+            data_sources.append(cadastre_res["source"])
+            roof.flat_footprint_m2 = cadastre_res.get("flat_footprint_m2")
+            roof.footprint_polygon = cadastre_res.get("footprint_polygon", [])
+            roof.dominant_azimuth_deg = cadastre_res.get("dominant_azimuth_deg")
+            roof.building_function = cadastre_res.get("building_function")
+            roof.floors_above_ground = cadastre_res.get("floors_above_ground")
+            roof.cadastre_id = cadastre_res.get("cadastre_id")
+
+        # 2. Process Google Solar LiDAR insights (if API key configured)
+        if isinstance(google_res, Exception):
+            logger.warning("Google Solar API lookup failed: %s", google_res)
+            errors.append(f"Google Solar lookup failed: {google_res}")
+        elif isinstance(google_res, dict):
+            data_sources.append("google_solar_api")
+            if google_res.get("flat_footprint_m2"):
+                roof.flat_footprint_m2 = google_res["flat_footprint_m2"]
+            if google_res.get("roof_pitch_deg") is not None:
+                roof.roof_pitch_deg = google_res["roof_pitch_deg"]
+                roof.pitch_is_assumed = False
+            if google_res.get("dominant_azimuth_deg") is not None:
+                roof.dominant_azimuth_deg = google_res["dominant_azimuth_deg"]
+            if google_res.get("segments"):
+                roof.segments = google_res["segments"]
+            if google_res.get("max_panel_count") is not None:
+                roof.max_panel_count = google_res["max_panel_count"]
+
+        # 3. Process EU JRC PVGIS solar yield
+        if isinstance(pvgis_res, Exception):
+            logger.warning("PVGIS lookup failed: %s", pvgis_res)
+            errors.append(f"PVGIS solar lookup failed: {pvgis_res}")
+        elif isinstance(pvgis_res, dict):
+            data_sources.append("eu_jrc_pvgis_v5_3")
+            solar.annual_yield_kwh_per_kwp = pvgis_res.get("annual_yield_kwh_per_kwp")
+            solar.optimal_tilt_deg = pvgis_res.get("optimal_tilt_deg")
+            solar.optimal_azimuth_deg = pvgis_res.get("optimal_azimuth_deg")
+            solar.radiation_db = pvgis_res.get("radiation_db")
+            if pvgis_res.get("elevation_m") is not None and location.elevation_m is None:
+                location.elevation_m = pvgis_res["elevation_m"]
+
+        # 4. Process satellite/orthophoto imagery
+        if isinstance(imagery_res, Exception):
+            logger.warning("Satellite imagery fetch failed: %s", imagery_res)
+            errors.append(f"Satellite imagery failed: {imagery_res}")
+        elif isinstance(imagery_res, ImageryFetchResult):
+            imagery_fetch = imagery_res
+            data_sources.append(imagery_res.imagery.provider)
+
+        # Apply explicit caller overrides (e.g. installer-known roof pitch or footprint)
+        if flat_footprint_m2 is not None:
+            roof.flat_footprint_m2 = flat_footprint_m2
+        if roof_pitch_deg is not None:
+            roof.roof_pitch_deg = roof_pitch_deg
+            roof.pitch_is_assumed = False
+
+        status = "ready"
+        if errors and (roof.flat_footprint_m2 is not None or solar.annual_yield_kwh_per_kwp is not None or imagery_fetch is not None):
+            status = "partial"
+        elif errors and roof.flat_footprint_m2 is None and imagery_fetch is None:
+            status = "partial" if location is not None else "failed"
+
+        meta = PropertyMetadata(
+            status=status,
+            location=location,
+            roof=roof,
+            solar=solar,
+            imagery=imagery_fetch.imagery if imagery_fetch else None,
+            data_sources=sorted(set(data_sources)),
+            errors=errors,
+            enriched_at=utc_now(),
+        )
+        meta = recompute_roof_and_solar_metrics(meta)
+        return PropertyEnrichmentResult(metadata=meta, imagery_fetch=imagery_fetch)
+
+    async def _geocode_nominatim(
+        self, client: httpx.AsyncClient, address: str
+    ) -> GeoLocation | None:
+        resp = await client.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={
+                "q": address,
+                "format": "jsonv2",
+                "addressdetails": 1,
+                "limit": 1,
+            },
+        )
+        resp.raise_for_status()
+        items = resp.json()
+        if not items:
+            return None
+        hit = items[0]
+        addr = hit.get("address") or {}
+        return GeoLocation(
+            latitude=float(hit["lat"]),
+            longitude=float(hit["lon"]),
+            formatted_address=hit.get("display_name") or address,
+            postal_code=addr.get("postcode"),
+            city=addr.get("city") or addr.get("town") or addr.get("village") or addr.get("state"),
+            state=addr.get("state"),
+            country_code=(addr.get("country_code") or "").upper() or None,
+            geocoder_source="osm_nominatim",
+        )
+
+    async def _fetch_cadastre_footprint(
+        self, client: httpx.AsyncClient, lat: float, lon: float
+    ) -> dict[str, Any] | None:
+        if not is_in_berlin(lat, lon):
+            return None
+
+        bbox = compute_square_bbox(lat, lon, half_size_m=30.0)
+        min_lon, min_lat, max_lon, max_lat = bbox
+        # WFS 2.0 EPSG:4326 axis order is lat,lon
+        wfs_bbox = f"{min_lat},{min_lon},{max_lat},{max_lon},urn:ogc:def:crs:EPSG::4326"
+        resp = await client.get(
+            "https://gdi.berlin.de/services/wfs/alkis_gebaeude",
+            params={
+                "SERVICE": "WFS",
+                "VERSION": "2.0.0",
+                "REQUEST": "GetFeature",
+                "TYPENAMES": "alkis_gebaeude:gebaeude",
+                "COUNT": 25,
+                "SRSNAME": "EPSG:4326",
+                "BBOX": wfs_bbox,
+                "OUTPUTFORMAT": "application/json",
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        features = data.get("features") or []
+        if not features:
+            return None
+
+        # Rank features: prefer AX_Gebaeude containing (lon, lat), then nearest AX_Gebaeude, then any polygon.
+        candidates: list[tuple[int, float, dict[str, Any], list[list[float]]]] = []
+        for feat in features:
+            ring = _extract_outer_ring(feat.get("geometry"))
+            if not ring:
+                continue
+            props = feat.get("properties") or {}
+            is_main_building = props.get("bezeich") == "AX_Gebaeude"
+            contains = point_in_ring(lon, lat, ring)
+            cx, cy = ring_centroid(ring)
+            dist = math.hypot((cx - lon) * math.cos(math.radians(lat)), cy - lat)
+            if is_main_building and contains:
+                rank = 0
+            elif is_main_building:
+                rank = 1
+            elif contains:
+                rank = 2
+            else:
+                rank = 3
+            candidates.append((rank, dist, props, ring))
+
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        _, _, props, ring = candidates[0]
+        raw_area = props.get("shape_area")
+        flat_area = round(float(raw_area), 2) if raw_area else polygon_area_m2(ring)
+
+        return {
+            "source": "berlin_gdi_alkis_wfs",
+            "flat_footprint_m2": flat_area,
+            "footprint_polygon": ring,
+            "dominant_azimuth_deg": estimate_dominant_roof_azimuth(ring),
+            "building_function": props.get("bezgfk") or props.get("bezbat"),
+            "floors_above_ground": int(props["aog"]) if props.get("aog") is not None else None,
+            "cadastre_id": props.get("uuid"),
+        }
+
+    async def _fetch_pvgis(
+        self, client: httpx.AsyncClient, lat: float, lon: float
+    ) -> dict[str, Any] | None:
+        resp = await client.get(
+            "https://re.jrc.ec.europa.eu/api/v5_3/PVcalc",
+            params={
+                "lat": round(lat, 5),
+                "lon": round(lon, 5),
+                "peakpower": 1,
+                "loss": 14,
+                "optimalangles": 1,
+                "outputformat": "json",
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        totals = ((data.get("outputs") or {}).get("totals") or {}).get("fixed") or {}
+        inputs = data.get("inputs") or {}
+        fixed_mount = (inputs.get("mounting_system") or {}).get("fixed") or {}
+        loc_info = inputs.get("location") or {}
+        meteo = inputs.get("meteo_data") or {}
+
+        e_y = totals.get("E_y")
+        if e_y is None:
+            return None
+        return {
+            "annual_yield_kwh_per_kwp": round(float(e_y), 1),
+            "optimal_tilt_deg": (
+                float(fixed_mount["slope"]["value"])
+                if isinstance(fixed_mount.get("slope"), dict)
+                and fixed_mount["slope"].get("value") is not None
+                else None
+            ),
+            "optimal_azimuth_deg": (
+                # PVGIS azimuth is 0=South, -90=East, +90=West -> convert to compass (180=South).
+                round((180.0 + float(fixed_mount["azimuth"]["value"])) % 360.0, 1)
+                if isinstance(fixed_mount.get("azimuth"), dict)
+                and fixed_mount["azimuth"].get("value") is not None
+                else None
+            ),
+            "elevation_m": (
+                float(loc_info["elevation"])
+                if loc_info.get("elevation") is not None
+                else None
+            ),
+            "radiation_db": meteo.get("radiation_db"),
+        }
+
+    async def _fetch_google_solar(
+        self, client: httpx.AsyncClient, lat: float, lon: float
+    ) -> dict[str, Any] | None:
+        if not self._google_solar_api_key:
+            return None
+        resp = await client.get(
+            "https://solar.googleapis.com/v1/buildingInsights:findClosest",
+            params={
+                "location.latitude": lat,
+                "location.longitude": lon,
+                "requiredQuality": "LOW",
+                "key": self._google_solar_api_key,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        sp = data.get("solarPotential") or {}
+        whole = sp.get("wholeRoofStats") or {}
+        raw_segments = sp.get("roofSegmentStats") or []
+        segments: list[RoofSegmentEstimate] = []
+        weighted_pitch_num = 0.0
+        weighted_pitch_den = 0.0
+        dominant_azimuth: float | None = None
+        largest_seg_area = 0.0
+
+        for idx, seg in enumerate(raw_segments):
+            area = float((seg.get("stats") or {}).get("areaMeters2") or 0.0)
+            pitch = float(seg.get("pitchDegrees") or 0.0)
+            azimuth = float(seg.get("azimuthDegrees") or 0.0)
+            if area > 0:
+                weighted_pitch_num += pitch * area
+                weighted_pitch_den += area
+                if area > largest_seg_area:
+                    largest_seg_area = area
+                    dominant_azimuth = round(azimuth, 1)
+                segments.append(
+                    RoofSegmentEstimate(
+                        segment_id=f"seg_{idx + 1}",
+                        pitch_deg=round(pitch, 1),
+                        azimuth_deg=round(azimuth, 1),
+                        area_m2=round(area, 2),
+                    )
+                )
+
+        avg_pitch = (
+            round(weighted_pitch_num / weighted_pitch_den, 1)
+            if weighted_pitch_den > 0
+            else None
+        )
+        ground_area = whole.get("groundAreaMeters2")
+        return {
+            "flat_footprint_m2": round(float(ground_area), 2) if ground_area else None,
+            "roof_pitch_deg": avg_pitch,
+            "dominant_azimuth_deg": dominant_azimuth,
+            "segments": segments,
+            "max_panel_count": sp.get("maxArrayPanelsCount"),
+        }
+
+    async def _fetch_satellite_imagery(
+        self, client: httpx.AsyncClient, lat: float, lon: float
+    ) -> ImageryFetchResult | None:
+        bbox = compute_square_bbox(lat, lon, half_size_m=24.0)
+        min_lon, min_lat, max_lon, max_lat = bbox
+
+        # 1. Prefer official Berlin GDI 2024 True Orthophoto (20cm, distortion-free, Open Data).
+        if is_in_berlin(lat, lon):
+            try:
+                resp = await client.get(
+                    "https://gdi.berlin.de/services/wms/truedop_2024",
+                    params={
+                        "SERVICE": "WMS",
+                        "VERSION": "1.3.0",
+                        "REQUEST": "GetMap",
+                        "LAYERS": "truedop_2024",
+                        "STYLES": "",
+                        "CRS": "EPSG:4326",
+                        "BBOX": f"{min_lat},{min_lon},{max_lat},{max_lon}",
+                        "WIDTH": 640,
+                        "HEIGHT": 640,
+                        "FORMAT": "image/png",
+                    },
+                )
+                if resp.status_code == 200 and resp.headers.get("content-type", "").startswith(
+                    "image/"
+                ) and len(resp.content) > 1000:
+                    return ImageryFetchResult(
+                        image_bytes=resp.content,
+                        mime_type="image/png",
+                        filename="berlin_truedop_2024.png",
+                        imagery=SatelliteImagery(
+                            provider="berlin_gdi_truedop_2024",
+                            license="dl-de/zero-2-0 (Geoportal Berlin Open Data)",
+                            resolution_cm=20.0,
+                            bbox=bbox,
+                            captured_at=utc_now(),
+                        ),
+                    )
+            except Exception as exc:
+                logger.warning("Berlin TrueDOP WMS failed, falling back to Esri: %s", exc)
+
+        # 2. Universal fallback: Esri World Imagery aerial export.
+        resp = await client.get(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export",
+            params={
+                "bbox": f"{min_lon},{min_lat},{max_lon},{max_lat}",
+                "bboxSR": 4326,
+                "imageSR": 4326,
+                "size": "640,640",
+                "format": "png",
+                "f": "image",
+            },
+        )
+        resp.raise_for_status()
+        if not resp.headers.get("content-type", "").startswith("image/"):
+            return None
+        return ImageryFetchResult(
+            image_bytes=resp.content,
+            mime_type="image/png",
+            filename="esri_world_imagery.png",
+            imagery=SatelliteImagery(
+                provider="esri_world_imagery",
+                license="Esri World Imagery (planning preview only)",
+                resolution_cm=30.0,
+                bbox=bbox,
+                captured_at=utc_now(),
+            ),
+        )
+
+
+def _extract_outer_ring(geometry: dict[str, Any] | None) -> list[list[float]]:
+    if not isinstance(geometry, dict):
+        return []
+    gtype = geometry.get("type")
+    coords = geometry.get("coordinates")
+    if not coords:
+        return []
+    if gtype == "Polygon":
+        return [[float(p[0]), float(p[1])] for p in coords[0]]
+    if gtype == "MultiPolygon":
+        return [[float(p[0]), float(p[1])] for p in coords[0][0]]
+    return []
+
+
+async def _noop_none() -> None:
+    return None

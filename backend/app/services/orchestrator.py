@@ -1,0 +1,945 @@
+"""Agent loop orchestrator bridging SQLiteStore, LocalObjectStore, WsHub, and SessionAgent."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from app.agent.interface import AgentResult, SessionAgent
+from app.models import (
+    AuditAgentState,
+    AuditDetail,
+    AuditStatus,
+    ChatAttachment,
+    ChatMessage,
+    CreateAuditRequest,
+    GeoLocation,
+    MessageSender,
+    PatchPropertyRequest,
+    PropertyLookupRequest,
+    PropertyMetadata,
+    RequestMoreRequest,
+    RoofAnalysis,
+    WsAgentTypingPayload,
+    WsErrorPayload,
+    WsIncomingAuditNotificationPayload,
+    WsMessageAckPayload,
+    WsMessageReceivedPayload,
+    WsMessageStatusPayload,
+    WsSendMessagePayload,
+    WsThreadUpdatedPayload,
+    normalize_phone_number,
+    utc_now,
+)
+from app.services.property_intel import (
+    PropertyEnrichmentResult,
+    PropertyIntelProvider,
+    recompute_roof_and_solar_metrics,
+)
+from app.services.voice_memo import VoiceMemoProcessor
+from app.store import (
+    LocalObjectStore,
+    SQLiteStore,
+    compute_checklist_summary,
+    to_audit_summary,
+    to_thread_summary,
+)
+from app.ws import WsHub
+
+logger = logging.getLogger(__name__)
+
+
+class AgentOrchestrator:
+    """Coordinates installation lifecycle events with the pluggable SessionAgent loop."""
+
+    def __init__(
+        self,
+        *,
+        store: SQLiteStore,
+        object_store: LocalObjectStore,
+        hub: WsHub,
+        agent: SessionAgent,
+        property_service: PropertyIntelProvider | None = None,
+        auto_enrich_property: bool = True,
+        voice_processor: VoiceMemoProcessor | None = None,
+        auto_transcribe_voice_memos: bool = True,
+    ) -> None:
+        self._store = store
+        self._object_store = object_store
+        self._hub = hub
+        self._agent = agent
+        self._property_service = property_service
+        self._auto_enrich_property = auto_enrich_property
+        self._voice_processor = voice_processor
+        self._auto_transcribe_voice_memos = auto_transcribe_voice_memos
+        self._audit_locks: dict[str, asyncio.Lock] = {}
+
+    @property
+    def agent(self) -> SessionAgent:
+        return self._agent
+
+    @property
+    def voice_processor(self) -> VoiceMemoProcessor | None:
+        return self._voice_processor
+
+    def set_agent(self, agent: SessionAgent) -> None:
+        """Swap the active SessionAgent implementation at runtime (e.g. Track 2 integration)."""
+        self._agent = agent
+
+    def set_property_service(self, service: PropertyIntelProvider | None) -> None:
+        """Swap the active PropertyIntelProvider implementation at runtime."""
+        self._property_service = service
+
+    def set_voice_processor(self, processor: VoiceMemoProcessor | None) -> None:
+        """Swap the active VoiceMemoProcessor implementation at runtime."""
+        self._voice_processor = processor
+
+    def _lock_for(self, audit_id: str) -> asyncio.Lock:
+        lock = self._audit_locks.get(audit_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._audit_locks[audit_id] = lock
+        return lock
+
+    def _persist_enrichment_result(
+        self,
+        enrichment: PropertyEnrichmentResult,
+        *,
+        installation_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> PropertyMetadata:
+        meta = enrichment.metadata.model_copy(deep=True)
+        if enrichment.imagery_fetch is not None and meta.imagery is not None:
+            stored = self._object_store.put_bytes(
+                enrichment.imagery_fetch.image_bytes,
+                mime_type=enrichment.imagery_fetch.mime_type,
+                original_filename=enrichment.imagery_fetch.filename,
+            )
+            record = self._store.save_media_record(
+                media_id=stored.media_id,
+                installation_id=installation_id,
+                thread_id=thread_id,
+                uploaded_by="agent",
+                kind=stored.kind,
+                role="reference_example",
+                original_filename=stored.original_filename,
+                mime_type=stored.mime_type,
+                storage_key=stored.storage_key,
+                thumbnail_key=stored.thumbnail_key,
+                size_bytes=stored.size_bytes,
+                width=stored.width,
+                height=stored.height,
+                sha256=stored.sha256,
+            )
+            upload_resp = record.to_upload_response()
+            meta.imagery.media_id = upload_resp.media_id
+            meta.imagery.image_url = upload_resp.url
+            meta.imagery.thumbnail_url = upload_resp.thumbnail_url
+        return recompute_roof_and_solar_metrics(meta)
+
+    async def lookup_property(self, req: PropertyLookupRequest) -> PropertyMetadata:
+        """Run standalone geospatial/satellite/solar lookup before creating an installation."""
+        if self._property_service is None:
+            return recompute_roof_and_solar_metrics(
+                PropertyMetadata(
+                    status="failed",
+                    errors=["Property intelligence service is not configured."],
+                    enriched_at=utc_now(),
+                )
+            )
+        enrichment = await self._property_service.enrich(
+            address=req.address,
+            latitude=req.latitude,
+            longitude=req.longitude,
+            roof_pitch_deg=req.roof_pitch_deg,
+            flat_footprint_m2=req.flat_footprint_m2,
+            fetch_imagery=req.fetch_imagery,
+        )
+        return self._persist_enrichment_result(enrichment)
+
+    async def enrich_installation_property(
+        self,
+        audit_id: str,
+        *,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        roof_pitch_deg: float | None = None,
+        flat_footprint_m2: float | None = None,
+        fetch_imagery: bool = True,
+    ) -> AuditDetail:
+        """Enrich or refresh an installation's geospatial, cadastre, satellite, and solar metadata."""
+        async with self._lock_for(audit_id):
+            audit = self._store.get_installation(
+                audit_id, online_phones=self._hub.online_phones()
+            )
+            if audit is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+            if self._property_service is None:
+                raise RuntimeError("Property intelligence service is not configured.")
+
+            existing = audit.property_metadata
+            resolved_lat = (
+                latitude
+                if latitude is not None
+                else (existing.location.latitude if existing and existing.location else None)
+            )
+            resolved_lon = (
+                longitude
+                if longitude is not None
+                else (existing.location.longitude if existing and existing.location else None)
+            )
+            resolved_pitch = (
+                roof_pitch_deg
+                if roof_pitch_deg is not None
+                else (
+                    existing.roof.roof_pitch_deg
+                    if existing and not existing.roof.pitch_is_assumed
+                    else None
+                )
+            )
+            enrichment = await self._property_service.enrich(
+                address=audit.address,
+                latitude=resolved_lat,
+                longitude=resolved_lon,
+                roof_pitch_deg=resolved_pitch,
+                flat_footprint_m2=flat_footprint_m2,
+                fetch_imagery=fetch_imagery,
+            )
+            meta = self._persist_enrichment_result(
+                enrichment,
+                installation_id=audit.audit_id,
+                thread_id=audit.thread_id,
+            )
+            audit = self._store.save_installation_state(
+                audit_id=audit.audit_id,
+                property_metadata=meta,
+                online_phones=self._hub.online_phones(),
+            )
+
+        await self._hub.broadcast_platform(
+            "audit.state_changed",
+            {"state": audit.session.model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        return audit
+
+    async def patch_installation_property(
+        self, audit_id: str, req: PatchPropertyRequest
+    ) -> AuditDetail:
+        """Apply manual property/roof overrides and immediately recompute sloped roof & PV yield."""
+        async with self._lock_for(audit_id):
+            audit = self._store.get_installation(
+                audit_id, online_phones=self._hub.online_phones()
+            )
+            if audit is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+
+            meta = (
+                audit.property_metadata.model_copy(deep=True)
+                if audit.property_metadata
+                else PropertyMetadata(status="partial")
+            )
+            if req.latitude is not None and req.longitude is not None:
+                if meta.location is None:
+                    meta.location = GeoLocation(
+                        latitude=req.latitude,
+                        longitude=req.longitude,
+                        formatted_address=audit.address,
+                        geocoder_source="installer_override",
+                    )
+                else:
+                    meta.location.latitude = req.latitude
+                    meta.location.longitude = req.longitude
+            if req.flat_footprint_m2 is not None:
+                meta.roof.flat_footprint_m2 = req.flat_footprint_m2
+            if req.roof_pitch_deg is not None:
+                meta.roof.roof_pitch_deg = req.roof_pitch_deg
+                meta.roof.pitch_is_assumed = False
+            if req.roof_shape is not None:
+                meta.roof.roof_shape = req.roof_shape
+            if meta.status == "pending":
+                meta.status = "partial"
+            meta.enriched_at = utc_now()
+            meta = recompute_roof_and_solar_metrics(meta)
+
+            audit = self._store.save_installation_state(
+                audit_id=audit.audit_id,
+                property_metadata=meta,
+                online_phones=self._hub.online_phones(),
+            )
+
+        await self._hub.broadcast_platform(
+            "audit.state_changed",
+            {"state": audit.session.model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        return audit
+
+    async def start_audit(self, req: CreateAuditRequest) -> AuditDetail:
+        """Create a new installation, enrich property/roof intelligence, and start SessionAgent."""
+        online = self._hub.online_phones()
+        initial_property: PropertyMetadata | None = None
+        if (
+            req.latitude is not None and req.longitude is not None
+        ) or req.roof_pitch_deg is not None:
+            initial_property = recompute_roof_and_solar_metrics(
+                PropertyMetadata(
+                    status="pending",
+                    location=(
+                        GeoLocation(
+                            latitude=req.latitude,
+                            longitude=req.longitude,
+                            formatted_address=req.address,
+                            geocoder_source="provided",
+                        )
+                        if req.latitude is not None and req.longitude is not None
+                        else None
+                    ),
+                    roof=RoofAnalysis(
+                        roof_pitch_deg=req.roof_pitch_deg,
+                        pitch_is_assumed=req.roof_pitch_deg is None,
+                    ),
+                )
+            )
+
+        audit = self._store.create_installation(
+            homeowner_phone=req.homeowner_phone,
+            homeowner_name=req.homeowner_name,
+            address=req.address,
+            deadline_at=req.deadline_at,
+            checklist_template_id=req.checklist_template_id,
+            mode=req.mode,
+            installer_name=req.installer_name,
+            initial_note=req.initial_note,
+            property_metadata=initial_property,
+            online_phones=online,
+        )
+
+        async with self._lock_for(audit.audit_id):
+            if (
+                req.enrich_property
+                and self._auto_enrich_property
+                and self._property_service is not None
+            ):
+                try:
+                    enrichment = await self._property_service.enrich(
+                        address=audit.address,
+                        latitude=req.latitude,
+                        longitude=req.longitude,
+                        roof_pitch_deg=req.roof_pitch_deg,
+                        fetch_imagery=True,
+                    )
+                    meta = self._persist_enrichment_result(
+                        enrichment,
+                        installation_id=audit.audit_id,
+                        thread_id=audit.thread_id,
+                    )
+                    audit = self._store.save_installation_state(
+                        audit_id=audit.audit_id,
+                        property_metadata=meta,
+                        bump_version=False,
+                        online_phones=self._hub.online_phones(),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Property enrichment failed during start_audit %s: %s",
+                        audit.audit_id,
+                        exc,
+                    )
+
+            outbound_messages: list[ChatMessage] = []
+            try:
+                result = await self._agent.start_session(audit)
+                audit, outbound_messages = self._apply_agent_result(
+                    audit,
+                    result,
+                    default_status=None,
+                )
+            except Exception as exc:  # pragma: no cover - defensive agent isolation
+                logger.exception("Agent start_session failed for %s", audit.audit_id)
+                err_agent = audit.session.agent.model_copy(
+                    update={
+                        "state": "error",
+                        "status_detail": "Failed to start agent session.",
+                        "last_error": str(exc),
+                    }
+                )
+                audit = self._store.save_installation_state(
+                    audit_id=audit.audit_id,
+                    agent_state=err_agent,
+                    online_phones=self._hub.online_phones(),
+                )
+
+        installer_company = self._store.get_installer_name(audit.audit_id)
+        thread = to_thread_summary(audit, installer_company=installer_company)
+        await self._hub.send_to_phone(
+            audit.homeowner_phone,
+            "notification.incoming_audit",
+            WsIncomingAuditNotificationPayload(
+                thread=thread,
+                title="New Site Check Request",
+                body=f"{thread.installer_company} started a site check for {audit.address}.",
+            ),
+        )
+        for msg in outbound_messages:
+            await self._hub.send_to_phone(
+                audit.homeowner_phone,
+                "message.received",
+                WsMessageReceivedPayload(message=msg),
+            )
+
+        await self._hub.broadcast_platform(
+            "audit.created",
+            {"audit": to_audit_summary(audit).model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        return audit
+
+    async def handle_homeowner_message(
+        self,
+        *,
+        phone_number: str,
+        payload: WsSendMessagePayload,
+    ) -> ChatMessage:
+        """Persist a homeowner message, ack it, and run one turn of the agent loop."""
+        normalized_phone = normalize_phone_number(phone_number)
+        audit = self._store.get_installation_by_thread(
+            payload.thread_id, online_phones=self._hub.online_phones()
+        )
+        if audit is None:
+            raise LookupError(f"Unknown thread: {payload.thread_id}")
+        if audit.homeowner_phone != normalized_phone:
+            raise PermissionError("Thread does not belong to this homeowner phone.")
+
+        async with self._lock_for(audit.audit_id):
+            # Re-read under lock to ensure latest state.
+            audit = self._store.get_installation(
+                audit.audit_id, online_phones=self._hub.online_phones()
+            )
+            assert audit is not None
+
+            attachments: list[ChatAttachment] = []
+            media_paths: list[Path] = []
+            media_ids: list[str] = []
+            audio_media_ids: list[str] = []
+            for ref in payload.attachments:
+                record = self._store.get_media_record(ref.media_id)
+                if record is None:
+                    raise LookupError(f"Unknown media_id: {ref.media_id}")
+                resolved_role = record.role or (
+                    "homeowner_photo"
+                    if record.kind == "image"
+                    else ("homeowner_voice" if record.kind == "audio" else None)
+                )
+                existing_trn = (
+                    self._store.get_voice_transcription_by_media(record.media_id)
+                    if record.kind == "audio"
+                    else None
+                )
+                attachments.append(
+                    record.to_chat_attachment(
+                        caption=ref.caption,
+                        role=resolved_role,
+                        transcript=(
+                            existing_trn.text
+                            if existing_trn and existing_trn.status == "completed"
+                            else None
+                        ),
+                        transcription_status=existing_trn.status if existing_trn else None,
+                    )
+                )
+                media_ids.append(record.media_id)
+                if record.kind == "audio":
+                    audio_media_ids.append(record.media_id)
+                if self._object_store.exists(record.storage_key):
+                    media_paths.append(self._object_store.resolve_path(record.storage_key))
+
+            if media_ids:
+                self._store.attach_media_to_installation(
+                    media_ids, audit.audit_id, audit.thread_id
+                )
+
+            has_audio = bool(audio_media_ids)
+            has_image = any(a.kind == "image" for a in attachments)
+            now = utc_now()
+            delivery_status: Literal["sent", "processing"] = (
+                "processing" if attachments else "sent"
+            )
+            homeowner = self._store.get_homeowner_by_phone(normalized_phone)
+            sender_name = (
+                audit.homeowner_name
+                or (homeowner.display_name if homeowner and homeowner.display_name else None)
+                or f"Homeowner {normalized_phone[-4:]}"
+            )
+            homeowner_msg = ChatMessage(
+                message_id=f"msg_{uuid4().hex[:12]}",
+                client_msg_id=payload.client_msg_id,
+                thread_id=audit.thread_id,
+                audit_id=audit.audit_id,
+                sender=MessageSender(role="homeowner", name=sender_name),
+                text=payload.text,
+                attachments=attachments,
+                point_id=audit.session.agent.current_point_id,
+                reply_to_message_id=payload.reply_to_message_id,
+                delivery_status=delivery_status,
+                created_at=now,
+            )
+            self._store.add_message(homeowner_msg)
+
+            was_paused = audit.session.agent.state == "paused"
+            next_status: AuditStatus = (
+                "in_progress"
+                if audit.status in ("pending_contact", "more_requested")
+                else audit.status
+            )
+            if has_audio and has_image:
+                analyzing_detail = "Transcribing voice memo and analyzing photo..."
+                typing_hint = "Transcribing voice memo..."
+            elif has_audio:
+                analyzing_detail = "Transcribing homeowner voice memo..."
+                typing_hint = "Transcribing voice memo..."
+            elif has_image:
+                analyzing_detail = "Analyzing uploaded photo and message..."
+                typing_hint = "Analyzing photo..."
+            else:
+                analyzing_detail = "Analyzing homeowner response..."
+                typing_hint = "Updating checklist..."
+
+            next_agent: AuditAgentState = audit.session.agent.model_copy(
+                update={
+                    "state": "paused" if was_paused else "analyzing_input",
+                    "status_detail": (
+                        audit.session.agent.status_detail if was_paused else analyzing_detail
+                    ),
+                    "last_turn_at": now,
+                }
+            )
+            audit = self._store.save_installation_state(
+                audit_id=audit.audit_id,
+                status=next_status,
+                agent_state=next_agent,
+                online_phones=self._hub.online_phones(),
+            )
+
+            await self._hub.send_to_phone(
+                audit.homeowner_phone,
+                "message.ack",
+                WsMessageAckPayload(
+                    client_msg_id=payload.client_msg_id,
+                    message_id=homeowner_msg.message_id,
+                    thread_id=audit.thread_id,
+                    delivery_status=delivery_status,
+                ),
+            )
+            await self._hub.broadcast_platform(
+                "audit.message_added",
+                {"audit_id": audit.audit_id, "message": homeowner_msg.model_dump(mode="json")},
+                audit_id=audit.audit_id,
+            )
+            await self._hub.broadcast_platform(
+                "audit.state_changed",
+                {"state": audit.session.model_dump(mode="json")},
+                audit_id=audit.audit_id,
+            )
+
+            # Transcribe any homeowner voice memo attachments via Gradium and persist in SQLite.
+            if (
+                has_audio
+                and self._voice_processor is not None
+                and self._auto_transcribe_voice_memos
+            ):
+                if not was_paused:
+                    await self._hub.send_to_phone(
+                        audit.homeowner_phone,
+                        "agent.typing",
+                        WsAgentTypingPayload(
+                            thread_id=audit.thread_id,
+                            is_typing=True,
+                            status_hint=typing_hint,
+                        ),
+                    )
+                transcriptions = []
+                for audio_media_id in audio_media_ids:
+                    trn = await self._voice_processor.transcribe_media(
+                        audio_media_id,
+                        message_id=homeowner_msg.message_id,
+                        audit_id=audit.audit_id,
+                        thread_id=audit.thread_id,
+                    )
+                    transcriptions.append(trn)
+
+                refreshed_msg = self._store.get_message(homeowner_msg.message_id)
+                if refreshed_msg is not None:
+                    homeowner_msg = refreshed_msg
+                refreshed_audit = self._store.get_installation(
+                    audit.audit_id, online_phones=self._hub.online_phones()
+                )
+                if refreshed_audit is not None:
+                    audit = refreshed_audit
+
+                if any(t.status == "completed" for t in transcriptions):
+                    # Sync transcript onto the homeowner's chat bubble (merged in-place by message_id).
+                    await self._hub.send_to_phone(
+                        audit.homeowner_phone,
+                        "message.received",
+                        WsMessageReceivedPayload(message=homeowner_msg),
+                    )
+                for trn in transcriptions:
+                    await self._hub.broadcast_platform(
+                        "voice.transcription_updated",
+                        {
+                            "audit_id": audit.audit_id,
+                            "thread_id": audit.thread_id,
+                            "message_id": homeowner_msg.message_id,
+                            "transcription": trn.model_dump(mode="json"),
+                            "message": homeowner_msg.model_dump(mode="json"),
+                        },
+                        audit_id=audit.audit_id,
+                    )
+
+            if was_paused:
+                self._store.update_message_status(homeowner_msg.message_id, "delivered")
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.status",
+                    WsMessageStatusPayload(
+                        thread_id=audit.thread_id,
+                        message_id=homeowner_msg.message_id,
+                        delivery_status="delivered",
+                    ),
+                )
+                return homeowner_msg
+
+            if not (has_audio and self._voice_processor is not None and self._auto_transcribe_voice_memos):
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "agent.typing",
+                    WsAgentTypingPayload(
+                        thread_id=audit.thread_id,
+                        is_typing=True,
+                        status_hint=typing_hint,
+                    ),
+                )
+
+            try:
+                result = await self._agent.handle_homeowner_message(
+                    audit, homeowner_msg, media_paths
+                )
+                prev_status = audit.status
+                audit, outbound_messages = self._apply_agent_result(audit, result)
+
+                flags_updated = result.flags is not None or result.mismatch is not None
+                if (
+                    audit.status == "submitted"
+                    and prev_status != "submitted"
+                    and not flags_updated
+                ):
+                    finalize_res = await self._agent.finalize(audit)
+                    audit = self._store.save_installation_state(
+                        audit_id=audit.audit_id,
+                        flags=finalize_res.flags,
+                        mismatch=finalize_res.mismatch,
+                        online_phones=self._hub.online_phones(),
+                    )
+                    flags_updated = True
+
+                self._store.update_message_status(homeowner_msg.message_id, "read")
+
+                photo_verdict: Literal["accepted", "retake_needed"] | None = None
+                retake_reason: str | None = None
+                if any(a.kind == "image" for a in attachments):
+                    retake_requests = [
+                        r
+                        for pt in result.updated_points.values()
+                        for r in pt.retake
+                    ]
+                    if result.agent_state == "waiting_retake" or retake_requests:
+                        photo_verdict = "retake_needed"
+                        retake_reason = (
+                            retake_requests[0].reason
+                            if retake_requests
+                            else result.status_detail
+                        )
+                    else:
+                        photo_verdict = "accepted"
+
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "agent.typing",
+                    WsAgentTypingPayload(thread_id=audit.thread_id, is_typing=False),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.status",
+                    WsMessageStatusPayload(
+                        thread_id=audit.thread_id,
+                        message_id=homeowner_msg.message_id,
+                        delivery_status="read",
+                        photo_verdict=photo_verdict,
+                        reason=retake_reason,
+                    ),
+                )
+                for msg in outbound_messages:
+                    await self._hub.send_to_phone(
+                        audit.homeowner_phone,
+                        "message.received",
+                        WsMessageReceivedPayload(message=msg),
+                    )
+                thread_summary = to_thread_summary(
+                    audit, installer_company=self._store.get_installer_name(audit.audit_id)
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "thread.updated",
+                    WsThreadUpdatedPayload(
+                        thread_id=audit.thread_id,
+                        status=thread_summary.status,
+                        completed_points=audit.checklist.completed_points,
+                        total_points=audit.checklist.total_points,
+                        deadline_at=audit.deadline_at,
+                    ),
+                )
+
+                for point_id, point_check in result.updated_points.items():
+                    await self._hub.broadcast_platform(
+                        "checklist.point_updated",
+                        {
+                            "audit_id": audit.audit_id,
+                            "point_id": point_id,
+                            "point_check": point_check.model_dump(mode="json"),
+                            "checklist_summary": audit.session.checklist_summary.model_dump(
+                                mode="json"
+                            ),
+                        },
+                        audit_id=audit.audit_id,
+                    )
+                for msg in outbound_messages:
+                    await self._hub.broadcast_platform(
+                        "audit.message_added",
+                        {"audit_id": audit.audit_id, "message": msg.model_dump(mode="json")},
+                        audit_id=audit.audit_id,
+                    )
+                if flags_updated:
+                    await self._hub.broadcast_platform(
+                        "audit.flags_updated",
+                        {
+                            "audit_id": audit.audit_id,
+                            "flags": [f.model_dump(mode="json") for f in audit.flags],
+                            "mismatch": audit.mismatch.model_dump(mode="json"),
+                        },
+                        audit_id=audit.audit_id,
+                    )
+                await self._hub.broadcast_platform(
+                    "audit.state_changed",
+                    {"state": audit.session.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+            except Exception as exc:
+                logger.exception("Agent loop failed on audit %s", audit.audit_id)
+                err_agent = audit.session.agent.model_copy(
+                    update={
+                        "state": "error",
+                        "status_detail": "Agent encountered an error processing the message.",
+                        "last_error": str(exc),
+                    }
+                )
+                audit = self._store.save_installation_state(
+                    audit_id=audit.audit_id,
+                    agent_state=err_agent,
+                    online_phones=self._hub.online_phones(),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "agent.typing",
+                    WsAgentTypingPayload(thread_id=audit.thread_id, is_typing=False),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "error",
+                    WsErrorPayload(
+                        code="AGENT_PROCESSING_ERROR",
+                        message="Unable to process your message right now. Please try again.",
+                        retryable=True,
+                    ),
+                )
+                await self._hub.broadcast_platform(
+                    "audit.state_changed",
+                    {"state": audit.session.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+
+            return homeowner_msg
+
+    async def handle_request_more(
+        self, audit_id: str, req: RequestMoreRequest
+    ) -> AuditDetail:
+        """Reopen specific checklist points and ask the agent to follow up with the homeowner."""
+        async with self._lock_for(audit_id):
+            audit = self._store.get_installation(
+                audit_id, online_phones=self._hub.online_phones()
+            )
+            if audit is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+
+            audit = self._store.save_installation_state(
+                audit_id=audit_id,
+                status="more_requested",
+                requested_point_ids=req.point_ids,
+                installer_note=req.note if req.note is not None else audit.installer_note,
+                bump_version=False,
+                online_phones=self._hub.online_phones(),
+            )
+            result = await self._agent.handle_request_more(audit, req.point_ids, req.note)
+            audit, outbound_messages = self._apply_agent_result(
+                audit, result, default_status="more_requested"
+            )
+
+        for msg in outbound_messages:
+            await self._hub.send_to_phone(
+                audit.homeowner_phone,
+                "message.received",
+                WsMessageReceivedPayload(message=msg),
+            )
+            await self._hub.broadcast_platform(
+                "audit.message_added",
+                {"audit_id": audit.audit_id, "message": msg.model_dump(mode="json")},
+                audit_id=audit.audit_id,
+            )
+
+        thread_summary = to_thread_summary(
+            audit, installer_company=self._store.get_installer_name(audit.audit_id)
+        )
+        await self._hub.send_to_phone(
+            audit.homeowner_phone,
+            "thread.updated",
+            WsThreadUpdatedPayload(
+                thread_id=audit.thread_id,
+                status=thread_summary.status,
+                completed_points=audit.checklist.completed_points,
+                total_points=audit.checklist.total_points,
+                deadline_at=audit.deadline_at,
+            ),
+        )
+        for point_id, point_check in result.updated_points.items():
+            await self._hub.broadcast_platform(
+                "checklist.point_updated",
+                {
+                    "audit_id": audit.audit_id,
+                    "point_id": point_id,
+                    "point_check": point_check.model_dump(mode="json"),
+                    "checklist_summary": audit.session.checklist_summary.model_dump(mode="json"),
+                },
+                audit_id=audit.audit_id,
+            )
+        await self._hub.broadcast_platform(
+            "audit.state_changed",
+            {"state": audit.session.model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        return audit
+
+    async def finalize_audit(self, audit_id: str) -> AuditDetail:
+        """Explicitly run SessionAgent.finalize and persist flags + mismatch."""
+        async with self._lock_for(audit_id):
+            audit = self._store.get_installation(
+                audit_id, online_phones=self._hub.online_phones()
+            )
+            if audit is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+            fin = await self._agent.finalize(audit)
+            audit = self._store.save_installation_state(
+                audit_id=audit_id,
+                flags=fin.flags,
+                mismatch=fin.mismatch,
+                online_phones=self._hub.online_phones(),
+            )
+        await self._hub.broadcast_platform(
+            "audit.flags_updated",
+            {
+                "audit_id": audit.audit_id,
+                "flags": [f.model_dump(mode="json") for f in audit.flags],
+                "mismatch": audit.mismatch.model_dump(mode="json"),
+            },
+            audit_id=audit.audit_id,
+        )
+        await self._hub.broadcast_platform(
+            "audit.state_changed",
+            {"state": audit.session.model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        return audit
+
+    def _apply_agent_result(
+        self,
+        audit: AuditDetail,
+        result: AgentResult,
+        *,
+        default_status: AuditStatus | None = None,
+    ) -> tuple[AuditDetail, list[ChatMessage]]:
+        now = utc_now()
+        checklist = audit.checklist.model_copy(deep=True)
+        for point_id, point_check in result.updated_points.items():
+            checklist.points[point_id] = point_check
+            if point_id not in checklist.ordered_point_ids:
+                checklist.ordered_point_ids.append(point_id)
+
+        total_override = result.total_steps if result.total_steps is not None else checklist.total_points
+        summary = compute_checklist_summary(checklist.points, total_override)
+        checklist.total_points = summary.total_points
+        checklist.completed_points = summary.completed_points
+
+        agent_state = audit.session.agent.model_copy(deep=True)
+        agent_state.state = result.agent_state
+        if result.status_detail is not None:
+            agent_state.status_detail = result.status_detail
+        if result.current_point_id is not None:
+            agent_state.current_point_id = result.current_point_id
+        elif result.agent_state in ("ready_for_review", "completed"):
+            agent_state.current_point_id = None
+        if result.current_point_title is not None:
+            agent_state.current_point_title = result.current_point_title
+        elif result.agent_state in ("ready_for_review", "completed"):
+            agent_state.current_point_title = None
+        if result.step_index is not None:
+            agent_state.step_index = result.step_index
+        if result.total_steps is not None:
+            agent_state.total_steps = result.total_steps
+        elif checklist.total_points > agent_state.total_steps:
+            agent_state.total_steps = checklist.total_points
+        if result.attempts_on_current_point is not None:
+            agent_state.attempts_on_current_point = result.attempts_on_current_point
+        agent_state.last_turn_at = now
+        agent_state.last_error = None
+
+        persisted_outbound: list[ChatMessage] = []
+        is_online = self._hub.is_online(audit.homeowner_phone)
+        for raw_msg in result.outbound_messages:
+            msg_id = raw_msg.message_id
+            if not msg_id or self._store.message_exists(msg_id):
+                msg_id = f"msg_{uuid4().hex[:12]}"
+            normalized_msg = raw_msg.model_copy(
+                update={
+                    "message_id": msg_id,
+                    "thread_id": audit.thread_id,
+                    "audit_id": audit.audit_id,
+                    "delivery_status": "delivered" if is_online else "sent",
+                }
+            )
+            self._store.add_message(normalized_msg)
+            persisted_outbound.append(normalized_msg)
+
+        next_status: AuditStatus | None = result.audit_status or default_status
+        saved = self._store.save_installation_state(
+            audit_id=audit.audit_id,
+            status=next_status,
+            checklist=checklist,
+            agent_state=agent_state,
+            flags=result.flags,
+            mismatch=result.mismatch,
+            unread_delta=len(persisted_outbound),
+            online_phones=self._hub.online_phones(),
+        )
+        return saved, persisted_outbound

@@ -10,6 +10,8 @@ interface ImageLightboxProps {
 
 const ROLE_LABEL: Record<NonNullable<ChatAttachment['role']>, string> = {
   homeowner_photo: 'Uploaded Photo',
+  homeowner_voice: 'Voice Note',
+  agent_voice: 'Voice Instruction',
   reference_example: 'Reference Example',
   annotated_retake: 'Retake Guide',
 }

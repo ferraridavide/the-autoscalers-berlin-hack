@@ -112,6 +112,7 @@ export function useMessagingSession() {
   const [toasts, setToasts] = useState<IncomingToast[]>([])
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [isRegistering, setIsRegistering] = useState(false)
+  const [isStartingAudit, setIsStartingAudit] = useState(false)
   const [autoPlayVoice, setAutoPlayVoice] = useState<boolean>(() => loadAutoPlayPref())
 
   const toggleAutoPlayVoice = useCallback(() => {
@@ -427,7 +428,8 @@ export function useMessagingSession() {
         width: media.width,
         height: media.height,
         caption: caption?.trim() || null,
-        role: media.kind === 'image' ? 'homeowner_photo' : null,
+        role: media.kind === 'audio' ? 'homeowner_voice' : media.kind === 'image' ? 'homeowner_photo' : null,
+        transcription_status: media.kind === 'audio' ? 'pending' : null,
       }))
 
       const optimisticMsg: UiChatMessage = {
@@ -481,9 +483,49 @@ export function useMessagingSession() {
     clientRef.current?.setTyping(threadId, isTyping)
   }, [])
 
-  const simulateIncomingAudit = useCallback(() => {
-    clientRef.current?.simulateIncomingAudit?.()
-  }, [])
+  const triggerDemoAudit = useCallback(async () => {
+    if (apiMode === 'mock') {
+      clientRef.current?.simulateIncomingAudit?.()
+      return
+    }
+    if (!session) return
+    setIsStartingAudit(true)
+    setErrorBanner(null)
+    try {
+      const apiBase = (
+        (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? ''
+      ).replace(/\/$/, '')
+      const deadlineAt = new Date(Date.now() + 48 * 3600_000).toISOString()
+      const res = await fetch(`${apiBase}/api/v1/audits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          homeowner_phone: session.phoneNumber,
+          homeowner_name: session.displayName,
+          address: 'Birkenweg 14, 14195 Berlin',
+          deadline_at: deadlineAt,
+          checklist_template_id: 'reonic_pv_hp_v1',
+          mode: 'homeowner',
+          installer_name: 'Sonne & Wärme Berlin GmbH',
+          enrich_property: false,
+        }),
+      })
+      if (!res.ok) {
+        throw new Error(`Start audit failed (${res.status}): ${await res.text()}`)
+      }
+      const created = (await res.json()) as { thread_id?: string }
+      if (created.thread_id) {
+        setActiveThreadId(created.thread_id)
+        void loadThreadMessages(created.thread_id)
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Failed to start live audit on backend'
+      )
+    } finally {
+      setIsStartingAudit(false)
+    }
+  }, [apiMode, session, loadThreadMessages])
 
   const resetMockDemo = useCallback(() => {
     if (apiMode !== 'mock') return
@@ -539,7 +581,8 @@ export function useMessagingSession() {
     uploadMedia,
     sendMessage,
     setTyping,
-    simulateIncomingAudit,
+    isStartingAudit,
+    triggerDemoAudit,
     resetMockDemo,
     dismissToast,
   }

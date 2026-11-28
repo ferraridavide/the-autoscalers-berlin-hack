@@ -17,7 +17,7 @@ import { MockPlatformClient } from './mock/mockPlatformClient'
 export * from './contracts'
 export { mockStore } from './mock/mockStore'
 
-const MODE_STORAGE_KEY = 'rsc_api_mode'
+const MODE_STORAGE_KEY = 'rsc_clientchat_api_mode_v2'
 
 export function getApiMode(): ApiMode {
   if (typeof window !== 'undefined') {
@@ -32,7 +32,7 @@ export function getApiMode(): ApiMode {
   }
   const envMode = import.meta.env.VITE_API_MODE as string | undefined
   if (envMode === 'live' || envMode === 'mock') return envMode
-  return 'mock'
+  return 'live'
 }
 
 export function setApiMode(mode: ApiMode): void {

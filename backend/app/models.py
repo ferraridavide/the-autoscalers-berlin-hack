@@ -337,7 +337,14 @@ def normalize_phone_number(phone: str) -> str:
 
 
 AttachmentKind = Literal["image", "audio", "document"]
-AttachmentRole = Literal["homeowner_photo", "reference_example", "annotated_retake"]
+AttachmentRole = Literal[
+    "homeowner_photo",
+    "homeowner_voice",
+    "agent_voice",
+    "reference_example",
+    "annotated_retake",
+]
+TranscriptionStatus = Literal["pending", "processing", "completed", "failed"]
 SenderRole = Literal["homeowner", "agent", "installer"]
 MessageDeliveryStatus = Literal[
     "sending",
@@ -358,8 +365,11 @@ class ChatAttachment(BaseModel):
     mime_type: str
     width: int | None = None
     height: int | None = None
+    duration_seconds: float | None = None
     caption: str | None = None
     role: AttachmentRole | None = None
+    transcript: str | None = None
+    transcription_status: TranscriptionStatus | None = None
 
 
 class AttachmentRef(BaseModel):
@@ -434,6 +444,7 @@ class MediaUploadResponse(BaseModel):
     size_bytes: int
     width: int | None = None
     height: int | None = None
+    duration_seconds: float | None = None
     sha256: str
 
 
@@ -610,6 +621,101 @@ class MismatchSummary(BaseModel):
     suggestion: DecisionSuggestion = "approve"
 
 
+# -- Property / Geospatial / Satellite Roof Intelligence --------------------
+
+PropertyEnrichmentStatus = Literal["pending", "ready", "partial", "failed"]
+
+
+class GeoLocation(BaseModel):
+    latitude: float
+    longitude: float
+    formatted_address: str | None = None
+    postal_code: str | None = None
+    city: str | None = None
+    state: str | None = None
+    country_code: str | None = None
+    elevation_m: float | None = None
+    geocoder_source: str | None = None
+
+
+class RoofSegmentEstimate(BaseModel):
+    segment_id: str
+    pitch_deg: float
+    azimuth_deg: float
+    area_m2: float
+    usable_area_m2: float | None = None
+    sunshine_hours_year: float | None = None
+
+
+class RoofAnalysis(BaseModel):
+    flat_footprint_m2: float | None = None
+    roof_pitch_deg: float | None = None
+    pitch_is_assumed: bool = True
+    true_roof_area_m2: float | None = None
+    usable_pv_area_m2: float | None = None
+    estimated_pv_capacity_kwp: float | None = None
+    dominant_azimuth_deg: float | None = None
+    roof_shape: str | None = None
+    building_function: str | None = None
+    floors_above_ground: int | None = None
+    cadastre_id: str | None = None
+    footprint_polygon: list[list[float]] = Field(default_factory=list)
+    segments: list[RoofSegmentEstimate] = Field(default_factory=list)
+    max_panel_count: int | None = None
+
+
+class SolarPotential(BaseModel):
+    annual_yield_kwh_per_kwp: float | None = None
+    estimated_annual_generation_kwh: float | None = None
+    optimal_tilt_deg: float | None = None
+    optimal_azimuth_deg: float | None = None
+    radiation_db: str | None = None
+
+
+class SatelliteImagery(BaseModel):
+    provider: str
+    license: str | None = None
+    resolution_cm: float | None = None
+    media_id: str | None = None
+    image_url: str | None = None
+    thumbnail_url: str | None = None
+    bbox: list[float] = Field(default_factory=list)
+    captured_at: datetime = Field(default_factory=utc_now)
+
+
+class PropertyMetadata(BaseModel):
+    status: PropertyEnrichmentStatus = "pending"
+    location: GeoLocation | None = None
+    roof: RoofAnalysis = Field(default_factory=RoofAnalysis)
+    solar: SolarPotential = Field(default_factory=SolarPotential)
+    imagery: SatelliteImagery | None = None
+    data_sources: list[str] = Field(default_factory=list)
+    disclaimer: str = (
+        "Satellite and cadastre measurements are non-binding planning estimates "
+        "and do not replace an on-site measurement."
+    )
+    agent_context_summary: str | None = None
+    errors: list[str] = Field(default_factory=list)
+    enriched_at: datetime | None = None
+
+
+class PropertyLookupRequest(BaseModel):
+    address: str
+    latitude: float | None = None
+    longitude: float | None = None
+    roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
+    flat_footprint_m2: float | None = Field(default=None, gt=0.0)
+    fetch_imagery: bool = True
+
+
+class PatchPropertyRequest(BaseModel):
+    latitude: float | None = None
+    longitude: float | None = None
+    roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
+    flat_footprint_m2: float | None = Field(default=None, gt=0.0)
+    roof_shape: str | None = None
+
+
 class AuditSummary(BaseModel):
     audit_id: str
     thread_id: str
@@ -624,6 +730,7 @@ class AuditSummary(BaseModel):
     checklist_summary: ChecklistSummary = Field(default_factory=ChecklistSummary)
     flags_summary: FlagsSummary = Field(default_factory=FlagsSummary)
     mismatch: MismatchSummary = Field(default_factory=MismatchSummary)
+    property_metadata: PropertyMetadata | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -648,6 +755,7 @@ class AuditDetail(BaseModel):
     is_overdue: bool = False
     installer_note: str | None = None
     requested_point_ids: list[str] = Field(default_factory=list)
+    property_metadata: PropertyMetadata | None = None
     session: AuditSessionState
     checklist: AuditChecklist = Field(default_factory=AuditChecklist)
     flags: list[Flag] = Field(default_factory=list)
@@ -683,6 +791,10 @@ class CreateAuditRequest(BaseModel):
     mode: CheckMode = "homeowner"
     installer_name: str | None = None
     initial_note: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
+    enrich_property: bool = True
 
 
 class UpdateAuditRequest(BaseModel):
@@ -700,3 +812,51 @@ class SendInstallerMessageRequest(BaseModel):
 class NudgeRequest(BaseModel):
     by: str
     custom_text: str | None = None
+
+
+# -- Voice Memo & Gradium Transcription Contracts ---------------------------
+
+
+class TranscriptSegment(BaseModel):
+    text: str
+    start_s: float = 0.0
+    stop_s: float = 0.0
+
+
+class VoiceTranscription(BaseModel):
+    transcription_id: str
+    media_id: str
+    message_id: str | None = None
+    audit_id: str | None = None
+    thread_id: str | None = None
+    storage_key: str
+    audio_url: str
+    mime_type: str
+    size_bytes: int
+    duration_seconds: float | None = None
+    status: TranscriptionStatus = "pending"
+    provider: str = "gradium"
+    model_name: str = "default"
+    language: str | None = None
+    text: str | None = None
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    request_id: str | None = None
+    error_message: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class VoiceMemoUploadResponse(BaseModel):
+    media: MediaUploadResponse
+    transcription: VoiceTranscription
+    message: ChatMessage | None = None
+
+
+class VoiceTranscriptionListResponse(BaseModel):
+    items: list[VoiceTranscription] = Field(default_factory=list)
+    total: int = 0
+
+
+class TranscribeVoiceMemoRequest(BaseModel):
+    language: str | None = None
+    force: bool = False

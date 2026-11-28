@@ -85,6 +85,9 @@ export function VoiceMessageBubble({
   const [isLoading, setIsLoading] = useState(!isMockTts)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState<number>(() => {
+    if (typeof attachment.duration_seconds === 'number' && attachment.duration_seconds > 0) {
+      return attachment.duration_seconds
+    }
     if (!isMockTts) return 0
     const words = (attachment.caption || transcriptText || '').split(/\s+/).filter(Boolean).length
     return Math.max(4, Math.round(words / 2.6))
@@ -381,6 +384,25 @@ export function VoiceMessageBubble({
           </div>
         </div>
       </div>
+
+      {/* Live Gradium STT transcription status / transcript */}
+      {(attachment.transcription_status === 'pending' ||
+        attachment.transcription_status === 'processing') && (
+        <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-1 border-t border-black/5">
+          <Loader2 className="w-3 h-3 animate-spin text-[#00a884]" />
+          <span>Transcribing voice memo…</span>
+        </div>
+      )}
+      {attachment.transcript && (
+        <div className="text-xs text-slate-700 leading-relaxed pt-1 border-t border-black/5 italic">
+          “{attachment.transcript}”
+        </div>
+      )}
+      {attachment.transcription_status === 'failed' && !attachment.transcript && (
+        <div className="text-[11px] text-amber-700 pt-1 border-t border-black/5">
+          Transcription unavailable (audio saved)
+        </div>
+      )}
     </div>
   )
 }

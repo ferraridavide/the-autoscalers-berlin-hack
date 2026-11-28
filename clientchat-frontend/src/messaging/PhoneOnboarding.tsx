@@ -72,21 +72,21 @@ export function PhoneOnboarding({
             <div className="inline-flex rounded-full bg-black/20 p-0.5 text-xs font-semibold">
               <button
                 type="button"
-                onClick={() => onSwitchApiMode('mock')}
-                className={`px-2.5 py-1 rounded-full transition-colors cursor-pointer ${
-                  apiMode === 'mock' ? 'bg-white text-emerald-900 shadow-xs' : 'text-white/85 hover:text-white'
-                }`}
-              >
-                Mock
-              </button>
-              <button
-                type="button"
                 onClick={() => onSwitchApiMode('live')}
                 className={`px-2.5 py-1 rounded-full transition-colors cursor-pointer ${
                   apiMode === 'live' ? 'bg-white text-emerald-900 shadow-xs' : 'text-white/85 hover:text-white'
                 }`}
               >
                 Live WS
+              </button>
+              <button
+                type="button"
+                onClick={() => onSwitchApiMode('mock')}
+                className={`px-2.5 py-1 rounded-full transition-colors cursor-pointer ${
+                  apiMode === 'mock' ? 'bg-white text-emerald-900 shadow-xs' : 'text-white/85 hover:text-white'
+                }`}
+              >
+                Mock
               </button>
             </div>
           </div>

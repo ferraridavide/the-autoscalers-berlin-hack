@@ -1,0 +1,894 @@
+"""End-to-end tests for SQLite persistence, local object storage, dual frontends, and agent loop."""
+
+from __future__ import annotations
+
+import io
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.agent.interface import AgentResult, FinalizeResult
+from app.config import Settings
+from app.main import create_app
+from app.models import (
+    AuditDetail,
+    ChatMessage,
+    FilledItem,
+    Flag,
+    GeoLocation,
+    MessageSender,
+    Mismatch,
+    MismatchReason,
+    PointCheck,
+    PropertyMetadata,
+    RetakeRequest,
+    RoofAnalysis,
+    SatelliteImagery,
+    SolarPotential,
+    utc_now,
+)
+from app.services.property_intel import (
+    ImageryFetchResult,
+    PropertyEnrichmentResult,
+    compute_true_roof_area_m2,
+    polygon_area_m2,
+    recompute_roof_and_solar_metrics,
+)
+
+
+def _make_png_bytes(width: int = 320, height: int = 240, color: tuple[int, int, int] = (30, 120, 200)) -> bytes:
+    img = Image.new("RGB", (width, height), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class RecordingAgent:
+    """Stateful test SessionAgent verifying retake loop, checklist updates, media paths, and finalize."""
+
+    def __init__(self, *, fail_next: bool = False) -> None:
+        self.received_media_paths: list[list[Path]] = []
+        self.finalize_calls: int = 0
+        self.fail_next = fail_next
+        self._photo_turns = 0
+        self._sender = MessageSender(role="agent", name="Test Site Agent")
+
+    def _msg(self, audit: AuditDetail, text: str, point_id: str | None = None) -> ChatMessage:
+        return ChatMessage(
+            message_id=f"msg_agent_{uuid4().hex[:10]}",
+            thread_id=audit.thread_id,
+            audit_id=audit.audit_id,
+            sender=self._sender,
+            text=text,
+            point_id=point_id,
+            delivery_status="delivered",
+            created_at=utc_now(),
+        )
+
+    async def start_session(self, audit: AuditDetail) -> AgentResult:
+        return AgentResult(
+            outbound_messages=[
+                self._msg(
+                    audit,
+                    f"Welcome to your check for {audit.address}! Please send a meter cabinet photo.",
+                    point_id="pv_meter_cabinet",
+                )
+            ],
+            updated_points={
+                "pv_meter_cabinet": PointCheck(
+                    point_id="pv_meter_cabinet",
+                    title="Meter cabinet",
+                    verdict="needs_more",
+                    missing=["Clear photo of open meter cabinet"],
+                    items={
+                        "pv_meter_cabinet_photo": FilledItem(
+                            item_id="pv_meter_cabinet_photo",
+                            title="Meter cabinet photo",
+                            status="needs_more",
+                        )
+                    },
+                )
+            },
+            agent_state="awaiting_homeowner",
+            status_detail="Waiting for meter cabinet photo.",
+            audit_status="in_progress",
+            current_point_id="pv_meter_cabinet",
+            current_point_title="Meter cabinet",
+            step_index=1,
+            total_steps=2,
+            attempts_on_current_point=0,
+        )
+
+    async def handle_homeowner_message(
+        self,
+        audit: AuditDetail,
+        message: ChatMessage,
+        media_paths: list[Path],
+    ) -> AgentResult:
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("Simulated Gemini timeout")
+
+        self.received_media_paths.append(list(media_paths))
+        if not media_paths:
+            return AgentResult(
+                outbound_messages=[
+                    self._msg(audit, "Thanks! Please attach a photo too.", point_id="pv_meter_cabinet")
+                ],
+                agent_state="awaiting_homeowner",
+                status_detail="Still waiting for a photo.",
+            )
+
+        self._photo_turns += 1
+        if self._photo_turns == 1:
+            return AgentResult(
+                outbound_messages=[
+                    self._msg(
+                        audit,
+                        "That photo is too dark — please turn on the light and retake.",
+                        point_id="pv_meter_cabinet",
+                    )
+                ],
+                updated_points={
+                    "pv_meter_cabinet": PointCheck(
+                        point_id="pv_meter_cabinet",
+                        title="Meter cabinet",
+                        verdict="needs_more",
+                        retake=[RetakeRequest(file=media_paths[0].name, reason="Too dark")],
+                        attempts=1,
+                        items={
+                            "pv_meter_cabinet_photo": FilledItem(
+                                item_id="pv_meter_cabinet_photo",
+                                title="Meter cabinet photo",
+                                status="needs_more",
+                            )
+                        },
+                    )
+                },
+                agent_state="waiting_retake",
+                status_detail="Too dark — requested retake.",
+                attempts_on_current_point=1,
+            )
+
+        return AgentResult(
+            outbound_messages=[
+                self._msg(audit, "Crystal clear! Submitting to your installer now.")
+            ],
+            updated_points={
+                "pv_meter_cabinet": PointCheck(
+                    point_id="pv_meter_cabinet",
+                    title="Meter cabinet",
+                    verdict="complete",
+                    attempts=2,
+                    items={
+                        "pv_meter_cabinet_photo": FilledItem(
+                            item_id="pv_meter_cabinet_photo",
+                            title="Meter cabinet photo",
+                            value=[media_paths[0].name],
+                            display_value=media_paths[0].name,
+                            confidence=0.96,
+                            status="complete",
+                            source="ai",
+                        )
+                    },
+                )
+            },
+            agent_state="ready_for_review",
+            status_detail="Checklist complete and submitted.",
+            audit_status="submitted",
+            step_index=2,
+            total_steps=2,
+            attempts_on_current_point=2,
+        )
+
+    async def handle_request_more(
+        self,
+        audit: AuditDetail,
+        point_ids: list[str],
+        note: str | None = None,
+    ) -> AgentResult:
+        return AgentResult(
+            outbound_messages=[
+                self._msg(
+                    audit,
+                    f"Installer requested more info on {', '.join(point_ids)}: {note or ''}".strip(),
+                    point_id=point_ids[0] if point_ids else None,
+                )
+            ],
+            agent_state="awaiting_followup",
+            status_detail=f"Follow-up requested: {', '.join(point_ids)}",
+            audit_status="more_requested",
+            current_point_id=point_ids[0] if point_ids else None,
+        )
+
+    async def finalize(self, audit: AuditDetail) -> FinalizeResult:
+        self.finalize_calls += 1
+        return FinalizeResult(
+            flags=[
+                Flag(
+                    flag_id="flag_old_cabinet",
+                    level="high",
+                    text="Older meter cabinet detected.",
+                    item_ids=["pv_meter_cabinet_photo"],
+                    needs_site_visit=True,
+                )
+            ],
+            mismatch=Mismatch(
+                score=6.5,
+                reasons=[
+                    MismatchReason(
+                        text="Old meter cabinet requires electrician review",
+                        weight=6.5,
+                        item_ids=["pv_meter_cabinet_photo"],
+                    )
+                ],
+                suggestion="visit",
+            ),
+        )
+
+
+def _build_settings(tmp_path: Path, *, auto_enrich_property: bool = False) -> Settings:
+    return Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "app.db",
+        media_dir=tmp_path / "media",
+        auto_enrich_property=auto_enrich_property,
+    )
+
+
+def test_media_upload_images_and_future_file_types(tmp_path: Path) -> None:
+    app = create_app(settings=_build_settings(tmp_path))
+    with TestClient(app) as client:
+        # 1. Image upload (extracts dimensions + creates thumbnail)
+        png_bytes = _make_png_bytes(800, 600)
+        res = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("cabinet.png", png_bytes, "image/png")},
+        )
+        assert res.status_code == 200, res.text
+        img_meta = res.json()
+        assert img_meta["media_id"].startswith("med_")
+        assert img_meta["kind"] == "image"
+        assert img_meta["mime_type"] == "image/png"
+        assert img_meta["width"] == 800
+        assert img_meta["height"] == 600
+        assert img_meta["size_bytes"] == len(png_bytes)
+        assert img_meta["thumbnail_url"] == f"/api/v1/media/{img_meta['media_id']}/thumbnail"
+
+        raw = client.get(img_meta["url"])
+        assert raw.status_code == 200
+        assert raw.content == png_bytes
+        assert raw.headers["content-type"] == "image/png"
+
+        thumb = client.get(img_meta["thumbnail_url"])
+        assert thumb.status_code == 200
+        assert thumb.headers["content-type"] == "image/jpeg"
+        assert len(thumb.content) > 0
+
+        # 2. PDF document upload (future file type support)
+        pdf_bytes = b"%PDF-1.4\n%test-document\n"
+        res_pdf = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("floorplan.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert res_pdf.status_code == 200
+        pdf_meta = res_pdf.json()
+        assert pdf_meta["kind"] == "document"
+        assert pdf_meta["mime_type"] == "application/pdf"
+        assert pdf_meta["thumbnail_url"] is None
+        assert client.get(pdf_meta["url"]).content == pdf_bytes
+
+        # 3. Audio upload (voice clip support)
+        audio_bytes = b"OggS-fake-voice-clip"
+        res_audio = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("voice.ogg", audio_bytes, "audio/ogg")},
+        )
+        assert res_audio.status_code == 200
+        audio_meta = res_audio.json()
+        assert audio_meta["kind"] == "audio"
+        assert client.get(audio_meta["url"]).content == audio_bytes
+
+        # 4. Path traversal safety on LocalObjectStore
+        with pytest.raises(ValueError):
+            app.state.container.object_store.resolve_path("../../etc/passwd")
+
+
+def test_full_dual_frontend_ws_and_agent_loop_with_sqlite_persistence(tmp_path: Path) -> None:
+    settings = _build_settings(tmp_path)
+    agent = RecordingAgent()
+    app = create_app(settings=settings, agent=agent)
+
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+
+    with TestClient(app) as client:
+        # 1. Homeowner registers random phone number
+        reg_res = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+49 151-9823 4410", "display_name": "Fam. Becker"},
+        )
+        assert reg_res.status_code == 200
+        reg = reg_res.json()
+        assert reg["phone_number"] == "+4915198234410"
+        assert reg["threads"] == []
+
+        # 2. Both frontends open WebSockets (using ws_url returned by /register)
+        with (
+            client.websocket_connect("/ws/platform") as ws_platform,
+            client.websocket_connect(reg["ws_url"]) as ws_homeowner,
+        ):
+            connected_evt = ws_homeowner.receive_json()
+            assert connected_evt["type"] == "session.connected"
+            assert connected_evt["payload"]["phone_number"] == "+4915198234410"
+
+            presence_evt = ws_platform.receive_json()
+            assert presence_evt["type"] == "homeowner.presence_changed"
+            assert presence_evt["payload"]["online"] is True
+
+            # Online phones endpoint lists connected demo phone
+            online_res = client.get("/api/v1/messaging/online-phones")
+            assert online_res.status_code == 200
+            assert len(online_res.json()["phones"]) == 1
+            assert online_res.json()["phones"][0]["phone_number"] == "+4915198234410"
+
+            # 3. Installer creates an installation (audit)
+            create_res = client.post(
+                "/api/v1/audits",
+                json={
+                    "homeowner_phone": "+49 151 9823 4410",
+                    "homeowner_name": "Fam. Becker",
+                    "address": "Birkenweg 14, 14195 Berlin",
+                    "deadline_at": deadline,
+                    "installer_name": "Sonne & Wärme Berlin",
+                },
+            )
+            assert create_res.status_code == 201, create_res.text
+            audit = create_res.json()
+            audit_id = audit["audit_id"]
+            thread_id = audit["thread_id"]
+            assert audit_id.startswith("aud_")
+            assert audit["status"] == "in_progress"
+            assert audit["session"]["agent"]["state"] == "awaiting_homeowner"
+            assert len(audit["messages"]) == 1
+
+            # Homeowner receives incoming audit notification + agent greeting
+            notif_evt = ws_homeowner.receive_json()
+            assert notif_evt["type"] == "notification.incoming_audit"
+            assert notif_evt["payload"]["thread"]["thread_id"] == thread_id
+
+            greeting_evt = ws_homeowner.receive_json()
+            assert greeting_evt["type"] == "message.received"
+            assert "Birkenweg 14" in greeting_evt["payload"]["message"]["text"]
+
+            # Platform receives audit.created
+            created_evt = ws_platform.receive_json()
+            assert created_evt["type"] == "audit.created"
+            assert created_evt["payload"]["audit"]["audit_id"] == audit_id
+
+            # 4. Homeowner marks greeting read
+            ws_homeowner.send_json(
+                {
+                    "id": "evt_read_1",
+                    "type": "message.read",
+                    "ts": utc_now().isoformat(),
+                    "payload": {
+                        "thread_id": thread_id,
+                        "last_read_message_id": greeting_evt["payload"]["message"]["message_id"],
+                    },
+                }
+            )
+            read_state_evt = ws_platform.receive_json()
+            assert read_state_evt["type"] == "audit.state_changed"
+            assert read_state_evt["payload"]["state"]["connection"]["unread_by_homeowner_count"] == 0
+
+            # 5. Homeowner uploads dark photo -> agent asks for retake
+            dark_upload = client.post(
+                "/api/v1/media/upload",
+                files={"file": ("dark.png", _make_png_bytes(300, 200, (5, 5, 5)), "image/png")},
+                data={"thread_id": thread_id},
+            ).json()
+
+            ws_homeowner.send_json(
+                {
+                    "id": "evt_send_1",
+                    "type": "message.send",
+                    "ts": utc_now().isoformat(),
+                    "payload": {
+                        "client_msg_id": "tmp_dark_1",
+                        "thread_id": thread_id,
+                        "text": "Here is my cabinet",
+                        "attachments": [{"media_id": dark_upload["media_id"], "caption": "Hallway"}],
+                    },
+                }
+            )
+
+            ho_events_1: list[dict[str, Any]] = [ws_homeowner.receive_json() for _ in range(6)]
+            assert [e["type"] for e in ho_events_1] == [
+                "message.ack",
+                "agent.typing",
+                "agent.typing",
+                "message.status",
+                "message.received",
+                "thread.updated",
+            ]
+            assert ho_events_1[0]["payload"]["client_msg_id"] == "tmp_dark_1"
+            assert ho_events_1[1]["payload"]["is_typing"] is True
+            assert ho_events_1[2]["payload"]["is_typing"] is False
+            assert ho_events_1[3]["payload"]["photo_verdict"] == "retake_needed"
+            assert ho_events_1[3]["payload"]["reason"] == "Too dark"
+
+            # Verify real filesystem Path was passed to SessionAgent
+            assert len(agent.received_media_paths) == 1
+            assert agent.received_media_paths[0][0].is_file()
+
+            # Drain platform events for turn 1
+            plat_events_1 = [ws_platform.receive_json() for _ in range(5)]
+            assert [e["type"] for e in plat_events_1] == [
+                "audit.message_added",
+                "audit.state_changed",
+                "checklist.point_updated",
+                "audit.message_added",
+                "audit.state_changed",
+            ]
+            assert plat_events_1[-1]["payload"]["state"]["agent"]["state"] == "waiting_retake"
+
+            # 6. Homeowner sends clear photo -> agent accepts, submits & auto-finalizes flags + mismatch
+            clear_upload = client.post(
+                "/api/v1/media/upload",
+                files={"file": ("clear.png", _make_png_bytes(640, 480, (200, 200, 200)), "image/png")},
+                data={"thread_id": thread_id},
+            ).json()
+
+            ws_homeowner.send_json(
+                {
+                    "id": "evt_send_2",
+                    "type": "message.send",
+                    "ts": utc_now().isoformat(),
+                    "payload": {
+                        "client_msg_id": "tmp_clear_2",
+                        "thread_id": thread_id,
+                        "text": "Light is on now",
+                        "attachments": [{"media_id": clear_upload["media_id"]}],
+                    },
+                }
+            )
+
+            ho_events_2 = [ws_homeowner.receive_json() for _ in range(6)]
+            assert ho_events_2[3]["payload"]["photo_verdict"] == "accepted"
+            assert ho_events_2[5]["payload"]["status"] == "waiting_review"
+
+            plat_events_2 = [ws_platform.receive_json() for _ in range(6)]
+            assert [e["type"] for e in plat_events_2] == [
+                "audit.message_added",
+                "audit.state_changed",
+                "checklist.point_updated",
+                "audit.message_added",
+                "audit.flags_updated",
+                "audit.state_changed",
+            ]
+            assert agent.finalize_calls == 1
+            assert plat_events_2[4]["payload"]["mismatch"]["suggestion"] == "visit"
+
+            # Verify /media listing for installation
+            audit_media = client.get(f"/api/v1/audits/{audit_id}/media").json()
+            assert len(audit_media) == 2
+
+            # Verify message pagination
+            page_latest = client.get(
+                f"/api/v1/messaging/threads/{thread_id}/messages?limit=2"
+            ).json()
+            assert len(page_latest["messages"]) == 2
+            assert page_latest["has_more"] is True
+            first_id = page_latest["messages"][0]["message_id"]
+            page_older = client.get(
+                f"/api/v1/messaging/threads/{thread_id}/messages?before={first_id}&limit=10"
+            ).json()
+            assert len(page_older["messages"]) == 3
+            assert page_older["has_more"] is False
+
+    # 7. Restart app against same SQLite DB & media dir to prove full persistence
+    restarted_app = create_app(settings=settings, agent=RecordingAgent())
+    with TestClient(restarted_app) as client2:
+        detail = client2.get(f"/api/v1/audits/{audit_id}").json()
+        assert detail["status"] == "submitted"
+        assert detail["session"]["agent"]["state"] == "ready_for_review"
+        assert detail["mismatch"]["score"] == 6.5
+        assert len(detail["flags"]) == 1
+        assert len(detail["messages"]) == 5
+        assert detail["checklist"]["points"]["pv_meter_cabinet"]["verdict"] == "complete"
+
+        # Original uploaded media still streams from local object directory
+        media_list = client2.get(f"/api/v1/audits/{audit_id}/media").json()
+        assert len(media_list) == 2
+        assert client2.get(media_list[0]["url"]).status_code == 200
+
+
+def test_installer_platform_actions_pause_patch_request_more_and_decision(tmp_path: Path) -> None:
+    settings = _build_settings(tmp_path)
+    agent = RecordingAgent()
+    app = create_app(settings=settings, agent=agent)
+
+    past_deadline = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    future_deadline = (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat().replace("+00:00", "Z")
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+491701112233", "display_name": "Herr Hoffmann"},
+        ).json()
+
+        a1 = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+491701112233",
+                "homeowner_name": "Herr Hoffmann",
+                "address": "Lindenstraße 8, Berlin",
+                "deadline_at": past_deadline,
+            },
+        ).json()
+        a2 = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+491709998877",
+                "homeowner_name": "Fam. Fischer",
+                "address": "Kastanienallee 42, Berlin",
+                "deadline_at": future_deadline,
+            },
+        ).json()
+
+        # List filtering, overdue detection, and search
+        open_list = client.get("/api/v1/audits?status=open&sort=deadline_asc").json()
+        assert open_list["total"] == 2
+        assert open_list["items"][0]["audit_id"] == a1["audit_id"]
+        assert open_list["items"][0]["is_overdue"] is True
+        assert open_list["items"][1]["is_overdue"] is False
+
+        search_list = client.get("/api/v1/audits?status=all&search=Kastanienallee").json()
+        assert search_list["total"] == 1
+        assert search_list["items"][0]["audit_id"] == a2["audit_id"]
+
+        # Lightweight state polling endpoint
+        state = client.get(f"/api/v1/audits/{a1['audit_id']}/state").json()
+        assert state["audit_id"] == a1["audit_id"]
+        assert state["agent"]["state"] == "awaiting_homeowner"
+
+        # Pause agent and verify homeowner message does NOT trigger agent loop
+        paused = client.patch(
+            f"/api/v1/audits/{a1['audit_id']}",
+            json={"agent_paused": True, "installer_note": "Taking over manually"},
+        ).json()
+        assert paused["session"]["agent"]["state"] == "paused"
+        assert paused["installer_note"] == "Taking over manually"
+
+        with client.websocket_connect(
+            f"/ws/messaging?phone={reg['phone_number']}&token={reg['session_token']}"
+        ) as ws_ho:
+            assert ws_ho.receive_json()["type"] == "session.connected"
+            ws_ho.send_json(
+                {
+                    "id": "evt_paused_msg",
+                    "type": "message.send",
+                    "ts": utc_now().isoformat(),
+                    "payload": {
+                        "client_msg_id": "tmp_paused",
+                        "thread_id": a1["thread_id"],
+                        "text": "Hello?",
+                    },
+                }
+            )
+            ack = ws_ho.receive_json()
+            status_evt = ws_ho.receive_json()
+            assert ack["type"] == "message.ack"
+            assert status_evt["type"] == "message.status"
+            assert status_evt["payload"]["delivery_status"] == "delivered"
+            assert len(agent.received_media_paths) == 0
+
+            # Installer direct message + nudge reach homeowner WS
+            inst_msg = client.post(
+                f"/api/v1/audits/{a1['audit_id']}/messages",
+                json={"by": "Davide", "text": "Hi, I'll call you in 5 mins."},
+            ).json()
+            assert inst_msg["sender"]["role"] == "installer"
+            recv_inst = ws_ho.receive_json()
+            assert recv_inst["type"] == "message.received"
+            assert recv_inst["payload"]["message"]["message_id"] == inst_msg["message_id"]
+
+            nudge = client.post(
+                f"/api/v1/audits/{a1['audit_id']}/nudge",
+                json={"by": "Davide"},
+            ).json()
+            assert nudge == {"ok": True}
+            recv_nudge = ws_ho.receive_json()
+            assert recv_nudge["type"] == "message.received"
+            assert "Friendly reminder" in recv_nudge["payload"]["message"]["text"]
+
+            # Manual item patch marks point complete and updates checklist summary
+            patched = client.patch(
+                f"/api/v1/audits/{a1['audit_id']}/items/pv_meter_cabinet_photo",
+                json={
+                    "value": "verified_on_call",
+                    "display_value": "Verified on call",
+                    "status": "complete",
+                    "note": "Checked manually",
+                },
+            ).json()
+            assert patched["checklist"]["points"]["pv_meter_cabinet"]["verdict"] == "complete"
+            assert (
+                patched["checklist"]["points"]["pv_meter_cabinet"]["items"][
+                    "pv_meter_cabinet_photo"
+                ]["source"]
+                == "installer"
+            )
+            assert patched["checklist"]["completed_points"] == 1
+            assert ws_ho.receive_json()["type"] == "thread.updated"
+
+            # Request more reopens point via SessionAgent.handle_request_more
+            reopened = client.post(
+                f"/api/v1/audits/{a1['audit_id']}/request-more",
+                json={
+                    "by": "Davide",
+                    "point_ids": ["pv_roof_surfaces"],
+                    "note": "Need south roof photo",
+                },
+            ).json()
+            assert reopened["status"] == "more_requested"
+            assert reopened["session"]["agent"]["state"] == "awaiting_followup"
+            assert reopened["requested_point_ids"] == ["pv_roof_surfaces"]
+            assert ws_ho.receive_json()["type"] == "message.received"
+            assert ws_ho.receive_json()["type"] == "thread.updated"
+
+            # Final decision completes audit and moves it to closed
+            decided = client.post(
+                f"/api/v1/audits/{a1['audit_id']}/decision",
+                json={"by": "Davide", "choice": "approve", "note": "Looks great"},
+            ).json()
+            assert decided["status"] == "approved"
+            assert decided["session"]["agent"]["state"] == "completed"
+            assert decided["decision"]["choice"] == "approve"
+            final_thread_evt = ws_ho.receive_json()
+            assert final_thread_evt["type"] == "thread.updated"
+            assert final_thread_evt["payload"]["status"] == "completed"
+
+        closed_list = client.get("/api/v1/audits?status=closed").json()
+        assert closed_list["total"] == 1
+        assert closed_list["items"][0]["audit_id"] == a1["audit_id"]
+
+
+def test_ws_unauthorized_and_agent_error_isolation(tmp_path: Path) -> None:
+    settings = _build_settings(tmp_path)
+    agent = RecordingAgent(fail_next=True)
+    app = create_app(settings=settings, agent=agent)
+
+    with TestClient(app) as client:
+        # Invalid token receives structured error frame and closes cleanly
+        with client.websocket_connect("/ws/messaging?phone=+4915100000000&token=bad") as ws_bad:
+            err = ws_bad.receive_json()
+            assert err["type"] == "error"
+            assert err["payload"]["code"] == "UNAUTHORIZED"
+
+        reg = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+491512223344"},
+        ).json()
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+        audit = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+491512223344",
+                "address": "Testweg 1, Berlin",
+                "deadline_at": deadline,
+            },
+        ).json()
+
+        with client.websocket_connect(
+            f"/ws/messaging?phone={reg['phone_number']}&token={reg['session_token']}"
+        ) as ws_ho:
+            assert ws_ho.receive_json()["type"] == "session.connected"
+            ws_ho.send_json(
+                {
+                    "id": "evt_err_1",
+                    "type": "message.send",
+                    "ts": utc_now().isoformat(),
+                    "payload": {
+                        "client_msg_id": "tmp_err",
+                        "thread_id": audit["thread_id"],
+                        "text": "Trigger error",
+                    },
+                }
+            )
+            evts = [ws_ho.receive_json() for _ in range(4)]
+            assert [e["type"] for e in evts] == ["message.ack", "agent.typing", "agent.typing", "error"]
+            assert evts[3]["payload"]["code"] == "AGENT_PROCESSING_ERROR"
+
+            # Verify ping/pong still works after agent error (socket stayed alive!)
+            ws_ho.send_json({"id": "evt_ping", "type": "ping", "ts": utc_now().isoformat(), "payload": {}})
+            pong = ws_ho.receive_json()
+            assert pong["type"] == "pong"
+
+        # Agent state persisted error detail cleanly
+        state = client.get(f"/api/v1/audits/{audit['audit_id']}/state").json()
+        assert state["agent"]["state"] == "error"
+        assert "Simulated Gemini timeout" in (state["agent"]["last_error"] or "")
+
+
+class StubPropertyIntelService:
+    """Deterministic PropertyIntelProvider returning Berlin-style cadastre + orthophoto + PVGIS."""
+
+    async def enrich(
+        self,
+        *,
+        address: str,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        roof_pitch_deg: float | None = None,
+        flat_footprint_m2: float | None = None,
+        fetch_imagery: bool = True,
+    ) -> PropertyEnrichmentResult:
+        lat = latitude if latitude is not None else 52.5361
+        lon = longitude if longitude is not None else 13.4105
+        footprint = flat_footprint_m2 if flat_footprint_m2 is not None else 100.0
+        imagery_fetch = (
+            ImageryFetchResult(
+                image_bytes=_make_png_bytes(640, 640, (90, 110, 85)),
+                mime_type="image/png",
+                filename="berlin_truedop_2024.png",
+                imagery=SatelliteImagery(
+                    provider="berlin_gdi_truedop_2024",
+                    license="dl-de/zero-2-0",
+                    resolution_cm=20.0,
+                    bbox=[lon - 0.0003, lat - 0.0002, lon + 0.0003, lat + 0.0002],
+                ),
+            )
+            if fetch_imagery
+            else None
+        )
+        meta = PropertyMetadata(
+            status="ready",
+            location=GeoLocation(
+                latitude=lat,
+                longitude=lon,
+                formatted_address=address,
+                city="Berlin",
+                state="Berlin",
+                country_code="DE",
+                elevation_m=42.0,
+                geocoder_source="osm_nominatim",
+            ),
+            roof=RoofAnalysis(
+                flat_footprint_m2=footprint,
+                roof_pitch_deg=roof_pitch_deg,
+                pitch_is_assumed=roof_pitch_deg is None,
+                dominant_azimuth_deg=182.0,
+                building_function="Wohnhaus",
+                floors_above_ground=2,
+                cadastre_id="DEBE05YYQ0000TEST",
+            ),
+            solar=SolarPotential(
+                annual_yield_kwh_per_kwp=1025.0,
+                optimal_tilt_deg=36.0,
+                optimal_azimuth_deg=180.0,
+                radiation_db="PVGIS-SARAH3",
+            ),
+            imagery=imagery_fetch.imagery if imagery_fetch else None,
+            data_sources=["berlin_gdi_alkis_wfs", "berlin_gdi_truedop_2024", "eu_jrc_pvgis_v5_3"],
+            enriched_at=utc_now(),
+        )
+        return PropertyEnrichmentResult(
+            metadata=recompute_roof_and_solar_metrics(meta),
+            imagery_fetch=imagery_fetch,
+        )
+
+
+def test_property_roof_math_and_agent_enrichment_flow(tmp_path: Path) -> None:
+    # 1. Verify exact cosine roof surface formula: 100 m^2 @ 45 deg ~= 141.42 m^2
+    assert compute_true_roof_area_m2(100.0, 45.0) == pytest.approx(141.42, abs=0.02)
+    assert compute_true_roof_area_m2(100.0, 0.0) == 100.0
+
+    # Verify polygon area helper on a ~10m x 10m square in Berlin
+    d_lat = 10.0 / 111_132.92
+    d_lon = 10.0 / (111_412.84 * 0.6088)  # cos(52.5 deg)
+    square = [
+        [13.4, 52.5],
+        [13.4 + d_lon, 52.5],
+        [13.4 + d_lon, 52.5 + d_lat],
+        [13.4, 52.5 + d_lat],
+        [13.4, 52.5],
+    ]
+    assert polygon_area_m2(square) == pytest.approx(100.0, rel=0.03)
+
+    # 2. Verify SessionAgent receives enriched property_metadata + stored satellite image on start_session
+    seen_property_in_agent: list[PropertyMetadata | None] = []
+
+    class InspectingAgent(RecordingAgent):
+        async def start_session(self, audit: AuditDetail) -> AgentResult:
+            seen_property_in_agent.append(audit.property_metadata)
+            return await super().start_session(audit)
+
+    settings = _build_settings(tmp_path, auto_enrich_property=True)
+    app = create_app(
+        settings=settings,
+        agent=InspectingAgent(),
+        property_service=StubPropertyIntelService(),
+    )
+    deadline = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+
+    with TestClient(app) as client:
+        # Standalone preview lookup before creating an installation
+        preview = client.post(
+            "/api/v1/property/lookup",
+            json={"address": "Kastanienallee 42, 10435 Berlin", "roof_pitch_deg": 45.0},
+        )
+        assert preview.status_code == 200, preview.text
+        preview_data = preview.json()
+        assert preview_data["roof"]["true_roof_area_m2"] == pytest.approx(141.42, abs=0.02)
+        assert preview_data["imagery"]["media_id"].startswith("med_")
+        assert client.get(preview_data["imagery"]["image_url"]).status_code == 200
+
+        # Creating an audit auto-enriches property metadata BEFORE SessionAgent.start_session runs
+        created = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915188899900",
+                "homeowner_name": "Fam. Fischer",
+                "address": "Kastanienallee 42, 10435 Berlin",
+                "deadline_at": deadline,
+            },
+        )
+        assert created.status_code == 201, created.text
+        audit = created.json()
+        audit_id = audit["audit_id"]
+
+        assert len(seen_property_in_agent) == 1
+        agent_prop = seen_property_in_agent[0]
+        assert agent_prop is not None
+        assert agent_prop.status == "ready"
+        assert agent_prop.roof.flat_footprint_m2 == 100.0
+        assert agent_prop.roof.roof_pitch_deg == 35.0
+        assert agent_prop.roof.pitch_is_assumed is True
+        assert agent_prop.imagery is not None and agent_prop.imagery.media_id is not None
+        assert "true sloped roof area" in (agent_prop.agent_context_summary or "")
+
+        # Satellite image is persisted in local object storage & attached to installation media list
+        assert client.get(agent_prop.imagery.image_url).status_code == 200
+        assert client.get(agent_prop.imagery.thumbnail_url).status_code == 200
+        media_items = client.get(f"/api/v1/audits/{audit_id}/media").json()
+        assert any(m["media_id"] == agent_prop.imagery.media_id for m in media_items)
+
+        # Installer patches measured roof pitch (45 deg) -> true roof area & annual kWh recalculate
+        patched = client.patch(
+            f"/api/v1/audits/{audit_id}/property",
+            json={"roof_pitch_deg": 45.0, "roof_shape": "gable"},
+        )
+        assert patched.status_code == 200, patched.text
+        prop_after = patched.json()["property_metadata"]
+        assert prop_after["roof"]["pitch_is_assumed"] is False
+        assert prop_after["roof"]["roof_shape"] == "gable"
+        assert prop_after["roof"]["true_roof_area_m2"] == pytest.approx(141.42, abs=0.02)
+        assert prop_after["solar"]["estimated_annual_generation_kwh"] > 10_000
+
+        # Explicit GET /property and POST /property/enrich endpoints work
+        got_prop = client.get(f"/api/v1/audits/{audit_id}/property").json()
+        assert got_prop["roof"]["true_roof_area_m2"] == pytest.approx(141.42, abs=0.02)
+
+        refreshed = client.post(
+            f"/api/v1/audits/{audit_id}/property/enrich",
+            json={"roof_pitch_deg": 30.0},
+        )
+        assert refreshed.status_code == 200
+        assert refreshed.json()["property_metadata"]["roof"]["true_roof_area_m2"] == pytest.approx(
+            115.47, abs=0.05
+        )
+
+    # 3. Verify property metadata survives SQLite restart
+    restarted = create_app(settings=settings, property_service=StubPropertyIntelService())
+    with TestClient(restarted) as client2:
+        persisted = client2.get(f"/api/v1/audits/{audit_id}/property").json()
+        assert persisted["status"] == "ready"
+        assert persisted["roof"]["roof_pitch_deg"] == 30.0
+        assert persisted["imagery"]["media_id"].startswith("med_")
+

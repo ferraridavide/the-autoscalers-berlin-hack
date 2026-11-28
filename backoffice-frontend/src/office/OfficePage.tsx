@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { fixtureSubmitted } from '../lib/fixtures'
 import type { FilledItem, ItemStatus } from '../types'
+import { HouseTourPanel } from './scene3d/HouseTourPanel'
 
 const STATUS_BADGE: Record<ItemStatus, string> = {
   complete: 'bg-emerald-100 text-emerald-800',
@@ -55,6 +56,9 @@ export function OfficePage() {
           <nav className="flex items-center gap-4 text-sm">
             <Link to="/office" className="font-semibold text-emerald-700">
               Queue &amp; Review
+            </Link>
+            <Link to="/office/3d" className="text-slate-600 hover:text-slate-900">
+              3D House Tour
             </Link>
             <Link to="/office/eval" className="text-slate-600 hover:text-slate-900">
               Eval Tab
@@ -159,6 +163,11 @@ export function OfficePage() {
               </div>
             ))}
           </div>
+        </section>
+
+        {/* 3D House Tour (Gaussian Splatting) */}
+        <section>
+          <HouseTourPanel auditId={check.check_id ?? 'demo-audit-becker'} compact />
         </section>
 
         {/* 3-column detail: Left photo slots · Middle checklist · Right evidence pane */}

@@ -1,0 +1,619 @@
+/**
+ * Client for 3D House Tour (Gaussian Splatting) reconstruction & viewing.
+ *
+ * Talks to FastAPI endpoints under `/api/v1/scenes3d/...` and
+ * `/api/v1/audits/{auditId}/scenes3d`, with a seamless offline/local-demo
+ * fallback so the installer UI remains 100% interactive even without the
+ * backend or GCP Cloud Run GPU pipeline running.
+ */
+
+export type Scene3DStatus =
+  | 'awaiting_upload'
+  | 'queued'
+  | 'extracting_frames'
+  | 'reconstructing_3dgs'
+  | 'compressing_spz'
+  | 'ready'
+  | 'failed'
+
+export type Scene3DPreset = 'fast' | 'quality'
+
+export type RiskPinSeverity = 'high' | 'medium' | 'low' | 'info'
+
+export interface CameraPreset {
+  id: string
+  label: string
+  position: [number, number, number]
+  target: [number, number, number]
+  fov?: number
+  description?: string
+}
+
+export interface RiskPin3D {
+  id: string
+  label: string
+  severity: RiskPinSeverity
+  position: [number, number, number]
+  camera_position?: [number, number, number]
+  description: string
+  clearance_note?: string
+  action_hint?: string
+  checklist_item_id?: string
+}
+
+export interface Scene3DJob {
+  job_id: string
+  audit_id: string
+  zone_name: string
+  preset: Scene3DPreset
+  status: Scene3DStatus
+  progress: number
+  stage_label?: string
+  error?: string | null
+  video_filename?: string | null
+  video_url?: string | null
+  scene_url?: string | null
+  format?: string
+  gaussian_count?: number | null
+  file_size_bytes?: number | null
+  metric_scale_calibrated: boolean
+  calibration_method?: string | null
+  camera_presets: CameraPreset[]
+  risk_pins: RiskPin3D[]
+  created_at: string
+  updated_at: string
+  estimated_seconds?: number | null
+  compute_backend?: string | null
+  is_demo?: boolean
+}
+
+export interface Scene3DPresetInfo {
+  id: Scene3DPreset
+  label: string
+  engine: string
+  estimated_duration: string
+  metric_scale: boolean
+  description: string
+}
+
+export interface Scene3DConfig {
+  mode: 'gcp' | 'local_demo'
+  gcp_project?: string | null
+  gcp_region?: string | null
+  cloud_run_job?: string | null
+  gpu_type?: string | null
+  gcs_bucket?: string | null
+  max_video_mb: number
+  supported_formats: string[]
+  presets: Scene3DPresetInfo[]
+}
+
+export interface UploadUrlRequest {
+  zone_name: string
+  preset: Scene3DPreset
+  filename: string
+  content_type: string
+  file_size_bytes?: number
+}
+
+export interface UploadUrlResponse {
+  job: Scene3DJob
+  upload_url: string
+  upload_method: 'PUT' | 'POST'
+  upload_headers: Record<string, string>
+  expires_at?: string | null
+}
+
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(/\/$/, '')
+
+// ---------------------------------------------------------------------------
+// Default camera presets & installer risk pins for the Becker Utility Room
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_UTILITY_CAMERA_PRESETS: CameraPreset[] = [
+  {
+    id: 'overview',
+    label: 'Room Overview',
+    position: [2.75, 2.05, 2.95],
+    target: [0.0, 1.15, -0.25],
+    fov: 50,
+    description: 'Full utility room layout showing meter cabinet, boiler, and proposed inverter wall.',
+  },
+  {
+    id: 'meter-cabinet',
+    label: 'Meter Cabinet',
+    position: [-0.25, 1.52, 0.35],
+    target: [-1.85, 1.45, -0.35],
+    fov: 46,
+    description: 'Close-up on existing DIN meter cabinet, breaker rows, and main feed entry.',
+  },
+  {
+    id: 'boiler-piping',
+    label: 'Boiler & Piping',
+    position: [0.55, 1.42, 0.75],
+    target: [0.62, 1.12, -1.62],
+    fov: 48,
+    description: 'Viessmann boiler, hot-water buffer tank, and DN28 copper heating manifold.',
+  },
+  {
+    id: 'inverter-wall',
+    label: 'Inverter Wall',
+    position: [0.25, 1.52, 0.45],
+    target: [1.85, 1.42, -0.15],
+    fov: 46,
+    description: 'Proposed hybrid inverter & battery stack mounting clearance zone.',
+  },
+]
+
+export const DEFAULT_UTILITY_RISK_PINS: RiskPin3D[] = [
+  {
+    id: 'pin-meter-sls',
+    label: 'Meter Cabinet · SLS Switch Missing',
+    severity: 'high',
+    position: [-1.76, 1.56, -0.35],
+    camera_position: [-0.25, 1.54, 0.25],
+    description:
+      'Existing 1998 DIN distribution cabinet lacks a 35A/50A selective main breaker (SLS) and Type 1+2 surge arrester (SPD) required for PV + heat-pump grid tie-in.',
+    clearance_note: 'Measured front working depth: 1.38 m (meets >= 1.20 m VDE-AR-N 4100 minimum).',
+    action_hint: 'Quote SLS + SPD retrofit kit or sub-distribution extension; confirm grid operator TAB.',
+    checklist_item_id: 'sls_present',
+  },
+  {
+    id: 'pin-inverter-clearance',
+    label: 'Inverter Wall · Airflow & Load Check',
+    severity: 'medium',
+    position: [1.76, 1.46, -0.15],
+    camera_position: [0.22, 1.5, 0.45],
+    description:
+      'Proposed 10 kW hybrid inverter + battery tower sits beside the condensate riser. Clear wall width is adequate, but plasterboard vs. masonry backing must be confirmed.',
+    clearance_note: 'Free wall zone: 1.18 m W x 1.65 m H · 0.34 m top thermal clearance verified.',
+    action_hint: 'Bring heavy-duty masonry anchors + 20 cm standoff spacers for condensate pipe clearance.',
+    checklist_item_id: 'inverter_wall_space',
+  },
+  {
+    id: 'pin-boiler-manifold',
+    label: 'Boiler & DN28 Copper Manifold',
+    severity: 'low',
+    position: [0.62, 1.18, -1.5],
+    camera_position: [0.42, 1.38, 0.55],
+    description:
+      'Existing condensing boiler and 28 mm copper heating flow/return loop are unobstructed and accessible for heat-pump hydraulic tie-in.',
+    clearance_note: 'Floor-to-manifold clearance: 0.88 m · Service corridor width: 1.12 m.',
+    action_hint: 'Reuse existing DN28 copper risers with magnetic dirt separator on return branch.',
+    checklist_item_id: 'heating_distribution',
+  },
+]
+
+// ---------------------------------------------------------------------------
+// Local offline/demo store (used automatically when FastAPI is unavailable)
+// ---------------------------------------------------------------------------
+
+const DEMO_CONFIG: Scene3DConfig = {
+  mode: 'local_demo',
+  gcp_project: 'autoscalers-sitecheck-prod',
+  gcp_region: 'europe-west4',
+  cloud_run_job: 'sitecheck-3dgs-l4-worker',
+  gpu_type: 'NVIDIA L4 (24 GB VRAM)',
+  gcs_bucket: 'gs://sitecheck-3dgs-scenes',
+  max_video_mb: 350,
+  supported_formats: ['.mp4', '.mov', '.webm'],
+  presets: [
+    {
+      id: 'fast',
+      label: 'Fast Preview',
+      engine: 'AnySplat (Feed-Forward 3DGS)',
+      estimated_duration: '~30s on L4',
+      metric_scale: false,
+      description: 'Pose-free instant 3D Gaussian preview for rapid triage during customer calls.',
+    },
+    {
+      id: 'quality',
+      label: 'High Detail',
+      engine: 'DA3 Metric + gsplat',
+      estimated_duration: '~6m on L4',
+      metric_scale: true,
+      description: 'Sharpest breaker labels, dense geometry, and DA3METRIC-LARGE calibrated meter scale.',
+    },
+  ],
+}
+
+interface DemoJobRuntime {
+  job: Scene3DJob
+  startedAtMs?: number
+}
+
+const demoStoreByAudit = new Map<string, DemoJobRuntime[]>()
+const demoJobsById = new Map<string, DemoJobRuntime>()
+
+function ensureDemoSeed(auditId: string): DemoJobRuntime[] {
+  const existing = demoStoreByAudit.get(auditId)
+  if (existing) return existing
+
+  const nowIso = new Date().toISOString()
+  const seedJob: Scene3DJob = {
+    job_id: `scene-demo-utility-${auditId}`,
+    audit_id: auditId,
+    zone_name: 'Utility & Boiler Room',
+    preset: 'quality',
+    status: 'ready',
+    progress: 100,
+    stage_label: 'Ready · .spz compressed',
+    error: null,
+    video_filename: 'becker_utility_walkthrough.mp4',
+    video_url: null,
+    scene_url: null,
+    format: 'spz',
+    gaussian_count: 284600,
+    file_size_bytes: 6_420_000,
+    metric_scale_calibrated: true,
+    calibration_method: 'DA3METRIC-LARGE',
+    camera_presets: DEFAULT_UTILITY_CAMERA_PRESETS,
+    risk_pins: DEFAULT_UTILITY_RISK_PINS,
+    created_at: nowIso,
+    updated_at: nowIso,
+    estimated_seconds: 340,
+    compute_backend: 'Local Demo (Procedural 3DGS)',
+    is_demo: true,
+  }
+
+  const runtime: DemoJobRuntime = { job: seedJob }
+  const list = [runtime]
+  demoStoreByAudit.set(auditId, list)
+  demoJobsById.set(seedJob.job_id, runtime)
+  return list
+}
+
+function advanceDemoJob(runtime: DemoJobRuntime): Scene3DJob {
+  const { job, startedAtMs } = runtime
+  if (!startedAtMs || job.status === 'ready' || job.status === 'failed' || job.status === 'awaiting_upload') {
+    return { ...job }
+  }
+
+  const elapsedMs = Date.now() - startedAtMs
+  const totalMs = job.preset === 'fast' ? 6500 : 9500
+  const frac = Math.min(1, elapsedMs / totalMs)
+  const nowIso = new Date().toISOString()
+
+  if (frac < 0.14) {
+    job.status = 'queued'
+    job.progress = Math.round(8 + frac * 60)
+    job.stage_label = 'Queued for NVIDIA L4 GPU worker'
+  } else if (frac < 0.36) {
+    job.status = 'extracting_frames'
+    job.progress = Math.round(18 + ((frac - 0.14) / 0.22) * 22)
+    job.stage_label = 'Extracting sharp keyframes & blur filtering'
+  } else if (frac < 0.82) {
+    job.status = 'reconstructing_3dgs'
+    job.progress = Math.round(40 + ((frac - 0.36) / 0.46) * 44)
+    job.stage_label =
+      job.preset === 'fast'
+        ? 'Running AnySplat feed-forward 3DGS'
+        : 'Running DA3METRIC-LARGE + gsplat optimization'
+  } else if (frac < 1.0) {
+    job.status = 'compressing_spz'
+    job.progress = Math.round(84 + ((frac - 0.82) / 0.18) * 14)
+    job.stage_label = 'Quantizing & compressing Gaussian splats to .spz'
+  } else {
+    job.status = 'ready'
+    job.progress = 100
+    job.stage_label = 'Ready · .spz compressed'
+    job.gaussian_count = job.preset === 'fast' ? 142_800 : 318_400
+    job.file_size_bytes = job.preset === 'fast' ? 3_150_000 : 7_180_000
+    job.metric_scale_calibrated = job.preset === 'quality'
+    job.calibration_method = job.preset === 'quality' ? 'DA3METRIC-LARGE' : null
+    job.camera_presets = DEFAULT_UTILITY_CAMERA_PRESETS
+    job.risk_pins = buildZoneRiskPins(job.zone_name)
+  }
+
+  job.updated_at = nowIso
+  return { ...job }
+}
+
+function buildZoneRiskPins(zoneName: string): RiskPin3D[] {
+  const lower = zoneName.toLowerCase()
+  if (lower.includes('meter') || lower.includes('cabinet')) {
+    return [DEFAULT_UTILITY_RISK_PINS[0], DEFAULT_UTILITY_RISK_PINS[1]]
+  }
+  if (lower.includes('exterior') || lower.includes('heat') || lower.includes('outdoor')) {
+    return [
+      {
+        id: 'pin-ext-pad',
+        label: 'Heat-Pump Concrete Pad & Noise Setback',
+        severity: 'medium',
+        position: [0.65, 0.55, -1.3],
+        camera_position: [1.9, 1.5, 1.4],
+        description:
+          'Verify 3.0 m setback to neighbor boundary line and frost-free condensate drainage gravel bed.',
+        clearance_note: 'Measured wall-to-walkway clearance: 1.42 m · Air intake unobstructed.',
+        action_hint: 'Confirm wall core-drill entry point aligns with interior utility room.',
+      },
+      DEFAULT_UTILITY_RISK_PINS[1],
+    ]
+  }
+  return DEFAULT_UTILITY_RISK_PINS
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers with automatic fallback on network / 404 / 502 / 503
+// ---------------------------------------------------------------------------
+
+class BackendUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'BackendUnavailableError'
+  }
+}
+
+async function fetchJsonOrFallback<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+      ...init,
+    })
+  } catch (err) {
+    throw new BackendUnavailableError(
+      `Network error reaching ${path}: ${err instanceof Error ? err.message : String(err)}`
+    )
+  }
+
+  if (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new BackendUnavailableError(`Endpoint ${path} unavailable (${res.status})`)
+  }
+
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '')
+    throw new Error(`API ${init?.method ?? 'GET'} ${path} failed (${res.status}): ${bodyText}`)
+  }
+
+  if (!contentType.includes('application/json')) {
+    throw new BackendUnavailableError(`Non-JSON response from ${path} (${contentType})`)
+  }
+
+  return (await res.json()) as T
+}
+
+function normalizeJob(raw: Partial<Scene3DJob> & { job_id?: string; id?: string }): Scene3DJob {
+  const nowIso = new Date().toISOString()
+  return {
+    job_id: raw.job_id ?? raw.id ?? `scene-${Date.now()}`,
+    audit_id: raw.audit_id ?? 'demo-audit-becker',
+    zone_name: raw.zone_name ?? 'Utility Room',
+    preset: raw.preset === 'fast' ? 'fast' : 'quality',
+    status: raw.status ?? 'ready',
+    progress: typeof raw.progress === 'number' ? raw.progress : raw.status === 'ready' ? 100 : 0,
+    stage_label: raw.stage_label,
+    error: raw.error ?? null,
+    video_filename: raw.video_filename ?? null,
+    video_url: raw.video_url ?? null,
+    scene_url: raw.scene_url ?? null,
+    format: raw.format ?? 'spz',
+    gaussian_count: raw.gaussian_count ?? null,
+    file_size_bytes: raw.file_size_bytes ?? null,
+    metric_scale_calibrated: Boolean(raw.metric_scale_calibrated),
+    calibration_method: raw.calibration_method ?? (raw.metric_scale_calibrated ? 'DA3METRIC-LARGE' : null),
+    camera_presets:
+      Array.isArray(raw.camera_presets) && raw.camera_presets.length > 0
+        ? raw.camera_presets
+        : DEFAULT_UTILITY_CAMERA_PRESETS,
+    risk_pins: Array.isArray(raw.risk_pins) ? raw.risk_pins : [],
+    created_at: raw.created_at ?? nowIso,
+    updated_at: raw.updated_at ?? nowIso,
+    estimated_seconds: raw.estimated_seconds ?? null,
+    compute_backend: raw.compute_backend ?? null,
+    is_demo: raw.is_demo ?? false,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public API functions
+// ---------------------------------------------------------------------------
+
+export async function fetchScene3DConfig(): Promise<Scene3DConfig> {
+  try {
+    const data = await fetchJsonOrFallback<Partial<Scene3DConfig>>('/api/v1/scenes3d/config')
+    return {
+      ...DEMO_CONFIG,
+      ...data,
+      mode: data.mode === 'gcp' ? 'gcp' : 'local_demo',
+      presets: Array.isArray(data.presets) && data.presets.length > 0 ? data.presets : DEMO_CONFIG.presets,
+    }
+  } catch (err) {
+    if (err instanceof BackendUnavailableError) {
+      return { ...DEMO_CONFIG }
+    }
+    return { ...DEMO_CONFIG }
+  }
+}
+
+export async function listAuditScenes3D(auditId: string): Promise<Scene3DJob[]> {
+  try {
+    const data = await fetchJsonOrFallback<Scene3DJob[] | { scenes?: Scene3DJob[]; jobs?: Scene3DJob[]; items?: Scene3DJob[] }>(
+      `/api/v1/audits/${encodeURIComponent(auditId)}/scenes3d`
+    )
+    const rawList = Array.isArray(data)
+      ? data
+      : data.scenes ?? data.jobs ?? data.items ?? []
+    const normalized = rawList.map(normalizeJob)
+    if (normalized.length > 0) {
+      return normalized
+    }
+    return ensureDemoSeed(auditId).map(advanceDemoJob)
+  } catch (err) {
+    if (err instanceof BackendUnavailableError) {
+      return ensureDemoSeed(auditId).map(advanceDemoJob)
+    }
+    return ensureDemoSeed(auditId).map(advanceDemoJob)
+  }
+}
+
+export async function requestSceneUploadUrl(
+  auditId: string,
+  req: UploadUrlRequest
+): Promise<UploadUrlResponse> {
+  try {
+    const data = await fetchJsonOrFallback<UploadUrlResponse>(
+      `/api/v1/audits/${encodeURIComponent(auditId)}/scenes3d/upload-url`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      }
+    )
+    return {
+      ...data,
+      job: normalizeJob(data.job),
+      upload_method: data.upload_method ?? 'PUT',
+      upload_headers: data.upload_headers ?? {},
+    }
+  } catch (err) {
+    if (!(err instanceof BackendUnavailableError)) {
+      throw err
+    }
+
+    const list = ensureDemoSeed(auditId)
+    const nowIso = new Date().toISOString()
+    const jobId = `scene-demo-${Date.now().toString(36)}`
+    const newJob: Scene3DJob = {
+      job_id: jobId,
+      audit_id: auditId,
+      zone_name: req.zone_name.trim() || 'Utility Room',
+      preset: req.preset,
+      status: 'awaiting_upload',
+      progress: 0,
+      stage_label: 'Awaiting video upload',
+      error: null,
+      video_filename: req.filename,
+      video_url: null,
+      scene_url: null,
+      format: 'spz',
+      gaussian_count: null,
+      file_size_bytes: req.file_size_bytes ?? null,
+      metric_scale_calibrated: req.preset === 'quality',
+      calibration_method: req.preset === 'quality' ? 'DA3METRIC-LARGE' : null,
+      camera_presets: DEFAULT_UTILITY_CAMERA_PRESETS,
+      risk_pins: buildZoneRiskPins(req.zone_name),
+      created_at: nowIso,
+      updated_at: nowIso,
+      estimated_seconds: req.preset === 'fast' ? 30 : 360,
+      compute_backend: 'Local Demo Simulator',
+      is_demo: true,
+    }
+
+    const runtime: DemoJobRuntime = { job: newJob }
+    list.unshift(runtime)
+    demoJobsById.set(jobId, runtime)
+
+    return {
+      job: { ...newJob },
+      upload_url: `demo://upload/${jobId}`,
+      upload_method: 'PUT',
+      upload_headers: { 'Content-Type': req.content_type || 'video/mp4' },
+      expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    }
+  }
+}
+
+export function uploadVideoToSignedUrl(
+  uploadUrl: string,
+  file: File,
+  method: 'PUT' | 'POST' = 'PUT',
+  headers: Record<string, string> = {},
+  onProgress?: (percent: number) => void
+): Promise<void> {
+  // Simulated upload for offline/demo mode
+  if (uploadUrl.startsWith('demo://')) {
+    return new Promise((resolve) => {
+      let pct = 0
+      onProgress?.(0)
+      const timer = window.setInterval(() => {
+        pct = Math.min(100, pct + 14 + Math.round(Math.random() * 10))
+        onProgress?.(pct)
+        if (pct >= 100) {
+          window.clearInterval(timer)
+          resolve()
+        }
+      }, 140)
+    })
+  }
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, uploadUrl, true)
+
+    for (const [key, value] of Object.entries(headers)) {
+      // Skip forbidden browser headers just in case
+      if (key.toLowerCase() === 'host' || key.toLowerCase() === 'content-length') continue
+      xhr.setRequestHeader(key, value)
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress?.(Math.min(100, Math.round((ev.loaded / ev.total) * 100)))
+      }
+    }
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100)
+        resolve()
+      } else {
+        reject(new Error(`Video upload failed (${xhr.status}): ${xhr.statusText || xhr.responseText}`))
+      }
+    }
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading video to storage URL'))
+    }
+
+    xhr.onabort = () => {
+      reject(new Error('Video upload was cancelled'))
+    }
+
+    if (method === 'POST') {
+      const formData = new FormData()
+      formData.append('file', file)
+      xhr.send(formData)
+    } else {
+      xhr.send(file)
+    }
+  })
+}
+
+export async function startSceneReconstruction(jobId: string): Promise<Scene3DJob> {
+  const demoRuntime = demoJobsById.get(jobId)
+  if (demoRuntime) {
+    demoRuntime.job.status = 'queued'
+    demoRuntime.job.progress = 8
+    demoRuntime.job.stage_label = 'Queued for NVIDIA L4 GPU worker'
+    demoRuntime.startedAtMs = Date.now()
+    return advanceDemoJob(demoRuntime)
+  }
+
+  try {
+    const data = await fetchJsonOrFallback<Scene3DJob | { job: Scene3DJob }>(
+      `/api/v1/scenes3d/${encodeURIComponent(jobId)}/start`,
+      { method: 'POST' }
+    )
+    const rawJob = 'job' in data && data.job ? data.job : (data as Scene3DJob)
+    return normalizeJob(rawJob)
+  } catch (err) {
+    if (err instanceof BackendUnavailableError) {
+      throw new Error('Backend reconstruction service is unavailable.')
+    }
+    throw err
+  }
+}
+
+export async function getScene3DJob(jobId: string): Promise<Scene3DJob> {
+  const demoRuntime = demoJobsById.get(jobId)
+  if (demoRuntime) {
+    return advanceDemoJob(demoRuntime)
+  }
+
+  const data = await fetchJsonOrFallback<Scene3DJob | { job: Scene3DJob }>(
+    `/api/v1/scenes3d/${encodeURIComponent(jobId)}`
+  )
+  const rawJob = 'job' in data && data.job ? data.job : (data as Scene3DJob)
+  return normalizeJob(rawJob)
+}

@@ -1,0 +1,1516 @@
+"""SQLite persistence layer for installations (audits), homeowners, messages, and media."""
+
+from __future__ import annotations
+
+import json
+import secrets
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from app.models import (
+    AgentState,
+    AttachmentKind,
+    AttachmentRole,
+    AuditAgentState,
+    AuditChecklist,
+    AuditConnectionState,
+    AuditDetail,
+    AuditListResponse,
+    AuditSessionBadge,
+    AuditSessionState,
+    AuditStatus,
+    AuditSummary,
+    ChatAttachment,
+    ChatMessage,
+    ChecklistSummary,
+    CheckMode,
+    Decision,
+    Flag,
+    FlagsSummary,
+    MediaUploadResponse,
+    MessageDeliveryStatus,
+    MessageListResponse,
+    MessageSender,
+    Mismatch,
+    MismatchSummary,
+    PatchItemRequest,
+    PointCheck,
+    PropertyMetadata,
+    QuickReply,
+    SenderRole,
+    ThreadStatus,
+    ThreadSummary,
+    TranscriptionStatus,
+    TranscriptSegment,
+    VoiceTranscription,
+    normalize_phone_number,
+    utc_now,
+)
+
+OPEN_STATUSES: frozenset[str] = frozenset(
+    {"pending_contact", "in_progress", "submitted", "more_requested"}
+)
+CLOSED_STATUSES: frozenset[str] = frozenset({"approved", "call", "visit"})
+
+
+def _to_iso(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _from_iso(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class HomeownerRecord:
+    homeowner_id: str
+    phone_number: str
+    display_name: str | None
+    session_token: str
+    last_seen_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class MediaRecord:
+    media_id: str
+    installation_id: str | None
+    thread_id: str | None
+    uploaded_by: SenderRole
+    kind: AttachmentKind
+    role: AttachmentRole | None
+    original_filename: str | None
+    mime_type: str
+    storage_key: str
+    thumbnail_key: str | None
+    size_bytes: int
+    width: int | None
+    height: int | None
+    sha256: str
+    created_at: datetime
+    duration_seconds: float | None = None
+
+    def to_upload_response(self) -> MediaUploadResponse:
+        url = f"/api/v1/media/{self.media_id}"
+        thumb_url = f"/api/v1/media/{self.media_id}/thumbnail" if self.thumbnail_key else (
+            url if self.kind == "image" else None
+        )
+        return MediaUploadResponse(
+            media_id=self.media_id,
+            kind=self.kind,
+            mime_type=self.mime_type,
+            url=url,
+            thumbnail_url=thumb_url,
+            size_bytes=self.size_bytes,
+            width=self.width,
+            height=self.height,
+            duration_seconds=self.duration_seconds,
+            sha256=self.sha256,
+        )
+
+    def to_chat_attachment(
+        self,
+        *,
+        caption: str | None = None,
+        role: AttachmentRole | None = None,
+        transcript: str | None = None,
+        transcription_status: TranscriptionStatus | None = None,
+    ) -> ChatAttachment:
+        resp = self.to_upload_response()
+        return ChatAttachment(
+            media_id=self.media_id,
+            kind=self.kind,
+            url=resp.url,
+            thumbnail_url=resp.thumbnail_url,
+            mime_type=self.mime_type,
+            width=self.width,
+            height=self.height,
+            duration_seconds=self.duration_seconds,
+            caption=caption,
+            role=role or self.role,
+            transcript=transcript,
+            transcription_status=transcription_status,
+        )
+
+
+def compute_checklist_summary(
+    points: dict[str, PointCheck], total_override: int | None = None
+) -> ChecklistSummary:
+    completed = 0
+    needs_more = 0
+    conflict = 0
+    skipped = 0
+    installer_todo = 0
+    pending_retakes = 0
+
+    for point in points.values():
+        if point.verdict == "complete":
+            completed += 1
+        elif point.verdict == "needs_more":
+            needs_more += 1
+        elif point.verdict == "conflict":
+            conflict += 1
+        elif point.verdict == "skipped":
+            skipped += 1
+        pending_retakes += len(point.retake)
+        for item in point.items.values():
+            if item.status == "installer_todo":
+                installer_todo += 1
+
+    total_points = max(total_override or 0, len(points))
+    return ChecklistSummary(
+        total_points=total_points,
+        completed_points=completed,
+        needs_more_points=needs_more,
+        conflict_points=conflict,
+        skipped_points=skipped,
+        installer_todo_items=installer_todo,
+        pending_retakes=pending_retakes,
+    )
+
+
+def compute_flags_summary(flags: list[Flag]) -> FlagsSummary:
+    high = sum(1 for f in flags if f.level == "high")
+    medium = sum(1 for f in flags if f.level == "medium")
+    low = sum(1 for f in flags if f.level == "low")
+    needs_site_visit = any(f.needs_site_visit for f in flags)
+    return FlagsSummary(high=high, medium=medium, low=low, needs_site_visit=needs_site_visit)
+
+
+def compute_is_overdue(deadline_at: datetime, status: AuditStatus, now: datetime | None = None) -> bool:
+    ref = now or utc_now()
+    return deadline_at < ref and status not in CLOSED_STATUSES
+
+
+def to_audit_summary(audit: AuditDetail, now: datetime | None = None) -> AuditSummary:
+    ref = now or utc_now()
+    remaining = int(round((audit.deadline_at - ref).total_seconds()))
+    is_overdue = compute_is_overdue(audit.deadline_at, audit.status, ref)
+    return AuditSummary(
+        audit_id=audit.audit_id,
+        thread_id=audit.thread_id,
+        address=audit.address,
+        homeowner_name=audit.homeowner_name,
+        homeowner_phone=audit.homeowner_phone,
+        status=audit.status,
+        deadline_at=audit.deadline_at,
+        is_overdue=is_overdue,
+        time_remaining_seconds=remaining,
+        session_state=AuditSessionBadge(
+            homeowner_online=audit.session.connection.homeowner_online,
+            agent_state=audit.session.agent.state,
+            current_point_id=audit.session.agent.current_point_id,
+            current_point_title=audit.session.agent.current_point_title,
+            last_activity_at=audit.session.agent.last_turn_at or audit.updated_at,
+        ),
+        checklist_summary=audit.session.checklist_summary,
+        flags_summary=compute_flags_summary(audit.flags),
+        mismatch=MismatchSummary(
+            score=audit.mismatch.score,
+            suggestion=audit.mismatch.suggestion,
+        ),
+        property_metadata=audit.property_metadata,
+        created_at=audit.created_at,
+        updated_at=audit.updated_at,
+    )
+
+
+def to_thread_summary(audit: AuditDetail, installer_company: str | None = None) -> ThreadSummary:
+    last_msg = audit.messages[-1] if audit.messages else None
+    thread_status: ThreadStatus = "active"
+    if audit.status == "submitted":
+        thread_status = "waiting_review"
+    elif audit.status == "more_requested":
+        thread_status = "more_requested"
+    elif audit.status in CLOSED_STATUSES:
+        thread_status = "completed"
+
+    preview: str | None = None
+    if last_msg:
+        if last_msg.text and last_msg.text.strip():
+            preview = last_msg.text.strip()
+        elif any(a.kind == "audio" for a in last_msg.attachments):
+            preview = "🎤 Voice memo"
+        elif last_msg.attachments:
+            preview = "📷 Photo attachment"
+
+    return ThreadSummary(
+        thread_id=audit.thread_id,
+        audit_id=audit.audit_id,
+        title=f"Site Check · {audit.address}",
+        installer_company=installer_company or "Reonic Partner Installer",
+        status=thread_status,
+        deadline_at=audit.deadline_at,
+        unread_count=audit.session.connection.unread_by_homeowner_count,
+        completed_points=audit.checklist.completed_points,
+        total_points=audit.checklist.total_points,
+        last_message_preview=preview,
+        last_message_at=last_msg.created_at if last_msg else audit.updated_at,
+    )
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS homeowners (
+    homeowner_id TEXT PRIMARY KEY,
+    phone_number TEXT NOT NULL UNIQUE,
+    display_name TEXT,
+    session_token TEXT NOT NULL,
+    last_seen_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS installations (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL UNIQUE,
+    homeowner_id TEXT REFERENCES homeowners(homeowner_id) ON DELETE SET NULL,
+    homeowner_phone TEXT NOT NULL,
+    homeowner_name TEXT,
+    address TEXT NOT NULL,
+    installer_name TEXT,
+    mode TEXT NOT NULL DEFAULT 'homeowner',
+    status TEXT NOT NULL DEFAULT 'pending_contact',
+    deadline_at TEXT NOT NULL,
+    installer_note TEXT,
+    requested_point_ids_json TEXT NOT NULL DEFAULT '[]',
+    checklist_json TEXT NOT NULL,
+    agent_state_json TEXT NOT NULL,
+    flags_json TEXT NOT NULL DEFAULT '[]',
+    mismatch_json TEXT NOT NULL,
+    decision_json TEXT,
+    property_metadata_json TEXT,
+    session_version INTEGER NOT NULL DEFAULT 1,
+    unread_by_homeowner_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_installations_phone ON installations(homeowner_phone);
+CREATE INDEX IF NOT EXISTS idx_installations_status ON installations(status);
+CREATE INDEX IF NOT EXISTS idx_installations_deadline ON installations(deadline_at);
+
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    client_msg_id TEXT,
+    installation_id TEXT NOT NULL REFERENCES installations(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    sender_role TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    sender_avatar_url TEXT,
+    text TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    point_id TEXT,
+    reply_to_message_id TEXT,
+    delivery_status TEXT NOT NULL DEFAULT 'sent',
+    quick_replies_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_installation_seq ON messages(installation_id, seq);
+
+CREATE TABLE IF NOT EXISTS media_objects (
+    media_id TEXT PRIMARY KEY,
+    installation_id TEXT REFERENCES installations(id) ON DELETE SET NULL,
+    thread_id TEXT,
+    uploaded_by TEXT NOT NULL DEFAULT 'homeowner',
+    kind TEXT NOT NULL DEFAULT 'image',
+    role TEXT,
+    original_filename TEXT,
+    mime_type TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    thumbnail_key TEXT,
+    size_bytes INTEGER NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    duration_seconds REAL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_installation ON media_objects(installation_id);
+CREATE INDEX IF NOT EXISTS idx_media_thread ON media_objects(thread_id);
+
+CREATE TABLE IF NOT EXISTS voice_transcriptions (
+    transcription_id TEXT PRIMARY KEY,
+    media_id TEXT NOT NULL UNIQUE REFERENCES media_objects(media_id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES messages(message_id) ON DELETE SET NULL,
+    installation_id TEXT REFERENCES installations(id) ON DELETE SET NULL,
+    thread_id TEXT,
+    storage_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    provider TEXT NOT NULL DEFAULT 'gradium',
+    model_name TEXT NOT NULL DEFAULT 'default',
+    language TEXT,
+    transcript_text TEXT,
+    segments_json TEXT NOT NULL DEFAULT '[]',
+    duration_seconds REAL,
+    request_id TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_voice_transcriptions_installation
+    ON voice_transcriptions(installation_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_voice_transcriptions_thread
+    ON voice_transcriptions(thread_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_voice_transcriptions_message
+    ON voice_transcriptions(message_id);
+"""
+
+
+class SQLiteStore:
+    """Thread-safe SQLite store for installations, homeowners, messages, and media metadata."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self._db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(SCHEMA_SQL)
+            self._ensure_migrations()
+
+    def _ensure_migrations(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(installations)").fetchall()
+        }
+        if "property_metadata_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE installations ADD COLUMN property_metadata_json TEXT"
+            )
+        media_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(media_objects)").fetchall()
+        }
+        if "duration_seconds" not in media_cols:
+            self._conn.execute(
+                "ALTER TABLE media_objects ADD COLUMN duration_seconds REAL"
+            )
+
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ------------------------------------------------------------------
+    # Homeowners
+    # ------------------------------------------------------------------
+
+    def upsert_homeowner(
+        self, phone_number: str, display_name: str | None = None
+    ) -> HomeownerRecord:
+        normalized = normalize_phone_number(phone_number)
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM homeowners WHERE phone_number = ?", (normalized,)
+            ).fetchone()
+            if row is not None:
+                next_name = display_name.strip() if display_name and display_name.strip() else row["display_name"]
+                self._conn.execute(
+                    """
+                    UPDATE homeowners
+                    SET display_name = ?, updated_at = ?
+                    WHERE homeowner_id = ?
+                    """,
+                    (next_name, now_iso, row["homeowner_id"]),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM homeowners WHERE homeowner_id = ?", (row["homeowner_id"],)
+                ).fetchone()
+                return self._row_to_homeowner(row)
+
+            homeowner_id = f"ho_{uuid4().hex[:12]}"
+            session_token = f"tok_{secrets.token_urlsafe(24)}"
+            clean_name = display_name.strip() if display_name and display_name.strip() else None
+            self._conn.execute(
+                """
+                INSERT INTO homeowners (
+                    homeowner_id, phone_number, display_name, session_token,
+                    last_seen_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (homeowner_id, normalized, clean_name, session_token, now_iso, now_iso, now_iso),
+            )
+            # Link any pre-existing installations created for this phone before registration.
+            self._conn.execute(
+                """
+                UPDATE installations
+                SET homeowner_id = ?
+                WHERE homeowner_phone = ? AND homeowner_id IS NULL
+                """,
+                (homeowner_id, normalized),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM homeowners WHERE homeowner_id = ?", (homeowner_id,)
+            ).fetchone()
+            return self._row_to_homeowner(row)
+
+    def get_homeowner_by_phone(self, phone_number: str) -> HomeownerRecord | None:
+        normalized = normalize_phone_number(phone_number)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM homeowners WHERE phone_number = ?", (normalized,)
+            ).fetchone()
+            return self._row_to_homeowner(row) if row is not None else None
+
+    def touch_homeowner_seen(self, phone_number: str, seen_at: datetime | None = None) -> None:
+        normalized = normalize_phone_number(phone_number)
+        iso = _to_iso(seen_at or utc_now())
+        with self._lock:
+            self._conn.execute(
+                "UPDATE homeowners SET last_seen_at = ?, updated_at = ? WHERE phone_number = ?",
+                (iso, iso, normalized),
+            )
+
+    def _row_to_homeowner(self, row: sqlite3.Row) -> HomeownerRecord:
+        return HomeownerRecord(
+            homeowner_id=row["homeowner_id"],
+            phone_number=row["phone_number"],
+            display_name=row["display_name"],
+            session_token=row["session_token"],
+            last_seen_at=_from_iso(row["last_seen_at"]),
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+            updated_at=_from_iso(row["updated_at"]) or utc_now(),
+        )
+
+    # ------------------------------------------------------------------
+    # Installations (Audits)
+    # ------------------------------------------------------------------
+
+    def create_installation(
+        self,
+        *,
+        homeowner_phone: str,
+        address: str,
+        deadline_at: datetime,
+        homeowner_name: str | None = None,
+        checklist_template_id: str = "reonic_pv_hp_v1",
+        mode: CheckMode = "homeowner",
+        installer_name: str | None = None,
+        initial_note: str | None = None,
+        property_metadata: PropertyMetadata | None = None,
+        online_phones: set[str] | None = None,
+    ) -> AuditDetail:
+        normalized_phone = normalize_phone_number(homeowner_phone)
+        now = utc_now()
+        now_iso = _to_iso(now)
+        deadline_iso = _to_iso(deadline_at)
+        raw_uuid = str(uuid4())
+        audit_id = f"aud_{raw_uuid}"
+        thread_id = f"thr_{raw_uuid}"
+
+        checklist = AuditChecklist(template_id=checklist_template_id)
+        agent_state = AuditAgentState(
+            state="queued",
+            status_detail="Starting site check session...",
+            last_turn_at=now,
+        )
+        mismatch = Mismatch()
+
+        with self._lock:
+            ho_row = self._conn.execute(
+                "SELECT homeowner_id, display_name FROM homeowners WHERE phone_number = ?",
+                (normalized_phone,),
+            ).fetchone()
+            homeowner_id = ho_row["homeowner_id"] if ho_row is not None else None
+            resolved_name = homeowner_name or (ho_row["display_name"] if ho_row is not None else None)
+
+            self._conn.execute(
+                """
+                INSERT INTO installations (
+                    id, thread_id, homeowner_id, homeowner_phone, homeowner_name,
+                    address, installer_name, mode, status, deadline_at, installer_note,
+                    requested_point_ids_json, checklist_json, agent_state_json,
+                    flags_json, mismatch_json, decision_json, property_metadata_json,
+                    session_version, unread_by_homeowner_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    audit_id,
+                    thread_id,
+                    homeowner_id,
+                    normalized_phone,
+                    resolved_name,
+                    address,
+                    installer_name,
+                    mode,
+                    "pending_contact",
+                    deadline_iso,
+                    initial_note,
+                    "[]",
+                    checklist.model_dump_json(),
+                    agent_state.model_dump_json(),
+                    "[]",
+                    mismatch.model_dump_json(),
+                    None,
+                    property_metadata.model_dump_json() if property_metadata else None,
+                    1,
+                    0,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            return self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
+
+    def get_installation(
+        self, audit_id: str, *, online_phones: set[str] | None = None
+    ) -> AuditDetail | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM installations WHERE id = ?", (audit_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_audit_detail(row, online_phones=online_phones)
+
+    def get_installation_by_thread(
+        self, thread_id: str, *, online_phones: set[str] | None = None
+    ) -> AuditDetail | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM installations WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._row_to_audit_detail(row, online_phones=online_phones)
+
+    def get_installer_name(self, audit_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT installer_name FROM installations WHERE id = ?", (audit_id,)
+            ).fetchone()
+            return row["installer_name"] if row is not None else None
+
+    def list_installations(
+        self,
+        *,
+        status: str = "open",
+        sort: str = "deadline_asc",
+        search: str | None = None,
+        online_phones: set[str] | None = None,
+    ) -> AuditListResponse:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM installations").fetchall()
+            now = utc_now()
+            all_summaries: list[AuditSummary] = []
+            counts_by_status: dict[str, int] = {}
+
+            for row in rows:
+                detail = self._row_to_audit_detail(row, include_messages=False, online_phones=online_phones)
+                summary = to_audit_summary(detail, now=now)
+                all_summaries.append(summary)
+                counts_by_status[summary.status] = counts_by_status.get(summary.status, 0) + 1
+
+        filtered: list[AuditSummary] = []
+        for item in all_summaries:
+            if status == "all":
+                pass
+            elif status == "open":
+                if item.status not in OPEN_STATUSES:
+                    continue
+            elif status == "closed":
+                if item.status not in CLOSED_STATUSES:
+                    continue
+            elif item.status != status:
+                continue
+
+            if search and search.strip():
+                needle = search.strip().lower()
+                haystack = " ".join(
+                    [
+                        item.audit_id,
+                        item.address,
+                        item.homeowner_name or "",
+                        item.homeowner_phone,
+                    ]
+                ).lower()
+                if needle not in haystack:
+                    continue
+
+            filtered.append(item)
+
+        if sort == "updated_desc":
+            filtered.sort(key=lambda a: a.updated_at, reverse=True)
+        elif sort == "mismatch_desc":
+            filtered.sort(key=lambda a: (a.mismatch.score, -a.deadline_at.timestamp()), reverse=True)
+        else:
+            filtered.sort(key=lambda a: a.deadline_at)
+
+        return AuditListResponse(
+            items=filtered,
+            total=len(filtered),
+            counts_by_status=counts_by_status,
+        )
+
+    def list_threads_for_phone(
+        self, phone_number: str, *, online_phones: set[str] | None = None
+    ) -> list[ThreadSummary]:
+        normalized = normalize_phone_number(phone_number)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM installations WHERE homeowner_phone = ? ORDER BY updated_at DESC",
+                (normalized,),
+            ).fetchall()
+            threads: list[ThreadSummary] = []
+            for row in rows:
+                detail = self._row_to_audit_detail(row, include_messages=True, online_phones=online_phones)
+                threads.append(to_thread_summary(detail, installer_company=row["installer_name"]))
+            return threads
+
+    def save_installation_state(
+        self,
+        *,
+        audit_id: str,
+        status: AuditStatus | None = None,
+        deadline_at: datetime | None = None,
+        installer_note: str | None = ...,  # type: ignore[assignment]
+        requested_point_ids: list[str] | None = None,
+        checklist: AuditChecklist | None = None,
+        agent_state: AuditAgentState | None = None,
+        flags: list[Flag] | None = None,
+        mismatch: Mismatch | None = None,
+        decision: Decision | None = ...,  # type: ignore[assignment]
+        property_metadata: PropertyMetadata | None = ...,  # type: ignore[assignment]
+        unread_delta: int = 0,
+        unread_reset: bool = False,
+        bump_version: bool = True,
+        online_phones: set[str] | None = None,
+    ) -> AuditDetail:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM installations WHERE id = ?", (audit_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+
+            now_iso = _to_iso(utc_now())
+            next_status = status if status is not None else row["status"]
+            next_deadline = _to_iso(deadline_at) if deadline_at is not None else row["deadline_at"]
+            next_note = row["installer_note"] if installer_note is ... else installer_note
+            next_req_points = (
+                json.dumps(requested_point_ids)
+                if requested_point_ids is not None
+                else row["requested_point_ids_json"]
+            )
+            next_checklist = (
+                checklist.model_dump_json() if checklist is not None else row["checklist_json"]
+            )
+            next_agent = (
+                agent_state.model_dump_json() if agent_state is not None else row["agent_state_json"]
+            )
+            next_flags = (
+                json.dumps([f.model_dump(mode="json") for f in flags])
+                if flags is not None
+                else row["flags_json"]
+            )
+            next_mismatch = (
+                mismatch.model_dump_json() if mismatch is not None else row["mismatch_json"]
+            )
+            if decision is ...:
+                next_decision = row["decision_json"]
+            elif decision is None:
+                next_decision = None
+            else:
+                next_decision = decision.model_dump_json()
+
+            if property_metadata is ...:
+                next_property_meta = row["property_metadata_json"]
+            elif property_metadata is None:
+                next_property_meta = None
+            else:
+                next_property_meta = property_metadata.model_dump_json()
+
+            next_version = row["session_version"] + (1 if bump_version else 0)
+            if unread_reset:
+                next_unread = 0
+            else:
+                next_unread = max(0, row["unread_by_homeowner_count"] + unread_delta)
+
+            self._conn.execute(
+                """
+                UPDATE installations
+                SET status = ?,
+                    deadline_at = ?,
+                    installer_note = ?,
+                    requested_point_ids_json = ?,
+                    checklist_json = ?,
+                    agent_state_json = ?,
+                    flags_json = ?,
+                    mismatch_json = ?,
+                    decision_json = ?,
+                    property_metadata_json = ?,
+                    session_version = ?,
+                    unread_by_homeowner_count = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    next_status,
+                    next_deadline,
+                    next_note,
+                    next_req_points,
+                    next_checklist,
+                    next_agent,
+                    next_flags,
+                    next_mismatch,
+                    next_decision,
+                    next_property_meta,
+                    next_version,
+                    next_unread,
+                    now_iso,
+                    audit_id,
+                ),
+            )
+            return self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
+
+    def patch_checklist_item(
+        self,
+        audit_id: str,
+        item_id: str,
+        req: PatchItemRequest,
+        *,
+        online_phones: set[str] | None = None,
+    ) -> tuple[AuditDetail, PointCheck | None]:
+        with self._lock:
+            detail = self.get_installation(audit_id, online_phones=online_phones)
+            if detail is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+
+            updated_point: PointCheck | None = None
+            checklist = detail.checklist.model_copy(deep=True)
+            for point in checklist.points.values():
+                if item_id in point.items:
+                    item = point.items[item_id]
+                    item.value = req.value
+                    item.display_value = (
+                        req.display_value
+                        if req.display_value is not None
+                        else ("" if req.value is None else str(req.value))
+                    )
+                    item.status = req.status
+                    item.source = "installer"
+                    if req.note is not None:
+                        item.note = req.note
+                    if point.items and all(
+                        it.status in ("complete", "not_applicable", "hidden")
+                        for it in point.items.values()
+                    ):
+                        point.verdict = "complete"
+                    elif any(it.status == "conflict" for it in point.items.values()):
+                        point.verdict = "conflict"
+                    elif any(it.status == "needs_more" for it in point.items.values()):
+                        point.verdict = "needs_more"
+                    updated_point = point
+                    break
+
+            if updated_point is None:
+                raise LookupError(f"Checklist item not found: {item_id}")
+
+            summary = compute_checklist_summary(checklist.points, checklist.total_points)
+            checklist.total_points = summary.total_points
+            checklist.completed_points = summary.completed_points
+
+            saved = self.save_installation_state(
+                audit_id=audit_id,
+                checklist=checklist,
+                online_phones=online_phones,
+            )
+            return saved, updated_point
+
+    def _row_to_audit_detail(
+        self,
+        row: sqlite3.Row,
+        *,
+        include_messages: bool = True,
+        online_phones: set[str] | None = None,
+    ) -> AuditDetail:
+        now = utc_now()
+        checklist = AuditChecklist.model_validate_json(row["checklist_json"])
+        agent_state = AuditAgentState.model_validate_json(row["agent_state_json"])
+        flags = [Flag.model_validate(f) for f in json.loads(row["flags_json"])]
+        mismatch = Mismatch.model_validate_json(row["mismatch_json"])
+        decision = Decision.model_validate_json(row["decision_json"]) if row["decision_json"] else None
+        property_metadata = (
+            PropertyMetadata.model_validate_json(row["property_metadata_json"])
+            if row["property_metadata_json"]
+            else None
+        )
+        requested_point_ids: list[str] = json.loads(row["requested_point_ids_json"])
+        deadline_at = _from_iso(row["deadline_at"]) or now
+        created_at = _from_iso(row["created_at"]) or now
+        updated_at = _from_iso(row["updated_at"]) or now
+        status: AuditStatus = row["status"]
+        is_overdue = compute_is_overdue(deadline_at, status, now)
+
+        summary = compute_checklist_summary(checklist.points, checklist.total_points)
+        checklist.total_points = summary.total_points
+        checklist.completed_points = max(summary.completed_points, checklist.completed_points)
+        summary.completed_points = checklist.completed_points
+
+        ho_row = self._conn.execute(
+            "SELECT last_seen_at FROM homeowners WHERE phone_number = ?",
+            (row["homeowner_phone"],),
+        ).fetchone()
+        last_seen_at = _from_iso(ho_row["last_seen_at"]) if ho_row is not None else None
+        is_online = row["homeowner_phone"] in (online_phones or set())
+
+        session = AuditSessionState(
+            audit_id=row["id"],
+            thread_id=row["thread_id"],
+            version=row["session_version"],
+            status=status,
+            deadline_at=deadline_at,
+            is_overdue=is_overdue,
+            connection=AuditConnectionState(
+                homeowner_phone=row["homeowner_phone"],
+                homeowner_online=is_online,
+                last_seen_at=last_seen_at,
+                unread_by_homeowner_count=row["unread_by_homeowner_count"],
+            ),
+            agent=agent_state,
+            checklist_summary=summary,
+            updated_at=updated_at,
+        )
+
+        messages = self._fetch_messages_for_installation(row["id"]) if include_messages else []
+
+        return AuditDetail(
+            audit_id=row["id"],
+            thread_id=row["thread_id"],
+            address=row["address"],
+            homeowner_name=row["homeowner_name"],
+            homeowner_phone=row["homeowner_phone"],
+            mode=row["mode"],
+            status=status,
+            deadline_at=deadline_at,
+            is_overdue=is_overdue,
+            installer_note=row["installer_note"],
+            requested_point_ids=requested_point_ids,
+            property_metadata=property_metadata,
+            session=session,
+            checklist=checklist,
+            flags=flags,
+            mismatch=mismatch,
+            decision=decision,
+            messages=messages,
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+
+    # ------------------------------------------------------------------
+    # Messages
+    # ------------------------------------------------------------------
+
+    def message_exists(self, message_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            return row is not None
+
+    def add_message(self, msg: ChatMessage) -> ChatMessage:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO messages (
+                    message_id, client_msg_id, installation_id, thread_id,
+                    sender_role, sender_name, sender_avatar_url, text,
+                    attachments_json, point_id, reply_to_message_id,
+                    delivery_status, quick_replies_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg.message_id,
+                    msg.client_msg_id,
+                    msg.audit_id,
+                    msg.thread_id,
+                    msg.sender.role,
+                    msg.sender.name,
+                    msg.sender.avatar_url,
+                    msg.text,
+                    json.dumps([a.model_dump(mode="json") for a in msg.attachments]),
+                    msg.point_id,
+                    msg.reply_to_message_id,
+                    msg.delivery_status,
+                    json.dumps([q.model_dump(mode="json") for q in msg.quick_replies]),
+                    _to_iso(msg.created_at),
+                ),
+            )
+            return msg
+
+    def get_message(self, message_id: str) -> ChatMessage | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            return self._row_to_message(row) if row is not None else None
+
+    def update_message_status(
+        self, message_id: str, delivery_status: MessageDeliveryStatus
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE messages SET delivery_status = ? WHERE message_id = ?",
+                (delivery_status, message_id),
+            )
+
+    def update_message_content(
+        self,
+        message_id: str,
+        *,
+        text: str | None = ...,  # type: ignore[assignment]
+        attachments: list[ChatAttachment] | None = None,
+    ) -> ChatMessage | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            next_text = row["text"] if text is ... else text
+            next_attachments = (
+                json.dumps([a.model_dump(mode="json") for a in attachments])
+                if attachments is not None
+                else row["attachments_json"]
+            )
+            self._conn.execute(
+                """
+                UPDATE messages
+                SET text = ?, attachments_json = ?
+                WHERE message_id = ?
+                """,
+                (next_text, next_attachments, message_id),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            return self._row_to_message(updated) if updated is not None else None
+
+    def mark_thread_read(self, thread_id: str, last_read_message_id: str) -> AuditDetail | None:
+        with self._lock:
+            inst_row = self._conn.execute(
+                "SELECT id FROM installations WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+            if inst_row is None:
+                return None
+
+            seq_row = self._conn.execute(
+                "SELECT seq FROM messages WHERE thread_id = ? AND message_id = ?",
+                (thread_id, last_read_message_id),
+            ).fetchone()
+            if seq_row is not None:
+                self._conn.execute(
+                    """
+                    UPDATE messages
+                    SET delivery_status = 'read'
+                    WHERE thread_id = ? AND sender_role != 'homeowner' AND seq <= ?
+                    """,
+                    (thread_id, seq_row["seq"]),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE messages
+                    SET delivery_status = 'read'
+                    WHERE thread_id = ? AND sender_role != 'homeowner'
+                    """,
+                    (thread_id,),
+                )
+            return self.save_installation_state(
+                audit_id=inst_row["id"],
+                unread_reset=True,
+                bump_version=True,
+            )
+
+    def get_thread_messages(
+        self, thread_id: str, *, before: str | None = None, limit: int = 50
+    ) -> MessageListResponse:
+        safe_limit = max(1, min(limit, 200))
+        with self._lock:
+            if before:
+                before_row = self._conn.execute(
+                    "SELECT seq FROM messages WHERE thread_id = ? AND message_id = ?",
+                    (thread_id, before),
+                ).fetchone()
+                if before_row is None:
+                    return MessageListResponse(messages=[], has_more=False)
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE thread_id = ? AND seq < ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                    """,
+                    (thread_id, before_row["seq"], safe_limit + 1),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE thread_id = ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                    """,
+                    (thread_id, safe_limit + 1),
+                ).fetchall()
+
+            has_more = len(rows) > safe_limit
+            selected = list(reversed(rows[:safe_limit]))
+            return MessageListResponse(
+                messages=[self._row_to_message(r) for r in selected],
+                has_more=has_more,
+            )
+
+    def _fetch_messages_for_installation(self, installation_id: str) -> list[ChatMessage]:
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE installation_id = ? ORDER BY seq ASC",
+            (installation_id,),
+        ).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    def _row_to_message(self, row: sqlite3.Row) -> ChatMessage:
+        attachments = [
+            ChatAttachment.model_validate(a) for a in json.loads(row["attachments_json"])
+        ]
+        quick_replies = [
+            QuickReply.model_validate(q) for q in json.loads(row["quick_replies_json"])
+        ]
+        return ChatMessage(
+            message_id=row["message_id"],
+            client_msg_id=row["client_msg_id"],
+            thread_id=row["thread_id"],
+            audit_id=row["installation_id"],
+            sender=MessageSender(
+                role=row["sender_role"],
+                name=row["sender_name"],
+                avatar_url=row["sender_avatar_url"],
+            ),
+            text=row["text"],
+            attachments=attachments,
+            point_id=row["point_id"],
+            reply_to_message_id=row["reply_to_message_id"],
+            delivery_status=row["delivery_status"],
+            quick_replies=quick_replies,
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+        )
+
+    # ------------------------------------------------------------------
+    # Media objects
+    # ------------------------------------------------------------------
+
+    def save_media_record(
+        self,
+        *,
+        media_id: str,
+        installation_id: str | None,
+        thread_id: str | None,
+        uploaded_by: SenderRole,
+        kind: AttachmentKind,
+        role: AttachmentRole | None,
+        original_filename: str | None,
+        mime_type: str,
+        storage_key: str,
+        thumbnail_key: str | None,
+        size_bytes: int,
+        width: int | None,
+        height: int | None,
+        sha256: str,
+        duration_seconds: float | None = None,
+    ) -> MediaRecord:
+        now = utc_now()
+        with self._lock:
+            resolved_installation_id = installation_id
+            if resolved_installation_id is None and thread_id:
+                row = self._conn.execute(
+                    "SELECT id FROM installations WHERE thread_id = ?", (thread_id,)
+                ).fetchone()
+                if row is not None:
+                    resolved_installation_id = row["id"]
+
+            self._conn.execute(
+                """
+                INSERT INTO media_objects (
+                    media_id, installation_id, thread_id, uploaded_by, kind, role,
+                    original_filename, mime_type, storage_key, thumbnail_key,
+                    size_bytes, width, height, duration_seconds, sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    media_id,
+                    resolved_installation_id,
+                    thread_id,
+                    uploaded_by,
+                    kind,
+                    role,
+                    original_filename,
+                    mime_type,
+                    storage_key,
+                    thumbnail_key,
+                    size_bytes,
+                    width,
+                    height,
+                    duration_seconds,
+                    sha256,
+                    _to_iso(now),
+                ),
+            )
+            return self.get_media_record(media_id)  # type: ignore[return-value]
+
+    def get_media_record(self, media_id: str) -> MediaRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM media_objects WHERE media_id = ?", (media_id,)
+            ).fetchone()
+            return self._row_to_media(row) if row is not None else None
+
+    def update_media_duration(self, media_id: str, duration_seconds: float | None) -> None:
+        if duration_seconds is None:
+            return
+        with self._lock:
+            self._conn.execute(
+                "UPDATE media_objects SET duration_seconds = ? WHERE media_id = ?",
+                (duration_seconds, media_id),
+            )
+
+    def attach_media_to_installation(
+        self, media_ids: list[str], installation_id: str, thread_id: str
+    ) -> None:
+        if not media_ids:
+            return
+        with self._lock:
+            placeholders = ",".join("?" for _ in media_ids)
+            self._conn.execute(
+                f"""
+                UPDATE media_objects
+                SET installation_id = COALESCE(installation_id, ?),
+                    thread_id = COALESCE(thread_id, ?)
+                WHERE media_id IN ({placeholders})
+                """,
+                [installation_id, thread_id, *media_ids],
+            )
+            self._conn.execute(
+                f"""
+                UPDATE voice_transcriptions
+                SET installation_id = COALESCE(installation_id, ?),
+                    thread_id = COALESCE(thread_id, ?),
+                    updated_at = ?
+                WHERE media_id IN ({placeholders})
+                """,
+                [installation_id, thread_id, _to_iso(utc_now()), *media_ids],
+            )
+
+    def list_media_for_installation(self, installation_id: str) -> list[MediaRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM media_objects WHERE installation_id = ? ORDER BY created_at ASC",
+                (installation_id,),
+            ).fetchall()
+            return [self._row_to_media(r) for r in rows]
+
+    def _row_to_media(self, row: sqlite3.Row) -> MediaRecord:
+        return MediaRecord(
+            media_id=row["media_id"],
+            installation_id=row["installation_id"],
+            thread_id=row["thread_id"],
+            uploaded_by=row["uploaded_by"],
+            kind=row["kind"],
+            role=row["role"],
+            original_filename=row["original_filename"],
+            mime_type=row["mime_type"],
+            storage_key=row["storage_key"],
+            thumbnail_key=row["thumbnail_key"],
+            size_bytes=row["size_bytes"],
+            width=row["width"],
+            height=row["height"],
+            duration_seconds=row["duration_seconds"],
+            sha256=row["sha256"],
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+        )
+
+    # ------------------------------------------------------------------
+    # Voice memo transcriptions
+    # ------------------------------------------------------------------
+
+    def upsert_voice_transcription(
+        self,
+        *,
+        media_id: str,
+        storage_key: str,
+        status: TranscriptionStatus = "pending",
+        provider: str = "gradium",
+        model_name: str = "default",
+        message_id: str | None = ...,  # type: ignore[assignment]
+        installation_id: str | None = ...,  # type: ignore[assignment]
+        thread_id: str | None = ...,  # type: ignore[assignment]
+        language: str | None = ...,  # type: ignore[assignment]
+        text: str | None = ...,  # type: ignore[assignment]
+        segments: list[TranscriptSegment] | None = None,
+        duration_seconds: float | None = ...,  # type: ignore[assignment]
+        request_id: str | None = ...,  # type: ignore[assignment]
+        error_message: str | None = ...,  # type: ignore[assignment]
+    ) -> VoiceTranscription:
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM voice_transcriptions WHERE media_id = ?", (media_id,)
+            ).fetchone()
+            media_row = self._conn.execute(
+                "SELECT * FROM media_objects WHERE media_id = ?", (media_id,)
+            ).fetchone()
+
+            resolved_thread = (
+                (existing["thread_id"] if existing is not None else (media_row["thread_id"] if media_row else None))
+                if thread_id is ...
+                else thread_id
+            )
+            resolved_inst = (
+                (
+                    existing["installation_id"]
+                    if existing is not None
+                    else (media_row["installation_id"] if media_row else None)
+                )
+                if installation_id is ...
+                else installation_id
+            )
+            if resolved_inst is None and resolved_thread:
+                inst_row = self._conn.execute(
+                    "SELECT id FROM installations WHERE thread_id = ?", (resolved_thread,)
+                ).fetchone()
+                if inst_row is not None:
+                    resolved_inst = inst_row["id"]
+
+            if existing is not None:
+                next_message_id = existing["message_id"] if message_id is ... else message_id
+                next_language = existing["language"] if language is ... else language
+                next_text = existing["transcript_text"] if text is ... else text
+                next_segments = (
+                    json.dumps([s.model_dump(mode="json") for s in segments])
+                    if segments is not None
+                    else existing["segments_json"]
+                )
+                next_duration = (
+                    existing["duration_seconds"]
+                    if duration_seconds is ...
+                    else duration_seconds
+                )
+                next_request_id = existing["request_id"] if request_id is ... else request_id
+                next_error = existing["error_message"] if error_message is ... else error_message
+                self._conn.execute(
+                    """
+                    UPDATE voice_transcriptions
+                    SET message_id = ?,
+                        installation_id = ?,
+                        thread_id = ?,
+                        storage_key = ?,
+                        status = ?,
+                        provider = ?,
+                        model_name = ?,
+                        language = ?,
+                        transcript_text = ?,
+                        segments_json = ?,
+                        duration_seconds = ?,
+                        request_id = ?,
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE media_id = ?
+                    """,
+                    (
+                        next_message_id,
+                        resolved_inst,
+                        resolved_thread,
+                        storage_key,
+                        status,
+                        provider,
+                        model_name,
+                        next_language,
+                        next_text,
+                        next_segments,
+                        next_duration,
+                        next_request_id,
+                        next_error,
+                        now_iso,
+                        media_id,
+                    ),
+                )
+                transcription_id = existing["transcription_id"]
+            else:
+                transcription_id = f"trn_{uuid4().hex[:12]}"
+                init_message_id = None if message_id is ... else message_id
+                init_language = None if language is ... else language
+                init_text = None if text is ... else text
+                init_segments = json.dumps([s.model_dump(mode="json") for s in (segments or [])])
+                init_duration = (
+                    (media_row["duration_seconds"] if media_row else None)
+                    if duration_seconds is ...
+                    else duration_seconds
+                )
+                init_request_id = None if request_id is ... else request_id
+                init_error = None if error_message is ... else error_message
+                self._conn.execute(
+                    """
+                    INSERT INTO voice_transcriptions (
+                        transcription_id, media_id, message_id, installation_id, thread_id,
+                        storage_key, status, provider, model_name, language,
+                        transcript_text, segments_json, duration_seconds,
+                        request_id, error_message, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        transcription_id,
+                        media_id,
+                        init_message_id,
+                        resolved_inst,
+                        resolved_thread,
+                        storage_key,
+                        status,
+                        provider,
+                        model_name,
+                        init_language,
+                        init_text,
+                        init_segments,
+                        init_duration,
+                        init_request_id,
+                        init_error,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+
+            return self.get_voice_transcription(transcription_id)  # type: ignore[return-value]
+
+    def get_voice_transcription(self, transcription_id: str) -> VoiceTranscription | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT vt.*, m.mime_type, m.size_bytes, m.duration_seconds AS media_duration_seconds
+                FROM voice_transcriptions vt
+                JOIN media_objects m ON m.media_id = vt.media_id
+                WHERE vt.transcription_id = ?
+                """,
+                (transcription_id,),
+            ).fetchone()
+            return self._row_to_voice_transcription(row) if row is not None else None
+
+    def get_voice_transcription_by_media(self, media_id: str) -> VoiceTranscription | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT vt.*, m.mime_type, m.size_bytes, m.duration_seconds AS media_duration_seconds
+                FROM voice_transcriptions vt
+                JOIN media_objects m ON m.media_id = vt.media_id
+                WHERE vt.media_id = ?
+                """,
+                (media_id,),
+            ).fetchone()
+            return self._row_to_voice_transcription(row) if row is not None else None
+
+    def get_voice_transcription_by_message(self, message_id: str) -> VoiceTranscription | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT vt.*, m.mime_type, m.size_bytes, m.duration_seconds AS media_duration_seconds
+                FROM voice_transcriptions vt
+                JOIN media_objects m ON m.media_id = vt.media_id
+                WHERE vt.message_id = ?
+                ORDER BY vt.created_at ASC
+                LIMIT 1
+                """,
+                (message_id,),
+            ).fetchone()
+            return self._row_to_voice_transcription(row) if row is not None else None
+
+    def list_voice_transcriptions(
+        self,
+        *,
+        installation_id: str | None = None,
+        thread_id: str | None = None,
+        status: TranscriptionStatus | None = None,
+    ) -> list[VoiceTranscription]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if installation_id:
+            clauses.append("vt.installation_id = ?")
+            params.append(installation_id)
+        if thread_id:
+            clauses.append("vt.thread_id = ?")
+            params.append(thread_id)
+        if status:
+            clauses.append("vt.status = ?")
+            params.append(status)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT vt.*, m.mime_type, m.size_bytes, m.duration_seconds AS media_duration_seconds
+                FROM voice_transcriptions vt
+                JOIN media_objects m ON m.media_id = vt.media_id
+                {where}
+                ORDER BY vt.created_at ASC
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_voice_transcription(r) for r in rows]
+
+    def _row_to_voice_transcription(self, row: sqlite3.Row) -> VoiceTranscription:
+        segments = [
+            TranscriptSegment.model_validate(s) for s in json.loads(row["segments_json"] or "[]")
+        ]
+        duration = (
+            row["duration_seconds"]
+            if row["duration_seconds"] is not None
+            else row["media_duration_seconds"]
+        )
+        return VoiceTranscription(
+            transcription_id=row["transcription_id"],
+            media_id=row["media_id"],
+            message_id=row["message_id"],
+            audit_id=row["installation_id"],
+            thread_id=row["thread_id"],
+            storage_key=row["storage_key"],
+            audio_url=f"/api/v1/media/{row['media_id']}",
+            mime_type=row["mime_type"],
+            size_bytes=row["size_bytes"],
+            duration_seconds=duration,
+            status=row["status"],
+            provider=row["provider"],
+            model_name=row["model_name"],
+            language=row["language"],
+            text=row["transcript_text"],
+            segments=segments,
+            request_id=row["request_id"],
+            error_message=row["error_message"],
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+            updated_at=_from_iso(row["updated_at"]) or utc_now(),
+        )
