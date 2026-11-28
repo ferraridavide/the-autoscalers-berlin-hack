@@ -51,7 +51,7 @@ const POINT_VERDICT_BADGE: Record<PointVerdict, string> = {
   complete: 'bg-emerald-100 text-emerald-800',
   needs_more: 'bg-amber-100 text-amber-800',
   conflict: 'bg-rose-100 text-rose-800',
-  skipped: 'bg-slate-200/70 text-slate-700',
+  skipped: 'bg-slate-100 text-slate-600',
 }
 
 const ITEM_STATUS_DOT: Record<ItemStatus, string> = {
@@ -64,6 +64,7 @@ const ITEM_STATUS_DOT: Record<ItemStatus, string> = {
 }
 
 function formatStatusLabel(status: string): string {
+  if (status === 'needs_more') return 'requires data'
   return status.replace(/_/g, ' ')
 }
 
@@ -431,17 +432,10 @@ export function OfficePage() {
                                   <span className="min-w-0 flex-1 truncate">
                                     {audit.homeowner_name || audit.homeowner_phone}
                                   </span>
-                                  <ChecklistProgressRing
-                                    completed={audit.checklist_summary.completed_points}
-                                    total={audit.checklist_summary.total_points}
-                                  />
                                   {flagCount > 0 && (
-                                    <>
-                                      <span className="shrink-0">·</span>
-                                      <span className="shrink-0 text-[11px] font-semibold text-rose-700">
-                                        {flagCount} flags
-                                      </span>
-                                    </>
+                                    <span className="shrink-0 text-[11px] font-semibold text-rose-700">
+                                      {flagCount} warnings
+                                    </span>
                                   )}
                                   {audit.mismatch.score >= 1.5 && (
                                     <AlertCircle
@@ -449,6 +443,10 @@ export function OfficePage() {
                                       aria-label="Requires attention"
                                     />
                                   )}
+                                  <ChecklistProgressRing
+                                    completed={audit.checklist_summary.completed_points}
+                                    total={audit.checklist_summary.total_points}
+                                  />
                                 </div>
                               </button>
                             )
@@ -571,14 +569,23 @@ export function OfficePage() {
                           <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleRequestMore()}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" /> Request More Info
-                      </button>
+                      <div className="flex flex-col items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleRequestMore()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" /> Request More Info
+                        </button>
+                        {selectedAudit.status !== 'approved' &&
+                          (orderedPoints.some((p) => p.verdict === 'needs_more') ||
+                            selectedAudit.checklist.total_points === 0 ||
+                            selectedAudit.checklist.completed_points <
+                              selectedAudit.checklist.total_points) && (
+                            <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                          )}
+                      </div>
                     </div>
                   </div>
 
@@ -612,12 +619,12 @@ export function OfficePage() {
                 <div className="flex items-center gap-2">
                   <FlagIcon className="h-4 w-4 text-slate-500" />
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Flags ({selectedAudit.flags.length})
+                    Warnings ({selectedAudit.flags.length})
                   </h3>
                 </div>
                 {selectedAudit.flags.length === 0 ? (
                   <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
-                    No flags raised for this visit.
+                    No warnings raised for this visit.
                   </div>
                 ) : (
                   <div className="space-y-1.5">
@@ -682,13 +689,13 @@ export function OfficePage() {
                     No checklist items recorded yet.
                   </div>
                 ) : (
-                  <div className="space-y-1.5">
+                  <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white">
                     {orderedPoints.map((point) => {
                       const items = Object.values(point.items)
                       return (
                         <details
                           key={point.point_id}
-                          className="group/point overflow-hidden rounded-xl border border-slate-200 bg-white"
+                          className="group/point bg-white"
                         >
                           <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 bg-slate-50/70 px-4 py-2.5 hover:bg-slate-100/70 group-open/point:border-b group-open/point:border-slate-100">
                             <div className="flex items-center gap-2">
