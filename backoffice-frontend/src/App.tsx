@@ -11,6 +11,7 @@ export function App() {
         <Route path="/home/:token" element={<HomeCheckPage />} />
         <Route path="/office" element={<OfficePage />} />
         <Route path="/office/eval" element={<EvalPage />} />
+        <Route path="*" element={<Navigate to="/office" replace />} />
       </Routes>
     </BrowserRouter>
   )

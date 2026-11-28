@@ -410,6 +410,10 @@ $RECYCLE.BIN/
 ### Remote Site Check (project-specific) ###
 !frontend/src/lib/
 !frontend/src/lib/**
+!backoffice-frontend/src/lib/
+!backoffice-frontend/src/lib/**
+!clientchat-frontend/src/lib/
+!clientchat-frontend/src/lib/**
 data/
 state/
 backend/cache/

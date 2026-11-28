@@ -1,0 +1,546 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  createMessagingClient,
+  getApiMode,
+  mockStore,
+  normalizePhoneNumber,
+  setApiMode,
+  type ApiMode,
+  type ChatAttachment,
+  type MediaUploadResponse,
+  type MessagingClient,
+  type MessagingServerEvent,
+  type ThreadSummary,
+} from '../api'
+import type { AgentTypingState, ConnectionStatus, IncomingToast, UiChatMessage } from './types'
+
+const SESSION_STORAGE_KEY = 'rsc_messaging_session_v1'
+const AUTOPLAY_STORAGE_KEY = 'rsc_messaging_autoplay_voice_v1'
+
+function loadAutoPlayPref(): boolean {
+  try {
+    const raw = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY)
+    return raw === null ? true : raw === 'true'
+  } catch {
+    return true
+  }
+}
+
+function summarizeMessagePreview(msg: {
+  text?: string | null
+  attachments?: Array<{ kind: string }>
+}): string {
+  if (msg.text?.trim()) return msg.text.trim()
+  const atts = msg.attachments ?? []
+  if (atts.some((a) => a.kind === 'audio')) return '🎤 Voice instruction'
+  if (atts.some((a) => a.kind === 'image')) return '📷 Photo attachment'
+  if (atts.length > 0) return '📎 Attachment'
+  return 'New message'
+}
+
+interface PersistedSession {
+  phoneNumber: string
+  displayName: string
+  sessionToken: string
+  homeownerId: string
+}
+
+function loadPersistedSession(): PersistedSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY)
+    if (!raw) return null
+    return JSON.parse(raw) as PersistedSession
+  } catch {
+    return null
+  }
+}
+
+function savePersistedSession(session: PersistedSession | null): void {
+  try {
+    if (!session) {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY)
+    } else {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function mergeMessages(existing: UiChatMessage[], incoming: UiChatMessage[]): UiChatMessage[] {
+  const byId = new Map<string, UiChatMessage>()
+  for (const msg of existing) {
+    byId.set(msg.message_id, msg)
+  }
+  for (const msg of incoming) {
+    // Reconcile optimistic message if client_msg_id matches
+    if (msg.client_msg_id) {
+      for (const [key, val] of byId.entries()) {
+        if (val.client_msg_id === msg.client_msg_id && key !== msg.message_id) {
+          byId.delete(key)
+          break
+        }
+      }
+    }
+    const prev = byId.get(msg.message_id)
+    byId.set(msg.message_id, prev ? { ...prev, ...msg } : msg)
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+  )
+}
+
+function upsertThread(list: ThreadSummary[], thread: ThreadSummary): ThreadSummary[] {
+  const idx = list.findIndex((t) => t.thread_id === thread.thread_id)
+  const next = idx >= 0 ? list.map((t, i) => (i === idx ? { ...t, ...thread } : t)) : [thread, ...list]
+  return next.sort((a, b) => {
+    const aTime = Date.parse(a.last_message_at ?? a.deadline_at) || 0
+    const bTime = Date.parse(b.last_message_at ?? b.deadline_at) || 0
+    return bTime - aTime
+  })
+}
+
+export function useMessagingSession() {
+  const [apiMode, setApiModeState] = useState<ApiMode>(() => getApiMode())
+  const [session, setSession] = useState<PersistedSession | null>(() => loadPersistedSession())
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected')
+  const [threads, setThreads] = useState<ThreadSummary[]>([])
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null)
+  const [messagesByThread, setMessagesByThread] = useState<Record<string, UiChatMessage[]>>({})
+  const [loadingMessagesThreadId, setLoadingMessagesThreadId] = useState<string | null>(null)
+  const [typingByThread, setTypingByThread] = useState<Record<string, AgentTypingState>>({})
+  const [toasts, setToasts] = useState<IncomingToast[]>([])
+  const [errorBanner, setErrorBanner] = useState<string | null>(null)
+  const [isRegistering, setIsRegistering] = useState(false)
+  const [autoPlayVoice, setAutoPlayVoice] = useState<boolean>(() => loadAutoPlayPref())
+
+  const toggleAutoPlayVoice = useCallback(() => {
+    setAutoPlayVoice((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem(AUTOPLAY_STORAGE_KEY, String(next))
+      } catch {
+        // Ignore storage errors
+      }
+      return next
+    })
+  }, [])
+
+  const clientRef = useRef<MessagingClient | null>(null)
+  const activeThreadIdRef = useRef<string | null>(activeThreadId)
+  activeThreadIdRef.current = activeThreadId
+
+  const loadThreadMessages = useCallback(async (threadId: string) => {
+    const client = clientRef.current
+    if (!client) return
+    setLoadingMessagesThreadId(threadId)
+    try {
+      const res = await client.getMessages(threadId)
+      setMessagesByThread((prev) => ({
+        ...prev,
+        [threadId]: mergeMessages(prev[threadId] ?? [], res.messages),
+      }))
+      const lastMsg = res.messages[res.messages.length - 1]
+      if (lastMsg && lastMsg.sender.role !== 'homeowner') {
+        client.markRead(threadId, lastMsg.message_id)
+      }
+      setThreads((prev) =>
+        prev.map((t) => (t.thread_id === threadId ? { ...t, unread_count: 0 } : t))
+      )
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to load messages')
+    } finally {
+      setLoadingMessagesThreadId((curr) => (curr === threadId ? null : curr))
+    }
+  }, [])
+
+  // Handle incoming WS events
+  const handleServerEvent = useCallback(
+    (event: MessagingServerEvent) => {
+      switch (event.type) {
+        case 'session.connected': {
+          setConnectionStatus('connected')
+          setErrorBanner(null)
+          const sorted = [...event.payload.threads].sort((a, b) => {
+            const aTime = Date.parse(a.last_message_at ?? a.deadline_at) || 0
+            const bTime = Date.parse(b.last_message_at ?? b.deadline_at) || 0
+            return bTime - aTime
+          })
+          setThreads(sorted)
+          if (sorted.length > 0 && !activeThreadIdRef.current) {
+            const firstId = sorted[0].thread_id
+            setActiveThreadId(firstId)
+            void loadThreadMessages(firstId)
+          } else if (activeThreadIdRef.current) {
+            void loadThreadMessages(activeThreadIdRef.current)
+          }
+          break
+        }
+
+        case 'notification.incoming_audit': {
+          const { thread, title, body } = event.payload
+          setThreads((prev) => upsertThread(prev, thread))
+          setToasts((prev) => [
+            {
+              id: event.id,
+              thread,
+              title,
+              body,
+              receivedAt: event.ts,
+            },
+            ...prev.slice(0, 3),
+          ])
+          break
+        }
+
+        case 'message.ack': {
+          const { client_msg_id, message_id, thread_id, delivery_status } = event.payload
+          setMessagesByThread((prev) => {
+            const list = prev[thread_id] ?? []
+            const updated = list.map((m) =>
+              m.client_msg_id === client_msg_id || m.message_id === client_msg_id
+                ? { ...m, message_id, delivery_status }
+                : m
+            )
+            return { ...prev, [thread_id]: updated }
+          })
+          break
+        }
+
+        case 'message.received': {
+          const msg: UiChatMessage = { ...event.payload.message, isLiveArrival: true }
+          const isActive = activeThreadIdRef.current === msg.thread_id
+          setMessagesByThread((prev) => ({
+            ...prev,
+            [msg.thread_id]: mergeMessages(prev[msg.thread_id] ?? [], [msg]),
+          }))
+          setThreads((prev) => {
+            const existing = prev.find((t) => t.thread_id === msg.thread_id)
+            const preview = summarizeMessagePreview(msg)
+            if (!existing) return prev
+            return upsertThread(prev, {
+              ...existing,
+              last_message_preview: preview,
+              last_message_at: msg.created_at,
+              unread_count:
+                isActive || msg.sender.role === 'homeowner' ? 0 : (existing.unread_count ?? 0) + 1,
+            })
+          })
+          if (isActive && msg.sender.role !== 'homeowner') {
+            clientRef.current?.markRead(msg.thread_id, msg.message_id)
+          }
+          break
+        }
+
+        case 'message.status': {
+          const { thread_id, message_id, delivery_status, photo_verdict, reason } = event.payload
+          setMessagesByThread((prev) => {
+            const list = prev[thread_id] ?? []
+            return {
+              ...prev,
+              [thread_id]: list.map((m) =>
+                m.message_id === message_id
+                  ? {
+                      ...m,
+                      delivery_status,
+                      photo_verdict: photo_verdict ?? m.photo_verdict,
+                      photo_verdict_reason: reason ?? m.photo_verdict_reason,
+                    }
+                  : m
+              ),
+            }
+          })
+          break
+        }
+
+        case 'agent.typing': {
+          const { thread_id, is_typing, status_hint } = event.payload
+          setTypingByThread((prev) => ({
+            ...prev,
+            [thread_id]: { isTyping: is_typing, statusHint: status_hint },
+          }))
+          break
+        }
+
+        case 'thread.updated': {
+          const { thread_id, status, completed_points, total_points, deadline_at } = event.payload
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.thread_id === thread_id
+                ? { ...t, status, completed_points, total_points, deadline_at }
+                : t
+            )
+          )
+          break
+        }
+
+        case 'error': {
+          setErrorBanner(`${event.payload.code}: ${event.payload.message}`)
+          break
+        }
+
+        case 'pong':
+          break
+      }
+    },
+    [loadThreadMessages]
+  )
+
+  // Connect / reconnect when session or apiMode changes
+  useEffect(() => {
+    if (!session) {
+      setConnectionStatus('disconnected')
+      return
+    }
+
+    const client = createMessagingClient(apiMode)
+    clientRef.current = client
+    setConnectionStatus('connecting')
+    const unsub = client.onEvent(handleServerEvent)
+
+    let cancelled = false
+    void (async () => {
+      try {
+        // Ensure registration is valid in the active client (especially after reload or mode switch)
+        const reg = await client.register(session.phoneNumber, session.displayName)
+        if (cancelled) return
+        setThreads(reg.threads)
+        client.connect(reg.phone_number, reg.session_token)
+      } catch (err) {
+        if (cancelled) return
+        setConnectionStatus('disconnected')
+        setErrorBanner(
+          err instanceof Error
+            ? `Connection failed (${apiMode} mode): ${err.message}`
+            : 'Failed to connect'
+        )
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      unsub()
+      client.disconnect()
+      if (clientRef.current === client) {
+        clientRef.current = null
+      }
+    }
+  }, [session, apiMode, handleServerEvent])
+
+  const loginWithPhone = useCallback(
+    async (rawPhone: string, displayName?: string) => {
+      const normalized = normalizePhoneNumber(rawPhone)
+      if (!normalized || normalized.length < 4) {
+        setErrorBanner('Please enter a valid phone number (at least 4 digits).')
+        return
+      }
+      setIsRegistering(true)
+      setErrorBanner(null)
+      try {
+        const tempClient = createMessagingClient(apiMode)
+        const res = await tempClient.register(normalized, displayName?.trim() || undefined)
+        const nextSession: PersistedSession = {
+          phoneNumber: res.phone_number,
+          displayName: res.display_name || displayName?.trim() || `Homeowner ${res.phone_number.slice(-4)}`,
+          sessionToken: res.session_token,
+          homeownerId: res.homeowner_id,
+        }
+        savePersistedSession(nextSession)
+        setThreads(res.threads)
+        setActiveThreadId(res.threads[0]?.thread_id ?? null)
+        setSession(nextSession)
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to register phone number')
+      } finally {
+        setIsRegistering(false)
+      }
+    },
+    [apiMode]
+  )
+
+  const logout = useCallback(() => {
+    clientRef.current?.disconnect()
+    savePersistedSession(null)
+    setSession(null)
+    setThreads([])
+    setActiveThreadId(null)
+    setMessagesByThread({})
+    setTypingByThread({})
+    setToasts([])
+    setErrorBanner(null)
+    setConnectionStatus('disconnected')
+  }, [])
+
+  const switchApiMode = useCallback((nextMode: ApiMode) => {
+    setApiMode(nextMode)
+    setApiModeState(nextMode)
+    setThreads([])
+    setActiveThreadId(null)
+    setMessagesByThread({})
+    setTypingByThread({})
+    setErrorBanner(null)
+  }, [])
+
+  const selectThread = useCallback(
+    (threadId: string | null) => {
+      setActiveThreadId(threadId)
+      if (threadId) {
+        setToasts((prev) => prev.filter((t) => t.thread.thread_id !== threadId))
+        void loadThreadMessages(threadId)
+      }
+    },
+    [loadThreadMessages]
+  )
+
+  const uploadMedia = useCallback(
+    async (file: File, threadId?: string): Promise<MediaUploadResponse> => {
+      const client = clientRef.current
+      if (!client) throw new Error('Not connected')
+      return client.uploadMedia(file, threadId)
+    },
+    []
+  )
+
+  const sendMessage = useCallback(
+    (opts: {
+      threadId: string
+      text?: string
+      attachments?: Array<{ media: MediaUploadResponse; caption?: string; previewUrl?: string }>
+      replyToMessageId?: string
+    }) => {
+      const client = clientRef.current
+      if (!client || !session) return
+      const trimmed = opts.text?.trim() ?? ''
+      const uploaded = opts.attachments ?? []
+      if (!trimmed && uploaded.length === 0) return
+
+      const thread = threads.find((t) => t.thread_id === opts.threadId)
+      const clientMsgId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      const now = new Date().toISOString()
+
+      const optimisticAttachments: ChatAttachment[] = uploaded.map(({ media, caption, previewUrl }) => ({
+        media_id: media.media_id,
+        kind: media.kind,
+        url: previewUrl ?? media.url,
+        thumbnail_url: previewUrl ?? media.thumbnail_url ?? media.url,
+        mime_type: media.mime_type,
+        width: media.width,
+        height: media.height,
+        caption: caption?.trim() || null,
+        role: media.kind === 'image' ? 'homeowner_photo' : null,
+      }))
+
+      const optimisticMsg: UiChatMessage = {
+        message_id: clientMsgId,
+        client_msg_id: clientMsgId,
+        thread_id: opts.threadId,
+        audit_id: thread?.audit_id ?? '',
+        sender: { role: 'homeowner', name: session.displayName },
+        text: trimmed || null,
+        attachments: optimisticAttachments,
+        reply_to_message_id: opts.replyToMessageId ?? null,
+        delivery_status: 'sending',
+        created_at: now,
+      }
+
+      setMessagesByThread((prev) => ({
+        ...prev,
+        [opts.threadId]: mergeMessages(prev[opts.threadId] ?? [], [optimisticMsg]),
+      }))
+
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.thread_id === opts.threadId
+            ? {
+                ...t,
+                last_message_preview: summarizeMessagePreview({
+                  text: trimmed,
+                  attachments: optimisticAttachments,
+                }),
+                last_message_at: now,
+              }
+            : t
+        )
+      )
+
+      client.sendMessage({
+        client_msg_id: clientMsgId,
+        thread_id: opts.threadId,
+        text: trimmed || undefined,
+        attachments: uploaded.map(({ media, caption }) => ({
+          media_id: media.media_id,
+          caption: caption?.trim() || undefined,
+        })),
+        reply_to_message_id: opts.replyToMessageId,
+      })
+    },
+    [session, threads]
+  )
+
+  const setTyping = useCallback((threadId: string, isTyping: boolean) => {
+    clientRef.current?.setTyping(threadId, isTyping)
+  }, [])
+
+  const simulateIncomingAudit = useCallback(() => {
+    clientRef.current?.simulateIncomingAudit?.()
+  }, [])
+
+  const resetMockDemo = useCallback(() => {
+    if (apiMode !== 'mock') return
+    mockStore.reset()
+    setThreads([])
+    setMessagesByThread({})
+    setActiveThreadId(null)
+    if (session) {
+      // Re-trigger effect cleanly by cloning session object
+      setSession({ ...session })
+    }
+  }, [apiMode, session])
+
+  const dismissToast = useCallback((toastId: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== toastId))
+  }, [])
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.thread_id === activeThreadId) ?? null,
+    [threads, activeThreadId]
+  )
+
+  const activeMessages = useMemo(
+    () => (activeThreadId ? messagesByThread[activeThreadId] ?? [] : []),
+    [activeThreadId, messagesByThread]
+  )
+
+  const activeTyping = useMemo<AgentTypingState>(
+    () => (activeThreadId ? typingByThread[activeThreadId] ?? { isTyping: false } : { isTyping: false }),
+    [activeThreadId, typingByThread]
+  )
+
+  return {
+    apiMode,
+    switchApiMode,
+    session,
+    isRegistering,
+    connectionStatus,
+    threads,
+    activeThread,
+    activeThreadId,
+    activeMessages,
+    activeTyping,
+    loadingMessages: Boolean(activeThreadId && loadingMessagesThreadId === activeThreadId),
+    autoPlayVoice,
+    toggleAutoPlayVoice,
+    toasts,
+    errorBanner,
+    clearError: () => setErrorBanner(null),
+    loginWithPhone,
+    logout,
+    selectThread,
+    uploadMedia,
+    sendMessage,
+    setTyping,
+    simulateIncomingAudit,
+    resetMockDemo,
+    dismissToast,
+  }
+}

@@ -206,6 +206,15 @@ function buildAuditFromFixture(
       caption: file,
       role: 'homeowner_photo',
     }))
+    if (t.speaker === 'bot' && t.text) {
+      attachments.unshift({
+        media_id: `med_tts_fix_${opts.auditId}_${idx}`,
+        kind: 'audio',
+        url: `mock-tts://${encodeURIComponent(t.text)}`,
+        mime_type: 'audio/wav',
+        caption: t.text,
+      })
+    }
     return {
       message_id: `msg_${opts.auditId}_${t.turn_id}`,
       thread_id: opts.threadId,
@@ -367,6 +376,13 @@ function createInitialSnapshot(): MockStoreSnapshot {
         sender: { role: 'agent', name: 'Reonic Site Assistant' },
         text: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8.',
         attachments: [
+          {
+            media_id: 'med_tts_hoff_001',
+            kind: 'audio',
+            url: `mock-tts://${encodeURIComponent('Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8. First, please send a photo of your open meter cabinet.')}`,
+            mime_type: 'audio/wav',
+            caption: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8. First, please send a photo of your open meter cabinet.',
+          },
           {
             media_id: 'med_ref_meter_cabinet',
             kind: 'image',

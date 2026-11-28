@@ -228,7 +228,7 @@ export class MockMessagingClient implements MessagingClient {
         thumbnail_url: m?.thumbnail_url ?? m?.url ?? MOCK_REF_METER_CABINET_SVG,
         mime_type: m?.mime_type ?? 'image/jpeg',
         caption: ref.caption ?? null,
-        role: 'homeowner_photo',
+        role: m?.kind === 'audio' ? null : 'homeowner_photo',
       }
     })
 
@@ -289,8 +289,9 @@ export class MockMessagingClient implements MessagingClient {
       })
     }
 
+    const hadImage = attachments.some((a) => a.kind === 'image')
     // Trigger scripted mock agent reply
-    this.scheduleMockAgentReply(audit.audit_id, payload.thread_id, messageId, attachments.length > 0)
+    this.scheduleMockAgentReply(audit.audit_id, payload.thread_id, messageId, hadImage)
   }
 
   markRead(threadId: string, _lastReadMessageId: string): void {
@@ -324,13 +325,21 @@ export class MockMessagingClient implements MessagingClient {
     const threadId = overrides?.thread_id ?? `thr_demo_${idSuffix}`
     const address = 'Sonnenallee 88, 12045 Berlin'
 
+    const openingText = `Hi ${this.currentName}! Sonne & Wärme Berlin started your remote site check for ${address}. First, please open the door of your meter cabinet without touching anything inside, and send one clear photo like the example below.`
     const openingMsg: ChatMessage = {
       message_id: `msg_open_${idSuffix}`,
       thread_id: threadId,
       audit_id: auditId,
       sender: { role: 'agent', name: 'Reonic Site Assistant' },
-      text: `Hi ${this.currentName}! Sonne & Wärme Berlin started your remote site check for ${address}. First, please open the door of your meter cabinet (don't touch anything inside) and send a photo like the example below.`,
+      text: openingText,
       attachments: [
+        {
+          media_id: `med_tts_open_${idSuffix}`,
+          kind: 'audio',
+          url: `mock-tts://${encodeURIComponent(openingText)}`,
+          mime_type: 'audio/wav',
+          caption: openingText,
+        },
         {
           media_id: 'med_ref_meter_cabinet',
           kind: 'image',
@@ -554,7 +563,16 @@ export class MockMessagingClient implements MessagingClient {
         audit_id: auditId,
         sender: { role: 'agent', name: 'Reonic Site Assistant' },
         text: replyText,
-        attachments: replyAttachments,
+        attachments: [
+          {
+            media_id: `med_tts_${Math.random().toString(36).slice(2, 10)}`,
+            kind: 'audio',
+            url: `mock-tts://${encodeURIComponent(replyText)}`,
+            mime_type: 'audio/wav',
+            caption: replyText,
+          },
+          ...replyAttachments,
+        ],
         point_id: nextPointId,
         delivery_status: 'delivered',
         created_at: now,
