@@ -11,10 +11,14 @@
   },
   "dependencies": {
     "@sparkjsdev/spark": "^2.4.0",
+    "@types/leaflet": "^1.9.23",
+    "@types/supercluster": "^7.1.3",
+    "leaflet": "^1.9.4",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.6.0",
+    "supercluster": "^9.1.0",
     "three": "^0.187.0"
   },
   "devDependencies": {

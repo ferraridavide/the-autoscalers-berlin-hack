@@ -1,8 +1,12 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { HomeCheckPage } from './home/HomeCheckPage'
-import { OfficePage } from './office/OfficePage'
-import { EvalPage } from './office/EvalPage'
-import { Scene3DPage } from './office/Scene3DPage'
+import { BackofficePlatform } from './office/v2/BackofficePlatform'
+
+function RedirectV2ToOffice() {
+  const location = useLocation()
+  const nextPath = location.pathname.replace(/^\/v2(?=\/|$)/, '/office') || '/office'
+  return <Navigate to={`${nextPath}${location.search}${location.hash}`} replace />
+}
 
 export function App() {
   return (
@@ -10,9 +14,13 @@ export function App() {
       <Routes>
         <Route path="/" element={<Navigate to="/office" replace />} />
         <Route path="/home/:token" element={<HomeCheckPage />} />
-        <Route path="/office" element={<OfficePage />} />
-        <Route path="/office/3d" element={<Scene3DPage />} />
-        <Route path="/office/eval" element={<EvalPage />} />
+        <Route path="/office" element={<BackofficePlatform basePath="/office" />} />
+        <Route path="/office/projects" element={<BackofficePlatform basePath="/office" />} />
+        <Route path="/office/projects/:auditId" element={<BackofficePlatform basePath="/office" />} />
+        <Route path="/office/3d" element={<BackofficePlatform basePath="/office" />} />
+        <Route path="/office/eval" element={<BackofficePlatform basePath="/office" />} />
+        <Route path="/v2" element={<RedirectV2ToOffice />} />
+        <Route path="/v2/*" element={<RedirectV2ToOffice />} />
         <Route path="*" element={<Navigate to="/office" replace />} />
       </Routes>
     </BrowserRouter>
