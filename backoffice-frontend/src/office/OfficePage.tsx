@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
-  AlertTriangle,
+  AlertCircle,
   Camera,
   Car,
   CheckCircle2,
@@ -396,22 +396,27 @@ export function OfficePage() {
                                   </span>
                                 </div>
 
-                                <p className="truncate text-xs text-slate-500">
-                                  {audit.homeowner_name || audit.homeowner_phone}
-                                </p>
-
-                                <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-slate-600">
-                                  <span>
+                                <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                                  <span className="min-w-0 flex-1 truncate">
+                                    {audit.homeowner_name || audit.homeowner_phone}
+                                  </span>
+                                  <span className="shrink-0 text-[11px] text-slate-600">
                                     {audit.checklist_summary.completed_points}/
-                                    {audit.checklist_summary.total_points} pts
+                                    {audit.checklist_summary.total_points}
                                   </span>
                                   {flagCount > 0 && (
                                     <>
-                                      <span>·</span>
-                                      <span className="font-semibold text-rose-700">
+                                      <span className="shrink-0">·</span>
+                                      <span className="shrink-0 text-[11px] font-semibold text-rose-700">
                                         {flagCount} flags
                                       </span>
                                     </>
+                                  )}
+                                  {audit.mismatch.score >= 1.5 && (
+                                    <AlertCircle
+                                      className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                                      aria-label="Requires attention"
+                                    />
                                   )}
                                 </div>
                               </button>
@@ -451,37 +456,17 @@ export function OfficePage() {
               {/* Sticky Site Visit Header */}
               <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 px-6 py-3.5 backdrop-blur">
                 <div className="mx-auto max-w-6xl space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                        Site Visit
-                      </span>
-                      <span className="text-xs text-slate-400">·</span>
-                      <span className="text-xs font-medium text-slate-500">
-                        {selectedAudit.checklist.completed_points}/{selectedAudit.checklist.total_points} checklist
-                        points complete
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {selectedAudit.mismatch.score < 1.5 ? (
-                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                      ) : (
-                        <AlertTriangle
-                          className={`h-4 w-4 ${
-                            selectedAudit.mismatch.score >= 3 ? 'text-rose-600' : 'text-amber-500'
-                          }`}
-                        />
-                      )}
-                      <span className="text-xs font-semibold text-slate-900">
-                        Mismatch Score: {selectedAudit.mismatch.score.toFixed(1)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
-                      <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
+                        {selectedAudit.mismatch.score >= 1.5 && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-semibold text-rose-800">
+                            <AlertCircle className="h-3.5 w-3.5" />
+                            Requires attention
+                          </span>
+                        )}
+                      </div>
                       <p className="text-sm text-slate-600">
                         {selectedAudit.homeowner_name || 'Homeowner'} · {selectedAudit.homeowner_phone}
                       </p>
@@ -521,7 +506,7 @@ export function OfficePage() {
                           type="button"
                           disabled={actionBusy}
                           onClick={() => void handleDecision('call')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
                           <PhoneCall className="h-3.5 w-3.5" /> Call Client
                         </button>
@@ -534,7 +519,7 @@ export function OfficePage() {
                           type="button"
                           disabled={actionBusy}
                           onClick={() => void handleDecision('visit')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
                           <Car className="h-3.5 w-3.5" /> Request Visit
                         </button>
@@ -646,7 +631,7 @@ export function OfficePage() {
                 <div className="flex items-center gap-2">
                   <ClipboardList className="h-4 w-4 text-slate-500" />
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Checklist Items ({orderedPoints.length} points)
+                    Checklist Items ({orderedPoints.length})
                   </h3>
                 </div>
 
