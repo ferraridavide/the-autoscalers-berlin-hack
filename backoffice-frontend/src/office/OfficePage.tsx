@@ -509,7 +509,10 @@ export function OfficePage() {
                           </button>
                         )}
                         {selectedAudit.status !== 'approved' &&
-                          selectedAudit.mismatch.suggestion === 'approve' && (
+                          selectedAudit.mismatch.suggestion === 'approve' &&
+                          selectedAudit.checklist.total_points > 0 &&
+                          selectedAudit.checklist.completed_points >=
+                            selectedAudit.checklist.total_points && (
                             <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                           )}
                       </div>
