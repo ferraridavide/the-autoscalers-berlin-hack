@@ -1,18 +1,22 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   Building2,
-  Clock,
   Compass,
   Layers,
+  Loader2,
+  RefreshCw,
   Ruler,
   Satellite,
   Sparkles,
   Sun,
   Zap,
 } from 'lucide-react'
-import type { PropertyMetadata } from '../../../../api/contracts'
+import { getApiMode } from '../../../../api'
+import type { AuditDetail, PropertyMetadata } from '../../../../api/contracts'
 
 export interface SolarPropertyCardProps {
+  auditId?: string
   metadata?: PropertyMetadata | null
   address?: string
 }
@@ -132,56 +136,130 @@ function RoofPitchDiagram({ pitchDeg }: { pitchDeg: number }) {
   )
 }
 
-export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps) {
-  if (!metadata || metadata.status === 'pending') {
+export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyCardProps) {
+  const [localMetadata, setLocalMetadata] = useState<PropertyMetadata | null>(metadata ?? null)
+  const [enriching, setEnriching] = useState(false)
+  const [enrichError, setEnrichError] = useState<string | null>(null)
+  const autoTriedIdsRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    setLocalMetadata(metadata ?? null)
+    setEnrichError(null)
+  }, [auditId, metadata])
+
+  const triggerEnrich = useCallback(async () => {
+    if (!auditId || enriching) return
+    setEnriching(true)
+    setEnrichError(null)
+    try {
+      const apiBase = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '').replace(
+        /\/$/,
+        ''
+      )
+      const res = await fetch(`${apiBase}/api/v1/audits/${encodeURIComponent(auditId)}/property/enrich`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fetch_imagery: true }),
+      })
+      if (!res.ok) {
+        throw new Error(`Enrichment failed (${res.status})`)
+      }
+      const updated = (await res.json()) as AuditDetail
+      if (updated.property_metadata) {
+        setLocalMetadata(updated.property_metadata)
+      }
+    } catch (err) {
+      setEnrichError(err instanceof Error ? err.message : 'Failed to run roof analysis')
+    } finally {
+      setEnriching(false)
+    }
+  }, [auditId, enriching])
+
+  const activeMetadata = localMetadata ?? metadata ?? null
+
+  // Automatically enrich older/pending audits once when opened in live mode
+  useEffect(() => {
+    if (!auditId || enriching) return
+    if (getApiMode() !== 'live') return
+    if (activeMetadata && activeMetadata.status !== 'pending') return
+    if (autoTriedIdsRef.current.has(auditId)) return
+    autoTriedIdsRef.current.add(auditId)
+    void triggerEnrich()
+  }, [activeMetadata, auditId, enriching, triggerEnrich])
+
+  if (!activeMetadata || activeMetadata.status === 'pending') {
     return (
       <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-amber-200/80 bg-amber-50 text-amber-600">
-              <Sun className="h-4 w-4" />
-            </span>
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">Solar &amp; Roof Intelligence</h3>
-              <p className="text-[11px] text-slate-500">Satellite geometry &amp; PV yield model</p>
-            </div>
+            <Sun className="h-4 w-4 text-slate-400" />
+            <h3 className="text-sm font-semibold text-slate-900">Solar &amp; Roof Intelligence</h3>
           </div>
-          <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
-            <Clock className="h-3 w-3 text-slate-400" />
-            Pending
-          </span>
+          {auditId && getApiMode() === 'live' && (
+            <button
+              type="button"
+              onClick={() => void triggerEnrich()}
+              disabled={enriching}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60"
+            >
+              {enriching ? (
+                <Loader2 className="h-3 w-3 animate-spin text-emerald-600" />
+              ) : (
+                <RefreshCw className="h-3 w-3 text-emerald-600" />
+              )}
+              {enriching ? 'Analyzing...' : 'Analyze Roof'}
+            </button>
+          )}
         </div>
         <div className="mt-4 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-5 text-center">
-          <p className="text-xs font-medium text-slate-700">
-            Roof geometry &amp; solar potential analysis is pending
+          <p className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
+            {enriching && <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />}
+            {enriching
+              ? 'Fetching 3D LoD2 roof geometry, orthophoto & solar yield...'
+              : 'Roof geometry & solar potential analysis is pending'}
           </p>
           <p className="mt-1 text-[11px] text-slate-500">
             {address
-              ? `Metrics for ${address} will appear automatically once satellite modeling completes.`
+              ? `Metrics for ${address} will populate automatically from Berlin open data & 3D LoD2.`
               : 'PV capacity, roof pitch, and annual yield will populate once ready.'}
           </p>
+          {enrichError && (
+            <p className="mt-2 text-[11px] font-medium text-rose-600">{enrichError}</p>
+          )}
         </div>
       </section>
     )
   }
 
-  if (metadata.status === 'failed' || (!metadata.roof && !metadata.solar)) {
+  if (activeMetadata.status === 'failed' || (!activeMetadata.roof && !activeMetadata.solar)) {
     return (
       <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-500">
-              <Sun className="h-4 w-4" />
-            </span>
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900">Solar &amp; Roof Intelligence</h3>
-              <p className="text-[11px] text-slate-500">Satellite geometry &amp; PV yield model</p>
-            </div>
+            <Sun className="h-4 w-4 text-slate-400" />
+            <h3 className="text-sm font-semibold text-slate-900">Solar &amp; Roof Intelligence</h3>
           </div>
-          <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
-            <AlertCircle className="h-3 w-3 text-slate-400" />
-            Unavailable
-          </span>
+          <div className="flex items-center gap-1.5">
+            {auditId && getApiMode() === 'live' && (
+              <button
+                type="button"
+                onClick={() => void triggerEnrich()}
+                disabled={enriching}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+              >
+                {enriching ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" />
+                )}
+                Retry
+              </button>
+            )}
+            <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+              <AlertCircle className="h-3 w-3 text-slate-400" />
+              Unavailable
+            </span>
+          </div>
         </div>
         <div className="mt-4 rounded-lg border border-slate-200/80 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
           Satellite roof and solar irradiance metadata could not be retrieved for this property.
@@ -191,9 +269,9 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
     )
   }
 
-  const roof = metadata.roof
-  const solar = metadata.solar
-  const imagery = metadata.imagery
+  const roof = activeMetadata.roof
+  const solar = activeMetadata.solar
+  const imagery = activeMetadata.imagery
 
   const trueArea = roof?.true_roof_area_m2 ?? null
   const usableArea = roof?.usable_pv_area_m2 ?? null
@@ -209,7 +287,7 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
   const floors = roof?.floors_above_ground ?? null
   const nearestNeighbour = roof?.nearest_neighbour_m ?? null
   const segments = roof?.segments ?? []
-  const dataSources = metadata.data_sources ?? []
+  const dataSources = activeMetadata.data_sources ?? []
 
   // Resolve error margins from backend (with provenance-aware fallback for cached audits)
   const hasGoogleSolar = dataSources.includes('google_solar_api')
@@ -238,14 +316,9 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
     <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
-          <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-amber-200/80 bg-amber-50 text-amber-600">
-            <Sun className="h-4 w-4" />
-          </span>
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Solar &amp; Roof Intelligence</h3>
-            <p className="text-[11px] text-slate-500">3D LoD2 geometry, orthophoto &amp; PV yield</p>
-          </div>
+        <div className="flex items-center gap-2">
+          <Sun className="h-4 w-4 text-slate-400" />
+          <h3 className="text-sm font-semibold text-slate-900">Solar &amp; Roof Intelligence</h3>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -257,13 +330,28 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
           )}
           <span
             className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-              metadata.status === 'ready'
+              activeMetadata.status === 'ready'
                 ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/80'
                 : 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/80'
             }`}
           >
-            {metadata.status === 'ready' ? 'Modeled' : 'Partial'}
+            {activeMetadata.status === 'ready' ? 'Modeled' : 'Partial'}
           </span>
+          {auditId && getApiMode() === 'live' && (
+            <button
+              type="button"
+              onClick={() => void triggerEnrich()}
+              disabled={enriching}
+              title="Refresh 3D LoD2 roof & solar analysis"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-700 disabled:opacity-50"
+            >
+              {enriching ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3" />
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -568,9 +656,9 @@ export function SolarPropertyCard({ metadata, address }: SolarPropertyCardProps)
         </div>
       )}
 
-      {metadata.disclaimer && (
+      {activeMetadata.disclaimer && (
         <p className="mt-3 border-t border-slate-100 pt-2.5 text-[10px] leading-relaxed text-slate-400">
-          {metadata.disclaimer}
+          {activeMetadata.disclaimer}
         </p>
       )}
     </section>
