@@ -67,10 +67,11 @@ const WALLPAPER_STYLE = {
 
 function DeliveryTick({ status }: { status: UiChatMessage['delivery_status'] }) {
   if (status === 'sending') return <Clock className="w-3.5 h-3.5 text-slate-400" />
-  if (status === 'processing') return <Loader2 className="w-3.5 h-3.5 text-emerald-700 animate-spin" />
   if (status === 'failed') return <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
   if (status === 'sent') return <Check className="w-3.5 h-3.5 text-slate-500" />
-  if (status === 'delivered') return <CheckCheck className="w-3.5 h-3.5 text-slate-500" />
+  if (status === 'delivered' || status === 'processing') {
+    return <CheckCheck className="w-3.5 h-3.5 text-slate-500" />
+  }
   return <CheckCheck className="w-3.5 h-3.5 text-sky-500" />
 }
 
@@ -657,7 +658,10 @@ export function ChatThread({
                           key={qr.id}
                           type="button"
                           onClick={() =>
-                            onSendMessage({ threadId: thread.thread_id, text: qr.label })
+                            onSendMessage({
+                              threadId: thread.thread_id,
+                              text: qr.value || qr.label,
+                            })
                           }
                           className="rounded-full bg-white hover:bg-emerald-50 text-[#008069] border border-[#00a884]/40 shadow-2xs text-xs font-semibold px-3 py-1.5 transition-colors cursor-pointer"
                         >

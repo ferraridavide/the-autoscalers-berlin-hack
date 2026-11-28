@@ -39,6 +39,7 @@ export class LiveMessagingClient implements MessagingClient {
   private reconnectTimer: number | null = null
   private shouldReconnect = false
   private lastConn: { phone: string; token: string } | null = null
+  private outboxQueue: MessagingClientEvent[] = []
 
   constructor(apiBase = '') {
     this.apiBase = apiBase.replace(/\/$/, '')
@@ -68,6 +69,11 @@ export class LiveMessagingClient implements MessagingClient {
     this.ws = ws
 
     ws.onopen = () => {
+      // Flush any frames queued while reconnecting (e.g. during backend reload)
+      while (this.outboxQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
+        const queued = this.outboxQueue.shift()
+        if (queued) ws.send(JSON.stringify(queued))
+      }
       this.pingInterval = window.setInterval(() => {
         this.sendFrame({
           id: makeEventId(),
@@ -101,6 +107,7 @@ export class LiveMessagingClient implements MessagingClient {
 
   disconnect(): void {
     this.shouldReconnect = false
+    this.outboxQueue = []
     if (this.pingInterval !== null) {
       window.clearInterval(this.pingInterval)
       this.pingInterval = null
@@ -177,6 +184,11 @@ export class LiveMessagingClient implements MessagingClient {
   private sendFrame(frame: MessagingClientEvent): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(frame))
+      return
+    }
+    // Queue user messages so they are never silently dropped during a brief WS reconnect.
+    if (frame.type === 'message.send' || frame.type === 'message.read') {
+      this.outboxQueue.push(frame)
     }
   }
 }

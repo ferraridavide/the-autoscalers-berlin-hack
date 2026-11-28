@@ -110,6 +110,60 @@ class SiteCheckSessionAgent:
         meta = self._points_meta_by_id.get(point_id)
         return list(meta.quick_replies) if meta else []
 
+    def _followup_quick_replies(
+        self,
+        point: Point,
+        point_check: PointCheck,
+        point_items: list[ChecklistItem],
+    ) -> list[QuickReply]:
+        """Choose quick replies that actually answer the remaining missing field(s) on a follow-up turn."""
+        # If we're asking for a photo retake or missing photo only, offer a skip option rather than stale text pills.
+        if point_check.retake:
+            return [QuickReply(id=f"qr_skip_{point.point_id}", label="Skip for now", value="skip")]
+
+        # If a specific Radio/Checkbox item is still missing, generate options directly from that item.
+        missing_choice_items = [
+            meta
+            for meta in point_items
+            if meta.required
+            and meta.type in ("Radio", "Checkbox")
+            and meta.parts
+            and (
+                meta.id not in point_check.items
+                or point_check.items[meta.id].value in (None, "", [])
+            )
+        ]
+        if len(missing_choice_items) == 1:
+            target = missing_choice_items[0]
+            if target.id == "hp_solar_thermal":
+                return [
+                    QuickReply(
+                        id="qr_st_yes",
+                        label="Yes, solar thermal on roof",
+                        value="Yes, we have a solar thermal system on the roof.",
+                    ),
+                    QuickReply(
+                        id="qr_st_no",
+                        label="No solar thermal",
+                        value="No, we do not have a solar thermal system.",
+                    ),
+                ]
+            replies = [
+                QuickReply(
+                    id=f"qr_{target.id}_{idx}",
+                    label=part.text or part.title or part.id,
+                    value=part.text or part.title or part.id,
+                )
+                for idx, part in enumerate(target.parts[:4])
+            ]
+            if replies:
+                return replies
+
+        if any(m.lower().startswith("clear photo") for m in point_check.missing):
+            return [QuickReply(id=f"qr_skip_{point.point_id}", label="Skip photo for now", value="skip")]
+
+        return self._point_quick_replies(point.point_id)
+
     def _items_for_point(self, point: Point) -> list[ChecklistItem]:
         return [self._items_by_id[iid] for iid in point.item_ids if iid in self._items_by_id]
 
@@ -525,7 +579,7 @@ class SiteCheckSessionAgent:
                         audit,
                         reply_text,
                         point_id=current_pid,
-                        quick_replies=self._point_quick_replies(current_pid),
+                        quick_replies=self._followup_quick_replies(point, point_check, point_items),
                     )
                 ],
                 updated_points=updated_points,

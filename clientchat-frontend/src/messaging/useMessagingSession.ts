@@ -67,27 +67,52 @@ function savePersistedSession(session: PersistedSession | null): void {
   }
 }
 
-function mergeMessages(existing: UiChatMessage[], incoming: UiChatMessage[]): UiChatMessage[] {
-  const byId = new Map<string, UiChatMessage>()
+function mergeHistoryMessages(
+  existing: UiChatMessage[],
+  serverHistory: UiChatMessage[]
+): UiChatMessage[] {
+  // Server history is already in canonical DB `seq` order.
+  // Preserve that order and append any in-flight optimistic/live messages not yet in history.
+  const result: UiChatMessage[] = []
+  const seenIds = new Set<string>()
+  const seenClientIds = new Set<string>()
+
+  const existingById = new Map<string, UiChatMessage>()
+  for (const m of existing) existingById.set(m.message_id, m)
+
+  for (const msg of serverHistory) {
+    const prev = existingById.get(msg.message_id)
+    result.push(prev ? { ...prev, ...msg } : msg)
+    seenIds.add(msg.message_id)
+    if (msg.client_msg_id) seenClientIds.add(msg.client_msg_id)
+  }
+
   for (const msg of existing) {
-    byId.set(msg.message_id, msg)
+    if (seenIds.has(msg.message_id)) continue
+    if (msg.client_msg_id && seenClientIds.has(msg.client_msg_id)) continue
+    result.push(msg)
   }
-  for (const msg of incoming) {
-    // Reconcile optimistic message if client_msg_id matches
-    if (msg.client_msg_id) {
-      for (const [key, val] of byId.entries()) {
-        if (val.client_msg_id === msg.client_msg_id && key !== msg.message_id) {
-          byId.delete(key)
-          break
-        }
-      }
-    }
-    const prev = byId.get(msg.message_id)
-    byId.set(msg.message_id, prev ? { ...prev, ...msg } : msg)
-  }
-  return Array.from(byId.values()).sort(
-    (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+  return result
+}
+
+function appendOrUpdateLiveMessage(
+  existing: UiChatMessage[],
+  incoming: UiChatMessage
+): UiChatMessage[] {
+  // Update in-place if this message_id or client_msg_id is already present (e.g. STT transcript sync).
+  const idx = existing.findIndex(
+    (m) =>
+      m.message_id === incoming.message_id ||
+      (incoming.client_msg_id != null &&
+        (m.client_msg_id === incoming.client_msg_id || m.message_id === incoming.client_msg_id))
   )
+  if (idx >= 0) {
+    const next = [...existing]
+    next[idx] = { ...next[idx], ...incoming }
+    return next
+  }
+  // Never re-sort live arrivals by client-vs-server timestamps; append in real arrival order.
+  return [...existing, incoming]
 }
 
 function upsertThread(list: ThreadSummary[], thread: ThreadSummary): ThreadSummary[] {
@@ -128,6 +153,7 @@ export function useMessagingSession() {
   }, [])
 
   const clientRef = useRef<MessagingClient | null>(null)
+  const serverClockOffsetMsRef = useRef<number>(0)
   const activeThreadIdRef = useRef<string | null>(activeThreadId)
   activeThreadIdRef.current = activeThreadId
 
@@ -139,7 +165,7 @@ export function useMessagingSession() {
       const res = await client.getMessages(threadId)
       setMessagesByThread((prev) => ({
         ...prev,
-        [threadId]: mergeMessages(prev[threadId] ?? [], res.messages),
+        [threadId]: mergeHistoryMessages(prev[threadId] ?? [], res.messages),
       }))
       const lastMsg = res.messages[res.messages.length - 1]
       if (lastMsg && lastMsg.sender.role !== 'homeowner') {
@@ -160,7 +186,12 @@ export function useMessagingSession() {
     (event: MessagingServerEvent) => {
       switch (event.type) {
         case 'session.connected': {
+          const serverMs = Date.parse(event.payload.server_time)
+          if (Number.isFinite(serverMs)) {
+            serverClockOffsetMsRef.current = serverMs - Date.now()
+          }
           setConnectionStatus('connected')
+          setTypingByThread({})
           setErrorBanner(null)
           const sorted = [...event.payload.threads].sort((a, b) => {
             const aTime = Date.parse(a.last_message_at ?? a.deadline_at) || 0
@@ -200,7 +231,7 @@ export function useMessagingSession() {
             const list = prev[thread_id] ?? []
             const updated = list.map((m) =>
               m.client_msg_id === client_msg_id || m.message_id === client_msg_id
-                ? { ...m, message_id, delivery_status }
+                ? { ...m, message_id, delivery_status, created_at: event.ts || m.created_at }
                 : m
             )
             return { ...prev, [thread_id]: updated }
@@ -213,7 +244,7 @@ export function useMessagingSession() {
           const isActive = activeThreadIdRef.current === msg.thread_id
           setMessagesByThread((prev) => ({
             ...prev,
-            [msg.thread_id]: mergeMessages(prev[msg.thread_id] ?? [], [msg]),
+            [msg.thread_id]: appendOrUpdateLiveMessage(prev[msg.thread_id] ?? [], msg),
           }))
           setThreads((prev) => {
             const existing = prev.find((t) => t.thread_id === msg.thread_id)
@@ -417,7 +448,7 @@ export function useMessagingSession() {
 
       const thread = threads.find((t) => t.thread_id === opts.threadId)
       const clientMsgId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-      const now = new Date().toISOString()
+      const now = new Date(Date.now() + serverClockOffsetMsRef.current).toISOString()
 
       const optimisticAttachments: ChatAttachment[] = uploaded.map(({ media, caption, previewUrl }) => ({
         media_id: media.media_id,
@@ -447,7 +478,7 @@ export function useMessagingSession() {
 
       setMessagesByThread((prev) => ({
         ...prev,
-        [opts.threadId]: mergeMessages(prev[opts.threadId] ?? [], [optimisticMsg]),
+        [opts.threadId]: appendOrUpdateLiveMessage(prev[opts.threadId] ?? [], optimisticMsg),
       }))
 
       setThreads((prev) =>

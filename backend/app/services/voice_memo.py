@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import wave
@@ -16,6 +17,7 @@ from typing import Protocol
 from app.config import DEFAULT_GRADIUM_BASE_URL
 from app.models import (
     AttachmentRole,
+    ChatAttachment,
     SenderRole,
     TranscriptSegment,
     VoiceTranscription,
@@ -112,6 +114,38 @@ def normalize_audio_to_wav_bytes(input_path: Path) -> tuple[bytes, float | None]
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def _fix_streaming_wav_header(wav_bytes: bytes, *, lead_in_ms: int = 320) -> bytes:
+    """Patch streaming WAV placeholder sizes (0xFFFFFFFF) and prepend brief silence.
+
+    Adding ~320 ms of PCM silence prevents browser/OS/Bluetooth audio wake-up from
+    clipping the first syllable (e.g. "Thanks...") during autoplay.
+    """
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        return wav_bytes
+    fmt_idx = wav_bytes.find(b"fmt ", 12, min(len(wav_bytes), 256))
+    data_idx = wav_bytes.find(b"data", 12, min(len(wav_bytes), 256))
+    if data_idx < 0 or data_idx + 8 > len(wav_bytes):
+        return wav_bytes
+
+    silence = b""
+    if lead_in_ms > 0 and fmt_idx >= 0 and fmt_idx + 24 <= len(wav_bytes):
+        audio_format, num_channels, sample_rate, _byte_rate, block_align, _bits = struct.unpack_from(
+            "<HHIIHH", wav_bytes, fmt_idx + 8
+        )
+        # Only prepend zero-byte silence for uncompressed PCM (format 1)
+        if audio_format == 1 and sample_rate > 0 and block_align > 0:
+            pad_frames = int(sample_rate * (lead_in_ms / 1000.0))
+            silence = b"\x00" * (pad_frames * block_align)
+
+    header = bytearray(wav_bytes[: data_idx + 8])
+    pcm_data = wav_bytes[data_idx + 8 :]
+    total_data_len = len(silence) + len(pcm_data)
+    total_riff_len = (data_idx + 8 - 8) + total_data_len
+    struct.pack_into("<I", header, 4, total_riff_len)
+    struct.pack_into("<I", header, data_idx + 4, total_data_len)
+    return bytes(header) + silence + pcm_data
 
 
 def _probe_wav_duration(wav_path: Path) -> float | None:
@@ -248,6 +282,7 @@ class VoiceMemoProcessor:
         self._object_store = object_store
         self._provider = provider
         self._default_language = default_language
+        self._tts_cache: dict[str, bytes] = {}
 
     @property
     def provider(self) -> VoiceTranscriptionProvider | None:
@@ -309,6 +344,62 @@ class VoiceMemoProcessor:
             duration_seconds=record.duration_seconds,
         )
         return record, transcription
+
+    async def synthesize_agent_voice(
+        self,
+        text: str,
+        *,
+        audit_id: str | None = None,
+        thread_id: str | None = None,
+        voice_id: str | None = None,
+    ) -> ChatAttachment | None:
+        """Synthesize spoken WAV instruction via Gradium TTS, persist in object store + SQLite."""
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+        provider = self._provider
+        if provider is None or not hasattr(provider, "synthesize_speech"):
+            return None
+        # Skip gracefully in offline / unit-test environments when no Gradium API key is set.
+        if isinstance(provider, GradiumVoiceService) and not provider._api_key:
+            return None
+
+        cache_key = f"{voice_id or ''}::{cleaned}"
+        wav_bytes = self._tts_cache.get(cache_key)
+        if wav_bytes is None:
+            try:
+                wav_bytes = await provider.synthesize_speech(cleaned, voice_id=voice_id)
+            except Exception as exc:
+                logger.warning("Gradium agent TTS synthesis failed: %s", exc)
+                return None
+            if not wav_bytes or len(wav_bytes) <= 44:
+                return None
+            wav_bytes = _fix_streaming_wav_header(wav_bytes)
+            self._tts_cache[cache_key] = wav_bytes
+
+        stored = self._object_store.put_bytes(
+            wav_bytes,
+            mime_type="audio/wav",
+            original_filename="agent_instruction.wav",
+        )
+        record = self._store.save_media_record(
+            media_id=stored.media_id,
+            installation_id=audit_id,
+            thread_id=thread_id,
+            uploaded_by="agent",
+            kind=stored.kind,
+            role="agent_voice",
+            original_filename=stored.original_filename,
+            mime_type=stored.mime_type,
+            storage_key=stored.storage_key,
+            thumbnail_key=stored.thumbnail_key,
+            size_bytes=stored.size_bytes,
+            width=stored.width,
+            height=stored.height,
+            duration_seconds=stored.duration_seconds,
+            sha256=stored.sha256,
+        )
+        return record.to_chat_attachment(caption=cleaned, role="agent_voice")
 
     def register_audio_media(
         self,

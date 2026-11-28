@@ -172,11 +172,15 @@ export function VoiceMessageBubble({
     }, 100)
   }
 
-  const startRealAudio = async () => {
+  const startRealAudio = async (resetToStart = false) => {
     const audio = audioRef.current
     if (!audio) return
     claimAudioFocus(stopPlayback)
     audio.playbackRate = speed
+    if (resetToStart) {
+      audio.currentTime = 0
+      setCurrentTime(0)
+    }
     try {
       await audio.play()
       setIsPlaying(true)
@@ -226,14 +230,55 @@ export function VoiceMessageBubble({
     }
   }
 
-  // Handle auto-play for freshly arrived incoming voice instructions
+  // Handle auto-play for freshly arrived incoming voice instructions.
+  // Wait for audio to be buffered + brief settle so the first syllable is never clipped.
   useEffect(() => {
     if (!autoPlay || isOwn || autoPlayAttemptedRef.current) return
-    autoPlayAttemptedRef.current = true
+
+    let cancelled = false
+    let settleTimer: number | null = null
+
     if (isMockTts) {
-      startMockSpeech()
+      autoPlayAttemptedRef.current = true
+      settleTimer = window.setTimeout(() => {
+        if (!cancelled) startMockSpeech()
+      }, 150)
+      return () => {
+        cancelled = true
+        if (settleTimer !== null) window.clearTimeout(settleTimer)
+        stopPlayback()
+      }
+    }
+
+    const audio = audioRef.current
+    if (!audio) return
+
+    const triggerBufferedPlay = () => {
+      if (cancelled || autoPlayAttemptedRef.current) return
+      autoPlayAttemptedRef.current = true
+      settleTimer = window.setTimeout(() => {
+        if (!cancelled) void startRealAudio(true)
+      }, 120)
+    }
+
+    if (audio.readyState >= 3) {
+      triggerBufferedPlay()
     } else {
-      void startRealAudio()
+      audio.addEventListener('canplaythrough', triggerBufferedPlay, { once: true })
+      audio.addEventListener('canplay', triggerBufferedPlay, { once: true })
+      audio.load()
+    }
+
+    return () => {
+      cancelled = true
+      if (settleTimer !== null) window.clearTimeout(settleTimer)
+      audio.removeEventListener('canplaythrough', triggerBufferedPlay)
+      audio.removeEventListener('canplay', triggerBufferedPlay)
+      if (!audio.paused) {
+        audio.pause()
+        audio.currentTime = 0
+      }
+      releaseAudioFocus(stopPlayback)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoPlay, isOwn, isMockTts])
@@ -264,7 +309,7 @@ export function VoiceMessageBubble({
         <audio
           ref={audioRef}
           src={resolvedUrl}
-          preload="metadata"
+          preload={isOwn ? 'metadata' : 'auto'}
           onLoadedMetadata={(e) => {
             const el = e.currentTarget
             setIsLoading(false)

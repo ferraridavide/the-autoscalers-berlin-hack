@@ -353,6 +353,7 @@ class AgentOrchestrator:
             outbound_messages: list[ChatMessage] = []
             try:
                 result = await self._agent.start_session(audit)
+                result = await self._enrich_outbound_with_voice(audit, result)
                 audit, outbound_messages = self._apply_agent_result(
                     audit,
                     result,
@@ -628,6 +629,7 @@ class AgentOrchestrator:
                 result = await self._agent.handle_homeowner_message(
                     audit, homeowner_msg, media_paths
                 )
+                result = await self._enrich_outbound_with_voice(audit, result)
                 prev_status = audit.status
                 audit, outbound_messages = self._apply_agent_result(audit, result)
 
@@ -793,6 +795,7 @@ class AgentOrchestrator:
                 online_phones=self._hub.online_phones(),
             )
             result = await self._agent.handle_request_more(audit, req.point_ids, req.note)
+            result = await self._enrich_outbound_with_voice(audit, result)
             audit, outbound_messages = self._apply_agent_result(
                 audit, result, default_status="more_requested"
             )
@@ -871,6 +874,30 @@ class AgentOrchestrator:
             audit_id=audit.audit_id,
         )
         return audit
+
+    async def _enrich_outbound_with_voice(
+        self,
+        audit: AuditDetail,
+        result: AgentResult,
+    ) -> AgentResult:
+        """Attach Gradium TTS voice instruction audio to outbound agent messages."""
+        if self._voice_processor is None or not result.outbound_messages:
+            return result
+        enriched: list[ChatMessage] = []
+        for msg in result.outbound_messages:
+            has_audio = any(a.kind == "audio" for a in msg.attachments)
+            if msg.sender.role == "agent" and msg.text and not has_audio:
+                voice_att = await self._voice_processor.synthesize_agent_voice(
+                    msg.text,
+                    audit_id=audit.audit_id,
+                    thread_id=audit.thread_id,
+                )
+                if voice_att is not None:
+                    msg = msg.model_copy(
+                        update={"attachments": [voice_att, *msg.attachments]}
+                    )
+            enriched.append(msg)
+        return result.model_copy(update={"outbound_messages": enriched})
 
     def _apply_agent_result(
         self,
