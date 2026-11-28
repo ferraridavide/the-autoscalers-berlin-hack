@@ -441,6 +441,59 @@ async def submit_decision(
     return updated
 
 
+@router.post("/api/v1/audits/{audit_id}/decision/revert", response_model=AuditDetail)
+async def revert_decision(
+    audit_id: str,
+    container: AppContainer = Depends(get_container),
+) -> AuditDetail:
+    """Revert an approved audit back to submitted or in_progress and clear the decision."""
+    audit = container.store.get_installation(
+        audit_id, online_phones=container.hub.online_phones()
+    )
+    if audit is None:
+        raise HTTPException(status_code=404, detail=f"Audit not found: {audit_id}")
+
+    is_complete = (
+        audit.checklist.total_points > 0
+        and audit.checklist.completed_points >= audit.checklist.total_points
+    )
+    restored_status: AuditStatus = "submitted" if is_complete else "in_progress"
+    next_agent = audit.session.agent.model_copy(
+        update={
+            "state": "completed" if is_complete else "awaiting_homeowner",
+            "status_detail": "Approval reverted by planner.",
+        }
+    )
+    updated = container.store.save_installation_state(
+        audit_id=audit_id,
+        status=restored_status,
+        agent_state=next_agent,
+        decision=None,
+        online_phones=container.hub.online_phones(),
+    )
+
+    await container.hub.broadcast_platform(
+        "audit.state_changed",
+        {"state": updated.session.model_dump(mode="json")},
+        audit_id=audit_id,
+    )
+    thread = to_thread_summary(
+        updated, installer_company=container.store.get_installer_name(audit_id)
+    )
+    await container.hub.send_to_phone(
+        updated.homeowner_phone,
+        "thread.updated",
+        WsThreadUpdatedPayload(
+            thread_id=updated.thread_id,
+            status=thread.status,
+            completed_points=updated.checklist.completed_points,
+            total_points=updated.checklist.total_points,
+            deadline_at=updated.deadline_at,
+        ),
+    )
+    return updated
+
+
 @router.websocket("/ws/platform")
 async def platform_websocket(
     websocket: WebSocket,

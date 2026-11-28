@@ -550,5 +550,6 @@ export interface PlatformClient {
   sendMessage(auditId: string, req: SendInstallerMessageRequest): Promise<ChatMessage>
   nudgeHomeowner(auditId: string, req: NudgeRequest): Promise<{ ok: true }>
   submitDecision(auditId: string, req: DecisionRequest): Promise<AuditDetail>
+  revertDecision(auditId: string): Promise<AuditDetail>
   subscribe(handler: PlatformEventHandler, auditId?: string): () => void
 }

@@ -129,6 +129,13 @@ export class LivePlatformClient implements PlatformClient {
     })
   }
 
+  async revertDecision(auditId: string): Promise<AuditDetail> {
+    return this.request<AuditDetail>(
+      `/api/v1/audits/${encodeURIComponent(auditId)}/decision/revert`,
+      { method: 'POST' }
+    )
+  }
+
   subscribe(handler: PlatformEventHandler, auditId?: string): () => void {
     const wsBase = resolveWsBaseUrl(this.apiBase)
     const qs = auditId ? `?audit_id=${encodeURIComponent(auditId)}` : ''

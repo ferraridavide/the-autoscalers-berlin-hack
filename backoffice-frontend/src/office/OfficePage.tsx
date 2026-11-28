@@ -120,7 +120,14 @@ export function OfficePage() {
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
+
+  useEffect(() => {
+    if (!toastMsg) return
+    const timer = window.setTimeout(() => setToastMsg(null), 3500)
+    return () => window.clearTimeout(timer)
+  }, [toastMsg])
 
   const loadAudits = useCallback(async () => {
     setLoadingList(true)
@@ -237,6 +244,12 @@ export function OfficePage() {
         choice,
       })
       setSelectedAudit(updated)
+      const choiceLabels: Record<DecisionRequest['choice'], string> = {
+        approve: 'Approved',
+        call: 'Call requested',
+        visit: 'Site visit requested',
+      }
+      setToastMsg(`Decision saved: ${choiceLabels[choice]}`)
       await loadAudits()
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to submit decision')
@@ -259,9 +272,26 @@ export function OfficePage() {
         note: 'Please provide the missing or clearer details requested.',
       })
       setSelectedAudit(updated)
+      setToastMsg('Requested more information from homeowner')
       await loadAudits()
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to request more information')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function handleRevertApprove() {
+    if (!selectedAudit) return
+    setActionBusy(true)
+    setErrorMsg(null)
+    try {
+      const updated = await client.revertDecision(selectedAudit.audit_id)
+      setSelectedAudit(updated)
+      setToastMsg('Approval reverted')
+      await loadAudits()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to revert approval')
     } finally {
       setActionBusy(false)
     }
@@ -398,134 +428,148 @@ export function OfficePage() {
         </aside>
 
         {/* Main Content */}
-        <main className="flex-1 overflow-y-auto p-6">
+        <main className="flex-1 overflow-y-auto">
           {errorMsg && (
-            <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+            <div className="mx-6 mt-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
               {errorMsg}
             </div>
           )}
 
           {!selectedAuditId ? (
-            <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
-              <ClipboardList className="mb-3 h-10 w-10 text-slate-300" />
-              <p className="text-sm font-medium text-slate-600">select an visit to view data</p>
+            <div className="h-full p-6">
+              <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
+                <ClipboardList className="mb-3 h-10 w-10 text-slate-300" />
+                <p className="text-sm font-medium text-slate-600">select an visit to view data</p>
+              </div>
             </div>
           ) : loadingDetail && !selectedAudit ? (
-            <div className="flex h-full min-h-[320px] items-center justify-center text-sm text-slate-500">
+            <div className="flex h-full min-h-[320px] items-center justify-center p-6 text-sm text-slate-500">
               Loading visit data...
             </div>
           ) : selectedAudit ? (
-            <div className="mx-auto max-w-6xl space-y-6">
-              {/* Visit Overview & Decision */}
-              <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-                <div className="space-y-2 rounded-2xl border border-slate-200 bg-white p-5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                      Site Visit
-                    </span>
-                    {(() => {
-                      const displayStatus = resolveAuditDisplayStatus(
-                        selectedAudit.status,
-                        selectedAudit.is_overdue
-                      )
-                      return (
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase ${displayStatus.badgeClass}`}
-                        >
-                          {displayStatus.label}
-                        </span>
-                      )
-                    })()}
-                  </div>
-                  <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
-                  <p className="text-sm text-slate-600">
-                    {selectedAudit.homeowner_name || 'Homeowner'} · {selectedAudit.homeowner_phone}
-                  </p>
-                  <p className="text-xs text-slate-500">
-                    {selectedAudit.checklist.completed_points}/{selectedAudit.checklist.total_points} checklist
-                    points complete
-                  </p>
-                  {selectedAudit.installer_note && (
-                    <p className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">
-                      Note: {selectedAudit.installer_note}
-                    </p>
-                  )}
-                </div>
-
-                <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-2">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <AlertTriangle
-                        className={`h-5 w-5 ${
-                          selectedAudit.mismatch.score >= 3 ? 'text-rose-600' : 'text-amber-500'
-                        }`}
-                      />
-                      <span className="font-semibold text-slate-900">
-                        Mismatch Score: {selectedAudit.mismatch.score.toFixed(1)}
+            <>
+              {/* Sticky Site Visit Header */}
+              <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 px-6 py-3.5 backdrop-blur">
+                <div className="mx-auto max-w-6xl space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        Site Visit
                       </span>
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold uppercase text-slate-700">
-                        Suggested: {selectedAudit.mismatch.suggestion}
+                      <span className="text-xs text-slate-400">·</span>
+                      <span className="text-xs font-medium text-slate-500">
+                        {selectedAudit.checklist.completed_points}/{selectedAudit.checklist.total_points} checklist
+                        points complete
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleDecision('approve')}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Approve
-                      </button>
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleDecision('call')}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
-                      >
-                        <PhoneCall className="h-3.5 w-3.5" /> Call
-                      </button>
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleDecision('visit')}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                      >
-                        <Car className="h-3.5 w-3.5" /> Visit Needed
-                      </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedAudit.mismatch.score < 1.5 ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle
+                          className={`h-4 w-4 ${
+                            selectedAudit.mismatch.score >= 3 ? 'text-rose-600' : 'text-amber-500'
+                          }`}
+                        />
+                      )}
+                      <span className="text-xs font-semibold text-slate-900">
+                        Mismatch Score: {selectedAudit.mismatch.score.toFixed(1)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
+                      <p className="text-sm text-slate-600">
+                        {selectedAudit.homeowner_name || 'Homeowner'} · {selectedAudit.homeowner_phone}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-start gap-2">
+                      <div className="flex flex-col items-center gap-0.5">
+                        {selectedAudit.status === 'approved' ? (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleRevertApprove()}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" /> Revert Approve
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleDecision('approve')}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                          </button>
+                        )}
+                        {selectedAudit.status !== 'approved' &&
+                          selectedAudit.mismatch.suggestion === 'approve' && (
+                            <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                          )}
+                      </div>
+                      <div className="flex flex-col items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleDecision('call')}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                        >
+                          <PhoneCall className="h-3.5 w-3.5" /> Call Client
+                        </button>
+                        {selectedAudit.mismatch.suggestion === 'call' && (
+                          <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                        )}
+                      </div>
+                      <div className="flex flex-col items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleDecision('visit')}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                        >
+                          <Car className="h-3.5 w-3.5" /> Request Visit
+                        </button>
+                        {selectedAudit.mismatch.suggestion === 'visit' && (
+                          <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                        )}
+                      </div>
                       <button
                         type="button"
                         disabled={actionBusy}
                         onClick={() => void handleRequestMore()}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                       >
-                        <RotateCcw className="h-3.5 w-3.5" /> Request More
+                        <RotateCcw className="h-3.5 w-3.5" /> Request More Info
                       </button>
                     </div>
                   </div>
 
-                  {selectedAudit.mismatch.reasons.length > 0 ? (
-                    <ul className="space-y-1 text-xs text-slate-700">
+                  {selectedAudit.mismatch.reasons.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
                       {selectedAudit.mismatch.reasons.map((r, idx) => (
-                        <li key={idx} className="flex items-center justify-between gap-4">
+                        <span key={idx} className="inline-flex items-center gap-1.5">
                           <span>• {r.text}</span>
                           <span className="font-mono text-rose-700">+{r.weight.toFixed(1)}</span>
-                        </li>
+                        </span>
                       ))}
-                    </ul>
-                  ) : (
-                    <p className="text-xs text-slate-500">No mismatch reasons recorded.</p>
-                  )}
-
-                  {selectedAudit.decision && (
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                      Decision: <strong className="uppercase">{selectedAudit.decision.choice}</strong> by{' '}
-                      {selectedAudit.decision.by}
-                      {selectedAudit.decision.note ? ` — ${selectedAudit.decision.note}` : ''}
                     </div>
                   )}
+
+                  {selectedAudit.installer_note && (
+                    <p className="rounded-lg bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700">
+                      Note: {selectedAudit.installer_note}
+                    </p>
+                  )}
                 </div>
-              </section>
+              </header>
+
+              <div className="mx-auto max-w-6xl space-y-6 p-6">
 
               {/* Flags */}
               <section className="space-y-2.5">
@@ -851,7 +895,8 @@ export function OfficePage() {
                   View JSON
                 </button>
               </div>
-            </div>
+              </div>
+            </>
           ) : null}
         </main>
       </div>
@@ -874,6 +919,16 @@ export function OfficePage() {
           </Link>
         </div>
       </footer>
+
+      {toastMsg && (
+        <div
+          role="status"
+          className="fixed right-6 bottom-14 z-50 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 shadow-lg"
+        >
+          <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+          <span>{toastMsg}</span>
+        </div>
+      )}
 
       {jsonModalOpen && selectedAudit && (
         <JsonModal audit={selectedAudit} onClose={() => setJsonModalOpen(false)} />

@@ -427,6 +427,33 @@ export class MockPlatformClient implements PlatformClient {
     return updated
   }
 
+  async revertDecision(auditId: string): Promise<AuditDetail> {
+    const now = new Date().toISOString()
+    mockStore.mutate((draft) => {
+      const a = draft.audits[auditId]
+      if (!a) throw new Error(`Audit not found: ${auditId}`)
+      const isComplete =
+        a.checklist.total_points > 0 && a.checklist.completed_points >= a.checklist.total_points
+      const restoredStatus = isComplete ? 'submitted' : 'in_progress'
+      a.status = restoredStatus
+      a.session.status = restoredStatus
+      a.session.agent.state = isComplete ? 'completed' : 'awaiting_homeowner'
+      a.session.agent.status_detail = 'Approval reverted by planner.'
+      a.decision = null
+      a.session.version += 1
+      a.updated_at = now
+      a.session.updated_at = now
+    })
+    const updated = await this.getAudit(auditId)
+    mockStore.emitPlatformEvent({
+      id: makeEventId(),
+      type: 'audit.state_changed',
+      ts: now,
+      payload: { state: updated.session },
+    })
+    return updated
+  }
+
   subscribe(handler: PlatformEventHandler, auditId?: string): () => void {
     return mockStore.onPlatformEvent((rawEvent) => {
       const event = rawEvent as PlatformServerEvent
