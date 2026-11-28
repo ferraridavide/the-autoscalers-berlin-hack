@@ -8,8 +8,9 @@ A voice-first **Remote Site Check** copilot for solar, battery, and heat pump in
 ## Repository Layout
 
 ```text
-backend/        FastAPI service (Python 3.12), frozen contracts in app/models.py
-frontend/       Vite + React + TypeScript + Tailwind (/home/:token, /office, /office/eval)
+backend/              FastAPI service (Python 3.12), frozen contracts in app/models.py
+backoffice-frontend/  Vite + React + TypeScript + Tailwind (/office, /office/eval, /home/:token)
+clientchat-frontend/  Vite + React + TypeScript + Tailwind (homeowner chat at /, /messaging, /chat)
 fixtures/       Hand-written JSON fixtures validated against backend/app/models.py
 eval/           Ground-truth labels, point cases, simulated homeowner runner, results
 data/           (git-ignored) Reonic dataset: checklist JSON, transcripts, 48 photos
@@ -34,20 +35,31 @@ cd backend
 uv run pytest -q
 ```
 
-### 3. Frontend (Vite + React + Tailwind)
+### 3. Frontends (Vite + React + Tailwind)
+
+**Back office (`backoffice-frontend`, port 5173):**
 ```bash
-cd frontend
+cd backoffice-frontend
 npm install
 npm run dev
 ```
 Open:
-- Homeowner app: `http://localhost:5173/home/demo-token-becker`
 - Back office: `http://localhost:5173/office`
 - Eval dashboard: `http://localhost:5173/office/eval`
+- Homeowner check: `http://localhost:5173/home/demo-token-becker`
+
+**Homeowner chat (`clientchat-frontend`, port 5174):**
+```bash
+cd clientchat-frontend
+npm install
+npm run dev
+```
+Open:
+- Homeowner chat: `http://localhost:5174/` (also `/messaging` and `/chat`)
 
 ### 4. HTTPS Tunnel (required for phone microphone)
 ```bash
-cloudflared tunnel --url http://localhost:5173
+cloudflared tunnel --url http://localhost:5174   # homeowner chat (or :5173 for backoffice)
 ```
 
 ## Partner APIs Used
