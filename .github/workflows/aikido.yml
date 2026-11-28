@@ -11,9 +11,9 @@ jobs:
     steps:
       # Step 1: Set up Node.js
       - name: Set up Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       # Step 2: Install dependencies
       - name: Install Aikido CI API Client
