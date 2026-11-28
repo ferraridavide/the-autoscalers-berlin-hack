@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertCircle,
+  AlertTriangle,
   Camera,
   Car,
   CheckCircle2,
@@ -10,7 +11,6 @@ import {
   ClipboardList,
   Code2,
   ExternalLink,
-  Flag as FlagIcon,
   Mic,
   MinusCircle,
   PhoneCall,
@@ -33,9 +33,20 @@ import type {
 import { JsonModal } from './JsonModal'
 import { formatObservationLabel } from './observationLabels'
 
-type SidebarTab = 'in_progress' | 'done'
+type SidebarGroupKey = 'overdue' | AuditStatus
 
 const DONE_STATUSES = new Set<AuditStatus>(['approved', 'call', 'visit'])
+
+const SIDEBAR_GROUPS: Array<{ key: SidebarGroupKey; label: string }> = [
+  { key: 'overdue', label: 'Overdue' },
+  { key: 'submitted', label: 'Submitted' },
+  { key: 'more_requested', label: 'More Requested' },
+  { key: 'in_progress', label: 'In Progress' },
+  { key: 'pending_contact', label: 'Pending Contact' },
+  { key: 'call', label: 'Call' },
+  { key: 'visit', label: 'Require Visit' },
+  { key: 'approved', label: 'Approved' },
+]
 
 const AUDIT_STATUS_BADGE: Record<AuditStatus, string> = {
   pending_contact: 'bg-slate-100 text-slate-700',
@@ -65,6 +76,7 @@ const ITEM_STATUS_DOT: Record<ItemStatus, string> = {
 
 function formatStatusLabel(status: string): string {
   if (status === 'needs_more') return 'requires data'
+  if (status === 'visit') return 'require visit'
   return status.replace(/_/g, ' ')
 }
 
@@ -152,9 +164,15 @@ export function OfficePage() {
 
   const [audits, setAudits] = useState<AuditSummary[]>([])
   const [loadingList, setLoadingList] = useState(true)
-  const [openGroups, setOpenGroups] = useState<Record<SidebarTab, boolean>>({
+  const [openGroups, setOpenGroups] = useState<Record<SidebarGroupKey, boolean>>({
+    overdue: true,
+    submitted: true,
+    more_requested: true,
     in_progress: true,
-    done: true,
+    pending_contact: true,
+    call: true,
+    visit: true,
+    approved: true,
   })
   const [search, setSearch] = useState('')
 
@@ -165,6 +183,11 @@ export function OfficePage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [jsonModalOpen, setJsonModalOpen] = useState(false)
+  const [openPoints, setOpenPoints] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    setOpenPoints({})
+  }, [selectedAuditId])
 
   useEffect(() => {
     if (!toastMsg) return
@@ -224,8 +247,16 @@ export function OfficePage() {
 
   const groupedAudits = useMemo(() => {
     const q = search.trim().toLowerCase()
-    const inProgress: AuditSummary[] = []
-    const done: AuditSummary[] = []
+    const buckets: Record<SidebarGroupKey, AuditSummary[]> = {
+      overdue: [],
+      submitted: [],
+      more_requested: [],
+      in_progress: [],
+      pending_contact: [],
+      call: [],
+      visit: [],
+      approved: [],
+    }
 
     for (const a of audits) {
       if (q) {
@@ -235,14 +266,16 @@ export function OfficePage() {
           a.homeowner_phone.toLowerCase().includes(q)
         if (!matches) continue
       }
-      if (DONE_STATUSES.has(a.status)) done.push(a)
-      else inProgress.push(a)
+      const key: SidebarGroupKey =
+        a.is_overdue && !DONE_STATUSES.has(a.status) ? 'overdue' : a.status
+      buckets[key].push(a)
     }
 
-    return [
-      { key: 'in_progress' as const, label: 'In Progress', items: inProgress },
-      { key: 'done' as const, label: 'Done', items: done },
-    ]
+    return SIDEBAR_GROUPS.map((g) => ({
+      key: g.key,
+      label: g.label,
+      items: buckets[g.key],
+    })).filter((g) => g.items.length > 0)
   }, [audits, search])
 
   const orderedPoints = useMemo<PointCheck[]>(() => {
@@ -290,7 +323,7 @@ export function OfficePage() {
       const choiceLabels: Record<DecisionRequest['choice'], string> = {
         approve: 'Approved',
         call: 'Call requested',
-        visit: 'Site visit requested',
+        visit: 'Require visit',
       }
       setToastMsg(`Decision saved: ${choiceLabels[choice]}`)
       await loadAudits()
@@ -324,24 +357,24 @@ export function OfficePage() {
     }
   }
 
-  async function handleRevertApprove() {
+  async function handleRevertDecision(toastText: string) {
     if (!selectedAudit) return
     setActionBusy(true)
     setErrorMsg(null)
     try {
       const updated = await client.revertDecision(selectedAudit.audit_id)
       setSelectedAudit(updated)
-      setToastMsg('Approval reverted')
+      setToastMsg(toastText)
       await loadAudits()
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to revert approval')
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to revert decision')
     } finally {
       setActionBusy(false)
     }
   }
 
   return (
-    <div className="flex h-screen flex-col bg-slate-50 text-slate-900">
+    <div className="flex h-screen select-none flex-col bg-slate-50 text-slate-900">
       {/* Header */}
       <header className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
         <div className="flex items-center gap-3">
@@ -380,6 +413,8 @@ export function OfficePage() {
           <div className="flex-1 overflow-y-auto">
             {loadingList && audits.length === 0 ? (
               <p className="p-4 text-xs text-slate-500">Loading visits...</p>
+            ) : groupedAudits.length === 0 ? (
+              <p className="p-4 text-xs text-slate-400">No visits</p>
             ) : (
               groupedAudits.map((group) => {
                 const isOpen = openGroups[group.key]
@@ -413,6 +448,11 @@ export function OfficePage() {
                               audit.flags_summary.high +
                               audit.flags_summary.medium +
                               audit.flags_summary.low
+                            const effectiveTotal = Math.max(
+                              0,
+                              audit.checklist_summary.total_points -
+                                audit.checklist_summary.skipped_points
+                            )
                             return (
                               <button
                                 key={audit.audit_id}
@@ -437,15 +477,12 @@ export function OfficePage() {
                                       {flagCount} warnings
                                     </span>
                                   )}
-                                  {audit.mismatch.score >= 1.5 && (
-                                    <AlertCircle
-                                      className="h-3.5 w-3.5 shrink-0 text-rose-600"
-                                      aria-label="Requires attention"
-                                    />
-                                  )}
+                                  <span className="shrink-0 text-[11px] text-slate-600">
+                                    {audit.checklist_summary.completed_points}/{effectiveTotal} done
+                                  </span>
                                   <ChecklistProgressRing
                                     completed={audit.checklist_summary.completed_points}
-                                    total={audit.checklist_summary.total_points}
+                                    total={effectiveTotal}
                                   />
                                 </div>
                               </button>
@@ -488,7 +525,9 @@ export function OfficePage() {
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <div className="flex flex-wrap items-center gap-2.5">
-                        <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
+                        <h2 className="select-text text-lg font-bold text-slate-900">
+                          {selectedAudit.address}
+                        </h2>
                         {(() => {
                           const displayStatus = resolveAuditDisplayStatus(
                             selectedAudit.status,
@@ -510,7 +549,8 @@ export function OfficePage() {
                         )}
                       </div>
                       <p className="text-sm text-slate-600">
-                        {selectedAudit.homeowner_name || 'Homeowner'} · {selectedAudit.homeowner_phone}
+                        {selectedAudit.homeowner_name || 'Homeowner'} ·{' '}
+                        <span className="select-text">{selectedAudit.homeowner_phone}</span>
                       </p>
                     </div>
 
@@ -520,7 +560,7 @@ export function OfficePage() {
                           <button
                             type="button"
                             disabled={actionBusy}
-                            onClick={() => void handleRevertApprove()}
+                            onClick={() => void handleRevertDecision('Approval reverted')}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
                           >
                             <RotateCcw className="h-3.5 w-3.5" /> Revert Approve
@@ -537,52 +577,68 @@ export function OfficePage() {
                         )}
                         {selectedAudit.status !== 'approved' &&
                           selectedAudit.mismatch.suggestion === 'approve' &&
-                          selectedAudit.checklist.total_points > 0 &&
-                          selectedAudit.checklist.completed_points >=
-                            selectedAudit.checklist.total_points && (
+                          orderedPoints.some((p) => p.verdict !== 'skipped') &&
+                          orderedPoints.every(
+                            (p) => p.verdict === 'complete' || p.verdict === 'skipped'
+                          ) && (
                             <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                           )}
                       </div>
                       <div className="flex flex-col items-center gap-0.5">
                         <button
                           type="button"
-                          disabled={actionBusy}
+                          disabled={actionBusy || selectedAudit.status === 'approved'}
                           onClick={() => void handleDecision('call')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <PhoneCall className="h-3.5 w-3.5" /> Call Client
                         </button>
-                        {selectedAudit.mismatch.suggestion === 'call' && (
-                          <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                        {selectedAudit.status !== 'approved' &&
+                          selectedAudit.mismatch.suggestion === 'call' && (
+                            <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                          )}
+                      </div>
+                      <div className="flex flex-col items-center gap-0.5">
+                        {selectedAudit.status === 'visit' ? (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleRevertDecision('Require visit cancelled')}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" /> Cancel Require Visit
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={actionBusy || selectedAudit.status === 'approved'}
+                            onClick={() => void handleDecision('visit')}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Car className="h-3.5 w-3.5" /> Require Visit
+                          </button>
                         )}
+                        {selectedAudit.status !== 'approved' &&
+                          selectedAudit.status !== 'visit' &&
+                          selectedAudit.mismatch.suggestion === 'visit' && (
+                            <span className="text-[10px] font-medium text-slate-500">Suggested</span>
+                          )}
                       </div>
                       <div className="flex flex-col items-center gap-0.5">
                         <button
                           type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleDecision('visit')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                        >
-                          <Car className="h-3.5 w-3.5" /> Request Visit
-                        </button>
-                        {selectedAudit.mismatch.suggestion === 'visit' && (
-                          <span className="text-[10px] font-medium text-slate-500">Suggested</span>
-                        )}
-                      </div>
-                      <div className="flex flex-col items-center gap-0.5">
-                        <button
-                          type="button"
-                          disabled={actionBusy}
+                          disabled={actionBusy || selectedAudit.status === 'approved'}
                           onClick={() => void handleRequestMore()}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <RotateCcw className="h-3.5 w-3.5" /> Request More Info
                         </button>
                         {selectedAudit.status !== 'approved' &&
                           (orderedPoints.some((p) => p.verdict === 'needs_more') ||
-                            selectedAudit.checklist.total_points === 0 ||
-                            selectedAudit.checklist.completed_points <
-                              selectedAudit.checklist.total_points) && (
+                            !orderedPoints.some((p) => p.verdict !== 'skipped') ||
+                            orderedPoints.some(
+                              (p) => p.verdict !== 'complete' && p.verdict !== 'skipped'
+                            )) && (
                             <span className="text-[10px] font-medium text-slate-500">Suggested</span>
                           )}
                       </div>
@@ -614,10 +670,10 @@ export function OfficePage() {
               <div className="flex-1 overflow-y-auto">
                 <div className="mx-auto max-w-6xl space-y-6 p-6">
 
-              {/* Flags */}
+              {/* Warnings */}
               <section className="space-y-2.5">
                 <div className="flex items-center gap-2">
-                  <FlagIcon className="h-4 w-4 text-slate-500" />
+                  <AlertTriangle className="h-4 w-4 text-slate-500" />
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
                     Warnings ({selectedAudit.flags.length})
                   </h3>
@@ -675,13 +731,31 @@ export function OfficePage() {
                 )}
               </section>
 
-              {/* Checklist Items */}
+              {/* Checklist */}
               <section className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <ClipboardList className="h-4 w-4 text-slate-500" />
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Checklist Items ({orderedPoints.length})
-                  </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ClipboardList className="h-4 w-4 text-slate-500" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Checklist ({orderedPoints.length})
+                    </h3>
+                  </div>
+                  {orderedPoints.length > 0 && (() => {
+                    const allOpen = orderedPoints.every((p) => openPoints[p.point_id])
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next: Record<string, boolean> = {}
+                          for (const p of orderedPoints) next[p.point_id] = !allOpen
+                          setOpenPoints(next)
+                        }}
+                        className="text-xs font-medium text-slate-600 hover:text-slate-900"
+                      >
+                        {allOpen ? 'Fold all' : 'Unfold all'}
+                      </button>
+                    )
+                  })()}
                 </div>
 
                 {orderedPoints.length === 0 ? (
@@ -692,14 +766,28 @@ export function OfficePage() {
                   <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white">
                     {orderedPoints.map((point) => {
                       const items = Object.values(point.items)
+                      const isPointOpen = Boolean(openPoints[point.point_id])
                       return (
-                        <details
-                          key={point.point_id}
-                          className="group/point bg-white"
-                        >
-                          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 bg-slate-50/70 px-4 py-2.5 hover:bg-slate-100/70 group-open/point:border-b group-open/point:border-slate-100">
+                        <div key={point.point_id} className="bg-white">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenPoints((prev) => ({
+                                ...prev,
+                                [point.point_id]: !prev[point.point_id],
+                              }))
+                            }
+                            aria-expanded={isPointOpen}
+                            className={`flex w-full flex-wrap items-center justify-between gap-2 bg-slate-50/70 px-4 py-2.5 text-left hover:bg-slate-100/70 ${
+                              isPointOpen ? 'border-b border-slate-100' : ''
+                            }`}
+                          >
                             <div className="flex items-center gap-2">
-                              <ChevronRight className="h-4 w-4 text-slate-400 transition-transform group-open/point:rotate-90" />
+                              <ChevronRight
+                                className={`h-4 w-4 text-slate-400 transition-transform ${
+                                  isPointOpen ? 'rotate-90' : ''
+                                }`}
+                              />
                               <span className="text-sm font-bold text-slate-900">
                                 {point.title || point.point_id}
                               </span>
@@ -717,7 +805,10 @@ export function OfficePage() {
                                 <AlertCircle className="h-3.5 w-3.5" />
                               )}
                             </span>
-                          </summary>
+                          </button>
+
+                          {isPointOpen && (
+                            <>
 
                           {point.conflicts.length > 0 && (
                             <div className="border-b border-rose-100 bg-rose-50 px-4 py-2 text-xs text-rose-800">
@@ -897,7 +988,9 @@ export function OfficePage() {
                               })
                             })()}
                           </div>
-                        </details>
+                            </>
+                          )}
+                        </div>
                       )
                     })}
                   </div>
