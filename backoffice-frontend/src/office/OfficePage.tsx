@@ -27,6 +27,7 @@ import type {
   ItemStatus,
   PhotoCheck,
   PointCheck,
+  PointVerdict,
 } from '../api/contracts'
 import { JsonModal } from './JsonModal'
 
@@ -44,13 +45,20 @@ const AUDIT_STATUS_BADGE: Record<AuditStatus, string> = {
   visit: 'bg-rose-100 text-rose-800',
 }
 
-const ITEM_STATUS_BADGE: Record<ItemStatus, string> = {
+const POINT_VERDICT_BADGE: Record<PointVerdict, string> = {
   complete: 'bg-emerald-100 text-emerald-800',
   needs_more: 'bg-amber-100 text-amber-800',
   conflict: 'bg-rose-100 text-rose-800',
-  installer_todo: 'bg-indigo-100 text-indigo-800',
-  not_applicable: 'bg-slate-100 text-slate-600',
-  hidden: 'bg-slate-100 text-slate-400',
+  skipped: 'bg-slate-200/70 text-slate-700',
+}
+
+const ITEM_STATUS_DOT: Record<ItemStatus, string> = {
+  complete: 'bg-emerald-500',
+  needs_more: 'bg-amber-500',
+  conflict: 'bg-rose-500',
+  installer_todo: 'bg-indigo-500',
+  not_applicable: 'bg-slate-400',
+  hidden: 'bg-slate-300',
 }
 
 function formatStatusLabel(status: string): string {
@@ -76,10 +84,14 @@ function resolveAuditDisplayStatus(status: AuditStatus, isOverdue: boolean): {
 
 function resolvePhotoSrc(
   file: string,
-  attachmentsByCaption: Map<string, ChatAttachment>
+  attachmentsByKey: Map<string, ChatAttachment>
 ): string {
-  const matched = attachmentsByCaption.get(file)
-  return matched?.thumbnail_url ?? matched?.url ?? `/fixtures/${file}`
+  const matched = attachmentsByKey.get(file)
+  if (matched) return matched.thumbnail_url ?? matched.url
+  if (file.startsWith('/') || file.startsWith('http://') || file.startsWith('https://')) {
+    return file
+  }
+  return `/fixtures/${file}`
 }
 
 export function OfficePage() {
@@ -195,7 +207,9 @@ export function OfficePage() {
     if (!selectedAudit) return map
     for (const msg of selectedAudit.messages) {
       for (const att of msg.attachments) {
-        if (att.kind === 'image' && att.caption) {
+        if (att.kind !== 'image') continue
+        map.set(att.media_id, att)
+        if (att.caption) {
           map.set(att.caption, att)
         }
       }
@@ -594,7 +608,9 @@ export function OfficePage() {
                               <span className="text-sm font-bold text-slate-900">
                                 {point.title || point.point_id}
                               </span>
-                              <span className="rounded-full bg-slate-200/70 px-2 py-0.5 text-[11px] font-semibold uppercase text-slate-700">
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase ${POINT_VERDICT_BADGE[point.verdict]}`}
+                              >
                                 {formatStatusLabel(point.verdict)}
                               </span>
                             </div>
@@ -610,115 +626,147 @@ export function OfficePage() {
                           )}
 
                           <div className="divide-y divide-slate-100">
-                            {items.map((item) => {
-                              const photoFiles = Array.from(
-                                new Set([
-                                  ...item.evidence
-                                    .filter((ev) => ev.type === 'photo' && ev.file)
-                                    .map((ev) => ev.file as string),
-                                  ...(Array.isArray(item.value)
-                                    ? item.value.filter(
-                                        (v): v is string =>
-                                          typeof v === 'string' && /\.(jpe?g|png|webp|gif|svg)$/i.test(v)
-                                      )
-                                    : []),
-                                ])
-                              )
+                            {(() => {
                               const matchedChecks = new Map<string, PhotoCheck>(
                                 point.photo_checks.map((pc) => [pc.file, pc])
                               )
-                              return (
-                                <div key={item.item_id} className="space-y-2 px-4 py-3">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <span className="text-sm font-semibold text-slate-900">
-                                      {item.title}
-                                    </span>
-                                    <span
-                                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${ITEM_STATUS_BADGE[item.status]}`}
-                                    >
-                                      {formatStatusLabel(item.status)}
-                                    </span>
-                                  </div>
+                              const assignedPhotos = new Set<string>()
+                              const itemPhotoLists = items.map((item) => {
+                                const valueFiles = Array.isArray(item.value)
+                                  ? item.value.filter(
+                                      (v): v is string =>
+                                        typeof v === 'string' && /\.(jpe?g|png|webp|gif|svg)$/i.test(v)
+                                    )
+                                  : []
+                                const evFiles = item.evidence
+                                  .filter((ev) => ev.type === 'photo' && ev.file)
+                                  .map((ev) => ev.file as string)
+                                return { item, valueFiles, candidates: Array.from(new Set([...valueFiles, ...evFiles])) }
+                              })
 
-                                  <p className="text-sm text-slate-700">
-                                    {formatItemValue(item.value, item.display_value)}
-                                  </p>
+                              // Prefer items whose value directly holds the photo files
+                              for (const entry of itemPhotoLists) {
+                                for (const f of entry.valueFiles) assignedPhotos.add(f)
+                              }
 
-                                  {photoFiles.length > 0 && (
-                                    <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-3">
-                                      {photoFiles.map((file) => {
-                                        const pc = matchedChecks.get(file)
-                                        return (
-                                          <div
-                                            key={file}
-                                            className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
-                                          >
-                                            <div className="aspect-video bg-slate-100">
-                                              <img
-                                                src={resolvePhotoSrc(file, attachmentsByCaption)}
-                                                alt={file}
-                                                className="h-full w-full object-cover"
-                                                onError={(e) => {
-                                                  e.currentTarget.style.display = 'none'
-                                                }}
-                                              />
-                                            </div>
-                                            <div className="space-y-1 p-2.5 text-xs">
-                                              <p className="truncate font-mono text-[11px] text-slate-600">
-                                                {file}
-                                              </p>
-                                              {pc?.what_is_wrong && (
-                                                <p className="text-amber-800">{pc.what_is_wrong}</p>
-                                              )}
-                                              {pc && pc.observations.length > 0 && (
-                                                <div className="flex flex-wrap gap-1 pt-0.5">
-                                                  {pc.observations.map((obs) => (
-                                                    <span
-                                                      key={`${obs.key}-${String(obs.value)}`}
-                                                      className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] text-slate-700"
-                                                    >
-                                                      {obs.key}: {String(obs.value)}
-                                                    </span>
-                                                  ))}
+                              const claimedByOtherItem = new Set<string>()
+                              return itemPhotoLists.map(({ item, valueFiles, candidates }) => {
+                                const photoFiles = candidates.filter((file) => {
+                                  if (valueFiles.includes(file)) {
+                                    if (claimedByOtherItem.has(file)) return false
+                                    claimedByOtherItem.add(file)
+                                    return true
+                                  }
+                                  if (assignedPhotos.has(file) || claimedByOtherItem.has(file)) return false
+                                  claimedByOtherItem.add(file)
+                                  return true
+                                })
+
+                                const isPhotoOnlyValue =
+                                  valueFiles.length > 0 &&
+                                  Array.isArray(item.value) &&
+                                  valueFiles.length === item.value.length
+
+                                const visibleEvidence = item.evidence.filter(
+                                  (ev) => Boolean(ev.quote) || ev.type !== 'photo'
+                                )
+
+                                return (
+                                  <div key={item.item_id} className="space-y-2 px-4 py-3">
+                                    <div className="flex items-center gap-2">
+                                      <span
+                                        className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${ITEM_STATUS_DOT[item.status]}`}
+                                        title={formatStatusLabel(item.status)}
+                                        aria-label={formatStatusLabel(item.status)}
+                                      />
+                                      <span className="text-sm font-semibold text-slate-900">
+                                        {item.title}
+                                      </span>
+                                    </div>
+
+                                    {!isPhotoOnlyValue && (
+                                      <p className="text-sm text-slate-700">
+                                        {formatItemValue(item.value, item.display_value)}
+                                      </p>
+                                    )}
+
+                                    {photoFiles.length > 0 && (
+                                      <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-3">
+                                        {photoFiles.map((file) => {
+                                          const pc = matchedChecks.get(file)
+                                          const hasMeta =
+                                            Boolean(pc?.what_is_wrong) ||
+                                            Boolean(pc && pc.observations.length > 0)
+                                          return (
+                                            <div
+                                              key={file}
+                                              className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
+                                            >
+                                              <div className="aspect-video bg-slate-100">
+                                                <img
+                                                  src={resolvePhotoSrc(file, attachmentsByCaption)}
+                                                  alt={item.title}
+                                                  className="h-full w-full object-cover"
+                                                  onError={(e) => {
+                                                    e.currentTarget.style.display = 'none'
+                                                  }}
+                                                />
+                                              </div>
+                                              {hasMeta && (
+                                                <div className="space-y-1 p-2.5 text-xs">
+                                                  {pc?.what_is_wrong && (
+                                                    <p className="text-amber-800">{pc.what_is_wrong}</p>
+                                                  )}
+                                                  {pc && pc.observations.length > 0 && (
+                                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                                      {pc.observations.map((obs) => (
+                                                        <span
+                                                          key={`${obs.key}-${String(obs.value)}`}
+                                                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] text-slate-700"
+                                                        >
+                                                          {obs.key}: {String(obs.value)}
+                                                        </span>
+                                                      ))}
+                                                    </div>
+                                                  )}
                                                 </div>
                                               )}
                                             </div>
-                                          </div>
-                                        )
-                                      })}
-                                    </div>
-                                  )}
+                                          )
+                                        })}
+                                      </div>
+                                    )}
 
-                                  {item.note && (
-                                    <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
-                                      {item.note}
-                                    </p>
-                                  )}
+                                    {item.note && (
+                                      <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                                        {item.note}
+                                      </p>
+                                    )}
 
-                                  {item.evidence.length > 0 && (
-                                    <div className="flex flex-wrap gap-2 pt-1">
-                                      {item.evidence.map((ev, idx) => (
-                                        <span
-                                          key={idx}
-                                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700"
-                                        >
-                                          {ev.type === 'voice' ? (
-                                            <Mic className="h-3 w-3 text-slate-500" />
-                                          ) : (
-                                            <Camera className="h-3 w-3 text-slate-500" />
-                                          )}
-                                          <span className="font-semibold uppercase text-slate-500">
-                                            {ev.type}
+                                    {visibleEvidence.length > 0 && (
+                                      <div className="flex flex-wrap gap-2 pt-1">
+                                        {visibleEvidence.map((ev, idx) => (
+                                          <span
+                                            key={idx}
+                                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700"
+                                          >
+                                            {ev.type === 'voice' ? (
+                                              <Mic className="h-3 w-3 text-slate-500" />
+                                            ) : (
+                                              <Camera className="h-3 w-3 text-slate-500" />
+                                            )}
+                                            <span className="font-semibold text-slate-500">
+                                              {ev.type === 'voice' ? 'Copilot' : ev.type.toUpperCase()}
+                                            </span>
+                                            {ev.quote && <span className="italic">“{ev.quote}”</span>}
                                           </span>
-                                          {ev.file && <span className="font-mono">{ev.file}</span>}
-                                          {ev.quote && <span className="italic">“{ev.quote}”</span>}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
-                                </div>
-                              )
-                            })}
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )
+                              })
+                            })()}
                           </div>
                         </div>
                       )
