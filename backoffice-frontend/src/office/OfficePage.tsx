@@ -30,6 +30,7 @@ import type {
   PointVerdict,
 } from '../api/contracts'
 import { JsonModal } from './JsonModal'
+import { formatObservationLabel } from './observationLabels'
 
 type SidebarTab = 'in_progress' | 'done'
 
@@ -86,10 +87,19 @@ function resolvePhotoSrc(
   file: string,
   attachmentsByKey: Map<string, ChatAttachment>
 ): string {
-  const matched = attachmentsByKey.get(file)
+  const stem = file.replace(/\.[^/.]+$/, '')
+  const matched = attachmentsByKey.get(file) ?? attachmentsByKey.get(stem)
   if (matched) return matched.thumbnail_url ?? matched.url
-  if (file.startsWith('/') || file.startsWith('http://') || file.startsWith('https://')) {
+  if (
+    file.startsWith('/') ||
+    file.startsWith('http://') ||
+    file.startsWith('https://') ||
+    file.startsWith('data:')
+  ) {
     return file
+  }
+  if (stem.startsWith('med_')) {
+    return `/api/v1/media/${stem}`
   }
   return `/fixtures/${file}`
 }
@@ -263,9 +273,6 @@ export function OfficePage() {
       <header className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
         <div className="flex items-center gap-3">
           <h1 className="text-lg font-bold tracking-tight text-slate-900">Site Visit Dashboard</h1>
-          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-            {client.mode === 'mock' ? 'Mock Data' : 'Live API'}
-          </span>
         </div>
         <button
           type="button"
@@ -692,50 +699,69 @@ export function OfficePage() {
 
                                     {photoFiles.length > 0 && (
                                       <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-3">
-                                        {photoFiles.map((file) => {
-                                          const pc = matchedChecks.get(file)
-                                          const hasMeta =
-                                            Boolean(pc?.what_is_wrong) ||
-                                            Boolean(pc && pc.observations.length > 0)
-                                          return (
-                                            <div
-                                              key={file}
-                                              className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50"
-                                            >
-                                              <div className="aspect-video bg-slate-100">
-                                                <img
-                                                  src={resolvePhotoSrc(file, attachmentsByCaption)}
-                                                  alt={item.title}
-                                                  className="h-full w-full object-cover"
-                                                  onError={(e) => {
-                                                    e.currentTarget.style.display = 'none'
-                                                  }}
-                                                />
-                                              </div>
-                                              {hasMeta && (
-                                                <div className="space-y-1 p-2.5 text-xs">
-                                                  {pc?.what_is_wrong && (
-                                                    <p className="text-amber-800">{pc.what_is_wrong}</p>
-                                                  )}
-                                                  {pc && pc.observations.length > 0 && (
-                                                    <div className="flex flex-wrap gap-1 pt-0.5">
-                                                      {pc.observations.map((obs) => (
-                                                        <span
-                                                          key={`${obs.key}-${String(obs.value)}`}
-                                                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] text-slate-700"
-                                                        >
-                                                          {obs.key}: {String(obs.value)}
-                                                        </span>
-                                                      ))}
-                                                    </div>
-                                                  )}
-                                                </div>
-                                              )}
-                                            </div>
-                                          )
-                                        })}
+                                        {photoFiles.map((file) => (
+                                          <div
+                                            key={file}
+                                            className="aspect-video overflow-hidden rounded-xl border border-slate-200 bg-slate-100"
+                                          >
+                                            <img
+                                              src={resolvePhotoSrc(file, attachmentsByCaption)}
+                                              alt={item.title}
+                                              className="h-full w-full object-cover"
+                                              onError={(e) => {
+                                                e.currentTarget.style.display = 'none'
+                                              }}
+                                            />
+                                          </div>
+                                        ))}
                                       </div>
                                     )}
+
+                                    {(() => {
+                                      const photoWarnings: string[] = []
+                                      const factPills: Array<{ id: string; keyLabel: string; valueLabel: string }> = []
+                                      const seenFacts = new Set<string>()
+                                      for (const file of photoFiles) {
+                                        const pc = matchedChecks.get(file)
+                                        if (!pc) continue
+                                        if (pc.what_is_wrong && !photoWarnings.includes(pc.what_is_wrong)) {
+                                          photoWarnings.push(pc.what_is_wrong)
+                                        }
+                                        for (const obs of pc.observations) {
+                                          const formatted = formatObservationLabel(obs)
+                                          if (!formatted) continue
+                                          const factKey = `${formatted.keyLabel}:${formatted.valueLabel}`
+                                          if (seenFacts.has(factKey)) continue
+                                          seenFacts.add(factKey)
+                                          factPills.push({ id: factKey, ...formatted })
+                                        }
+                                      }
+                                      if (photoWarnings.length === 0 && factPills.length === 0) return null
+                                      return (
+                                        <div className="space-y-1.5 pt-0.5">
+                                          {photoWarnings.map((warning) => (
+                                            <p key={warning} className="text-xs text-amber-800">
+                                              {warning}
+                                            </p>
+                                          ))}
+                                          {factPills.length > 0 && (
+                                            <div className="flex flex-wrap gap-1.5">
+                                              {factPills.map((fact) => (
+                                                <span
+                                                  key={fact.id}
+                                                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs text-slate-700"
+                                                >
+                                                  <span className="font-medium text-slate-500">
+                                                    {fact.keyLabel}:
+                                                  </span>
+                                                  <span>{fact.valueLabel}</span>
+                                                </span>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )
+                                    })()}
 
                                     {item.note && (
                                       <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
@@ -744,24 +770,34 @@ export function OfficePage() {
                                     )}
 
                                     {visibleEvidence.length > 0 && (
-                                      <div className="flex flex-wrap gap-2 pt-1">
-                                        {visibleEvidence.map((ev, idx) => (
-                                          <span
-                                            key={idx}
-                                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700"
-                                          >
-                                            {ev.type === 'voice' ? (
-                                              <Mic className="h-3 w-3 text-slate-500" />
-                                            ) : (
-                                              <Camera className="h-3 w-3 text-slate-500" />
-                                            )}
-                                            <span className="font-semibold text-slate-500">
-                                              {ev.type === 'voice' ? 'Copilot' : ev.type.toUpperCase()}
+                                      <details className="group pt-1">
+                                        <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-700">
+                                          <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+                                          Proofs ({visibleEvidence.length})
+                                        </summary>
+                                        <div className="mt-2 flex flex-wrap gap-2">
+                                          {visibleEvidence.map((ev, idx) => (
+                                            <span
+                                              key={idx}
+                                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-700"
+                                            >
+                                              {ev.type === 'voice' ? (
+                                                <Mic className="h-3 w-3 text-slate-500" />
+                                              ) : (
+                                                <Camera className="h-3 w-3 text-slate-500" />
+                                              )}
+                                              <span className="font-semibold text-slate-500">
+                                                {ev.type === 'voice'
+                                                  ? 'User input'
+                                                  : ev.type === 'photo'
+                                                    ? 'Photo'
+                                                    : formatStatusLabel(ev.type)}
+                                              </span>
+                                              {ev.quote && <span className="italic">“{ev.quote}”</span>}
                                             </span>
-                                            {ev.quote && <span className="italic">“{ev.quote}”</span>}
-                                          </span>
-                                        ))}
-                                      </div>
+                                          ))}
+                                        </div>
+                                      </details>
                                     )}
                                   </div>
                                 )
@@ -824,6 +860,9 @@ export function OfficePage() {
       <footer className="flex shrink-0 items-center justify-between border-t border-slate-200 bg-white px-6 py-2.5 text-xs text-slate-500">
         <span>Site Visit Dashboard</span>
         <div className="flex items-center gap-4">
+          <Link to="/office/3d" className="font-medium text-slate-600 hover:text-slate-900">
+            3D View
+          </Link>
           <Link to="/office/eval" className="font-medium text-slate-600 hover:text-slate-900">
             Eval Tab
           </Link>
