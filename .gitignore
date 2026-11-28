@@ -419,3 +419,4 @@ state/
 backend/cache/
 *.wav
 *.pcm
+.vite/
