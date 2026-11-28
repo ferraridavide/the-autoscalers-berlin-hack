@@ -22,7 +22,6 @@ export function MessagingPage() {
     activeTyping,
     loadingMessages,
     autoPlayVoice,
-    toggleAutoPlayVoice,
     toasts,
     errorBanner,
     clearError,
@@ -122,7 +121,6 @@ export function MessagingPage() {
               loading={loadingMessages}
               agentTyping={activeTyping}
               autoPlayVoice={autoPlayVoice}
-              onToggleAutoPlayVoice={toggleAutoPlayVoice}
               onBack={() => selectThread(null)}
               onUploadMedia={uploadMedia}
               onSendMessage={sendMessage}

@@ -23,15 +23,12 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
-  Volume2,
-  VolumeX,
   Wrench,
   X,
 } from 'lucide-react'
 import type { ChatAttachment, MediaUploadResponse, ThreadSummary } from '../api'
 import {
   formatDateDivider,
-  formatDeadlineBadge,
   formatMessageTime,
   getInitials,
 } from './formatters'
@@ -44,7 +41,6 @@ interface ChatThreadProps {
   loading: boolean
   agentTyping: AgentTypingState
   autoPlayVoice: boolean
-  onToggleAutoPlayVoice: () => void
   onBack: () => void
   onUploadMedia: (file: File, threadId: string) => Promise<MediaUploadResponse>
   onSendMessage: (opts: {
@@ -95,7 +91,6 @@ export function ChatThread({
   loading,
   agentTyping,
   autoPlayVoice,
-  onToggleAutoPlayVoice,
   onBack,
   onUploadMedia,
   onSendMessage,
@@ -366,11 +361,6 @@ export function ChatThread({
     }
   }
 
-  const progressPct =
-    thread.total_points > 0
-      ? Math.min(100, Math.round((thread.completed_points / thread.total_points) * 100))
-      : 0
-  const deadline = formatDeadlineBadge(thread.deadline_at)
   const lastMessageId = messages[messages.length - 1]?.message_id
 
   return (
@@ -393,81 +383,30 @@ export function ChatThread({
 
       {/* Chat header */}
       <header className="bg-[#075e54] text-white px-3 sm:px-4 py-2.5 shrink-0 shadow-xs z-10">
-        <div className="flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={onBack}
-              className="md:hidden rounded-full p-1.5 -ml-1 hover:bg-white/15 transition-colors cursor-pointer"
-              aria-label="Back to chats"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="relative shrink-0">
-              <div className="w-10 h-10 rounded-full bg-emerald-400/25 border border-emerald-200/40 flex items-center justify-center font-bold text-sm">
-                {getInitials(thread.title)}
-              </div>
-              <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-[#25d366] ring-2 ring-[#075e54]" />
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="md:hidden rounded-full p-1.5 -ml-1 hover:bg-white/15 transition-colors cursor-pointer"
+            aria-label="Back to chats"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="relative shrink-0">
+            <div className="w-10 h-10 rounded-full bg-emerald-400/25 border border-emerald-200/40 flex items-center justify-center font-bold text-sm">
+              {getInitials(thread.title)}
             </div>
-            <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-semibold leading-tight truncate">
-                {thread.title.replace(/^Site Check\s*[·-]\s*/i, '')}
-              </h2>
-              <p className="text-xs text-emerald-100/90 truncate">
-                {agentTyping.isTyping
-                  ? agentTyping.statusHint || 'typing…'
-                  : `${thread.installer_company} · Site Assistant online`}
-              </p>
-            </div>
+            <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-[#25d366] ring-2 ring-[#075e54]" />
           </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onToggleAutoPlayVoice}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition-colors cursor-pointer ${
-                autoPlayVoice
-                  ? 'bg-emerald-400/20 border-emerald-200/50 text-white hover:bg-emerald-400/30'
-                  : 'bg-black/20 border-white/15 text-emerald-100/80 hover:text-white'
-              }`}
-              title={
-                autoPlayVoice
-                  ? 'Voice instructions auto-play when received (click to mute auto-play)'
-                  : 'Voice instruction auto-play is off (click to enable)'
-              }
-            >
-              {autoPlayVoice ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{autoPlayVoice ? 'Auto-play' : 'Muted'}</span>
-            </button>
-
-            {deadline.label && thread.status !== 'completed' && (
-              <span
-                className={`hidden lg:inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                  deadline.overdue
-                    ? 'bg-rose-500/90 text-white'
-                    : deadline.urgent
-                      ? 'bg-amber-400 text-slate-900'
-                      : 'bg-white/15 text-emerald-50'
-                }`}
-              >
-                <Clock className="w-3 h-3" />
-                {deadline.label}
-              </span>
-            )}
-
-            {thread.total_points > 0 && (
-              <div className="text-right hidden sm:block">
-                <p className="text-[11px] font-semibold text-emerald-50">
-                  {thread.completed_points}/{thread.total_points} steps
-                </p>
-                <div className="w-20 h-1.5 rounded-full bg-white/20 overflow-hidden mt-0.5">
-                  <div
-                    className="h-full bg-[#25d366] transition-all duration-300"
-                    style={{ width: `${progressPct}%` }}
-                  />
-                </div>
-              </div>
-            )}
+          <div className="min-w-0">
+            <h2 className="text-sm sm:text-base font-semibold leading-tight truncate">
+              {thread.title.replace(/^Site Check\s*[·-]\s*/i, '')}
+            </h2>
+            <p className="text-xs text-emerald-100/90 truncate">
+              {agentTyping.isTyping
+                ? agentTyping.statusHint || 'typing…'
+                : `${thread.installer_company} · Site Assistant online`}
+            </p>
           </div>
         </div>
       </header>

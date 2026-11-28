@@ -205,25 +205,28 @@ def judge_point(
     # 5. Evaluate missing required items and criteria
     missing: list[str] = []
 
+    # Cap rejected photos at 1 retry (2 total attempts) across ALL points (required or optional photos):
+    # after the second bad photo, skip this question and flag missing items as installer_todo for inspector review.
+    if rejected_new_photos and not accepted_photos and attempts >= MAX_RETAKES:
+        for iid, it in items.items():
+            if it.status != "complete":
+                it.status = "installer_todo"
+                it.note = f"Photo still unclear after {attempts} attempts — inspector to review."
+        return PointCheck(
+            point_id=point.point_id,
+            title=point.title,
+            verdict="skipped",
+            missing=[f"Clear photo still needed after {attempts} attempts"],
+            retake=[],
+            conflicts=conflicts,
+            attempts=attempts,
+            items=items,
+            photo_checks=all_photos,
+            reply_text="",
+        )
+
     # Check if required photo is still missing
     if required_image_items and not accepted_photos:
-        if attempts >= MAX_RETAKES and rejected_new_photos:
-            # Cap at 2 retakes -> move on and flag for installer!
-            for img_meta in required_image_items:
-                items[img_meta.id].status = "installer_todo"
-                items[img_meta.id].note = f"Photo still unclear after {attempts} attempts — installer to verify."
-            return PointCheck(
-                point_id=point.point_id,
-                title=point.title,
-                verdict="skipped",
-                missing=[f"Clear photo still needed after {attempts} attempts"],
-                retake=[],
-                conflicts=conflicts,
-                attempts=attempts,
-                items=items,
-                photo_checks=all_photos,
-                reply_text="",
-            )
         missing.append(f"Clear photo: {required_image_items[0].title}")
 
     # Special criterion: narrowest passage needs BOTH width and height

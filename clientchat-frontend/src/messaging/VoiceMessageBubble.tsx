@@ -92,7 +92,7 @@ export function VoiceMessageBubble({
     const words = (attachment.caption || transcriptText || '').split(/\s+/).filter(Boolean).length
     return Math.max(4, Math.round(words / 2.6))
   })
-  const [speedIdx, setSpeedIdx] = useState(0)
+  const [speedIdx, setSpeedIdx] = useState(1) // Default to 1.25x playback speed
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -176,6 +176,7 @@ export function VoiceMessageBubble({
     const audio = audioRef.current
     if (!audio) return
     claimAudioFocus(stopPlayback)
+    audio.defaultPlaybackRate = speed
     audio.playbackRate = speed
     if (resetToStart) {
       audio.currentTime = 0
@@ -183,6 +184,7 @@ export function VoiceMessageBubble({
     }
     try {
       await audio.play()
+      audio.playbackRate = speed
       setIsPlaying(true)
       setAutoplayBlocked(false)
       setLoadError(null)

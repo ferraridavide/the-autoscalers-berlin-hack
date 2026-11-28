@@ -114,11 +114,11 @@ def build_advance_reply(
     elif point_check.verdict == "skipped":
         if point_check.attempts >= 2 and point_check.photo_checks:
             ack = (
-                f"No worries — we'll move on and let your installer double-check "
-                f"{completed_point.title.lower()}."
+                f"Okay, we'll skip {completed_point.title.lower()} for now — "
+                f"I've flagged it so your inspector can review what's missing later."
             )
         else:
-            ack = f"No problem, I've marked {completed_point.title.lower()} for your installer."
+            ack = f"No problem, we'll skip {completed_point.title.lower()} for now and let your inspector follow up."
     else:
         ack = f"Thanks, got {completed_point.title.lower()}!"
 
