@@ -3,9 +3,9 @@
  *
  * Precedence:
  *  1. URL query param: ?api=mock | ?api=live
- *  2. localStorage['rsc_api_mode']
- *  3. VITE_API_MODE env var
- *  4. Default: 'mock'
+ *  2. VITE_API_MODE env var
+ *  3. localStorage['rsc_backoffice_api_mode_v2']
+ *  4. Default: 'live'
  */
 
 import type { ApiMode, MessagingClient, PlatformClient } from './contracts'
@@ -17,12 +17,16 @@ import { MockPlatformClient } from './mock/mockPlatformClient'
 export * from './contracts'
 export { mockStore } from './mock/mockStore'
 
-const MODE_STORAGE_KEY = 'rsc_api_mode'
+const MODE_STORAGE_KEY = 'rsc_backoffice_api_mode_v2'
 
 export function getApiMode(): ApiMode {
   if (typeof window !== 'undefined') {
     const urlMode = new URLSearchParams(window.location.search).get('api')
     if (urlMode === 'mock' || urlMode === 'live') return urlMode
+  }
+  const envMode = import.meta.env.VITE_API_MODE as string | undefined
+  if (envMode === 'live' || envMode === 'mock') return envMode
+  if (typeof window !== 'undefined') {
     try {
       const stored = window.localStorage.getItem(MODE_STORAGE_KEY)
       if (stored === 'mock' || stored === 'live') return stored
@@ -30,9 +34,7 @@ export function getApiMode(): ApiMode {
       // Ignore storage access errors
     }
   }
-  const envMode = import.meta.env.VITE_API_MODE as string | undefined
-  if (envMode === 'live' || envMode === 'mock') return envMode
-  return 'mock'
+  return 'live'
 }
 
 export function setApiMode(mode: ApiMode): void {
