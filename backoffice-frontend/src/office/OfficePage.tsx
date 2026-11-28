@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Flag as FlagIcon,
   Mic,
+  MinusCircle,
   PhoneCall,
   RefreshCw,
   RotateCcw,
@@ -102,6 +103,47 @@ function resolvePhotoSrc(
     return `/api/v1/media/${stem}`
   }
   return `/fixtures/${file}`
+}
+
+function ChecklistProgressRing({ completed, total }: { completed: number; total: number }) {
+  const radius = 7
+  const circumference = 2 * Math.PI * radius
+  const ratio = total > 0 ? Math.min(1, Math.max(0, completed / total)) : 0
+  const dashOffset = circumference * (1 - ratio)
+  const strokeClass =
+    ratio >= 1 ? 'text-emerald-600' : ratio > 0 ? 'text-sky-600' : 'text-slate-300'
+
+  return (
+    <span
+      className="inline-flex shrink-0 items-center"
+      title={`${completed}/${total} points complete`}
+      aria-label={`${completed} of ${total} checklist points complete`}
+    >
+      <svg className="h-4 w-4 -rotate-90" viewBox="0 0 20 20" aria-hidden="true">
+        <circle
+          cx="10"
+          cy="10"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          className="text-slate-200"
+        />
+        <circle
+          cx="10"
+          cy="10"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className={strokeClass}
+        />
+      </svg>
+    </span>
+  )
 }
 
 export function OfficePage() {
@@ -370,10 +412,6 @@ export function OfficePage() {
                               audit.flags_summary.high +
                               audit.flags_summary.medium +
                               audit.flags_summary.low
-                            const displayStatus = resolveAuditDisplayStatus(
-                              audit.status,
-                              audit.is_overdue
-                            )
                             return (
                               <button
                                 key={audit.audit_id}
@@ -385,25 +423,18 @@ export function OfficePage() {
                                     : 'hover:bg-slate-50'
                                 }`}
                               >
-                                <div className="flex items-start justify-between gap-2">
-                                  <p className="truncate text-sm font-semibold text-slate-900">
-                                    {audit.address}
-                                  </p>
-                                  <span
-                                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${displayStatus.badgeClass}`}
-                                  >
-                                    {displayStatus.label}
-                                  </span>
-                                </div>
+                                <p className="truncate text-sm font-semibold text-slate-900">
+                                  {audit.address}
+                                </p>
 
                                 <div className="flex items-center gap-1.5 text-xs text-slate-500">
                                   <span className="min-w-0 flex-1 truncate">
                                     {audit.homeowner_name || audit.homeowner_phone}
                                   </span>
-                                  <span className="shrink-0 text-[11px] text-slate-600">
-                                    {audit.checklist_summary.completed_points}/
-                                    {audit.checklist_summary.total_points}
-                                  </span>
+                                  <ChecklistProgressRing
+                                    completed={audit.checklist_summary.completed_points}
+                                    total={audit.checklist_summary.total_points}
+                                  />
                                   {flagCount > 0 && (
                                     <>
                                       <span className="shrink-0">·</span>
@@ -433,7 +464,7 @@ export function OfficePage() {
         </aside>
 
         {/* Main Content */}
-        <main className="flex-1 overflow-y-auto">
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {errorMsg && (
             <div className="mx-6 mt-6 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
               {errorMsg}
@@ -453,13 +484,26 @@ export function OfficePage() {
             </div>
           ) : selectedAudit ? (
             <>
-              {/* Sticky Site Visit Header */}
-              <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 px-6 py-3.5 backdrop-blur">
+              {/* Site Visit Header */}
+              <header className="shrink-0 border-b border-slate-200 bg-white px-6 py-3.5">
                 <div className="mx-auto max-w-6xl space-y-2.5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <div className="flex flex-wrap items-center gap-2.5">
                         <h2 className="text-lg font-bold text-slate-900">{selectedAudit.address}</h2>
+                        {(() => {
+                          const displayStatus = resolveAuditDisplayStatus(
+                            selectedAudit.status,
+                            selectedAudit.is_overdue
+                          )
+                          return (
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-xs font-semibold uppercase ${displayStatus.badgeClass}`}
+                            >
+                              {displayStatus.label}
+                            </span>
+                          )
+                        })()}
                         {selectedAudit.mismatch.score >= 1.5 && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-semibold text-rose-800">
                             <AlertCircle className="h-3.5 w-3.5" />
@@ -542,16 +586,13 @@ export function OfficePage() {
                     <details className="group">
                       <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-700">
                         <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
-                        Mismatch reasons ({selectedAudit.mismatch.reasons.length})
+                        Issues found ({selectedAudit.mismatch.reasons.length})
                       </summary>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                      <ul className="mt-1.5 space-y-1 text-xs text-slate-600">
                         {selectedAudit.mismatch.reasons.map((r, idx) => (
-                          <span key={idx} className="inline-flex items-center gap-1.5">
-                            <span>• {r.text}</span>
-                            <span className="font-mono text-rose-700">+{r.weight.toFixed(1)}</span>
-                          </span>
+                          <li key={idx}>• {r.text}</li>
                         ))}
-                      </div>
+                      </ul>
                     </details>
                   )}
 
@@ -563,7 +604,8 @@ export function OfficePage() {
                 </div>
               </header>
 
-              <div className="mx-auto max-w-6xl space-y-6 p-6">
+              <div className="flex-1 overflow-y-auto">
+                <div className="mx-auto max-w-6xl space-y-6 p-6">
 
               {/* Flags */}
               <section className="space-y-2.5">
@@ -578,11 +620,11 @@ export function OfficePage() {
                     No flags raised for this visit.
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                  <div className="space-y-1.5">
                     {selectedAudit.flags.map((flag) => (
                       <div
                         key={flag.flag_id}
-                        className={`space-y-1.5 rounded-xl border p-4 text-sm ${
+                        className={`space-y-1 rounded-xl border px-3.5 py-2.5 text-sm ${
                           flag.level === 'high'
                             ? 'border-rose-200 bg-rose-50'
                             : flag.level === 'medium'
@@ -640,29 +682,35 @@ export function OfficePage() {
                     No checklist items recorded yet.
                   </div>
                 ) : (
-                  <div className="space-y-3">
+                  <div className="space-y-1.5">
                     {orderedPoints.map((point) => {
                       const items = Object.values(point.items)
                       return (
-                        <div
+                        <details
                           key={point.point_id}
-                          className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
+                          className="group/point overflow-hidden rounded-xl border border-slate-200 bg-white"
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-4 py-2.5">
+                          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 bg-slate-50/70 px-4 py-2.5 hover:bg-slate-100/70 group-open/point:border-b group-open/point:border-slate-100">
                             <div className="flex items-center gap-2">
+                              <ChevronRight className="h-4 w-4 text-slate-400 transition-transform group-open/point:rotate-90" />
                               <span className="text-sm font-bold text-slate-900">
                                 {point.title || point.point_id}
                               </span>
-                              <span
-                                className={`rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase ${POINT_VERDICT_BADGE[point.verdict]}`}
-                              >
-                                {formatStatusLabel(point.verdict)}
-                              </span>
                             </div>
-                            <span className="text-xs text-slate-500">
-                              {items.length} items · {point.attempts} attempts
+                            <span
+                              title={formatStatusLabel(point.verdict)}
+                              aria-label={formatStatusLabel(point.verdict)}
+                              className={`inline-flex items-center justify-center rounded-full p-1 ${POINT_VERDICT_BADGE[point.verdict]}`}
+                            >
+                              {point.verdict === 'complete' ? (
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                              ) : point.verdict === 'skipped' ? (
+                                <MinusCircle className="h-3.5 w-3.5" />
+                              ) : (
+                                <AlertCircle className="h-3.5 w-3.5" />
+                              )}
                             </span>
-                          </div>
+                          </summary>
 
                           {point.conflicts.length > 0 && (
                             <div className="border-b border-rose-100 bg-rose-50 px-4 py-2 text-xs text-rose-800">
@@ -842,7 +890,7 @@ export function OfficePage() {
                               })
                             })()}
                           </div>
-                        </div>
+                        </details>
                       )
                     })}
                   </div>
@@ -879,7 +927,7 @@ export function OfficePage() {
               )}
 
               {/* Bottom View JSON button */}
-              <div className="flex justify-end border-t border-slate-200 pt-4">
+              <div className="flex justify-end pt-2">
                 <button
                   type="button"
                   onClick={() => setJsonModalOpen(true)}
@@ -889,6 +937,7 @@ export function OfficePage() {
                   View JSON
                 </button>
               </div>
+                </div>
               </div>
             </>
           ) : null}
