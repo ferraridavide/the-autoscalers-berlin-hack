@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from fastapi import Request, WebSocket
 
-from app.agent.interface import DummySessionAgent, SessionAgent
+from app.agent import DummySessionAgent, SessionAgent, create_session_agent
 from app.config import Settings
 from app.services import (
     AgentOrchestrator,
@@ -47,7 +48,12 @@ class AppContainer:
         store = SQLiteStore(resolved_settings.db_path)
         object_store = LocalObjectStore(resolved_settings.media_dir)
         hub = WsHub()
-        resolved_agent = agent or DummySessionAgent()
+        agent_mode = os.getenv("RSC_AGENT_MODE", "live").strip().lower()
+        resolved_agent: SessionAgent = (
+            agent
+            if agent is not None
+            else (DummySessionAgent() if agent_mode == "dummy" else create_session_agent())
+        )
         resolved_property_service: PropertyIntelProvider | None = (
             LivePropertyIntelService() if property_service is ... else property_service
         )

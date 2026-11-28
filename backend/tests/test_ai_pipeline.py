@@ -417,6 +417,33 @@ def test_pre_transcribed_voice_memo_skips_duplicate_stt_and_ignores_pdf(tmp_path
     assert res2.updated_points["hp_indoor_passage"].items["hp_narrowest_passage"].value == "76 cm wide x 185 cm high"
 
 
+def test_app_container_defaults_to_site_check_agent_with_dummy_toggle(tmp_path: Path, monkeypatch) -> None:
+    from app.agent import DummySessionAgent
+    from app.config import Settings
+    from app.deps import AppContainer
+
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "app.db",
+        media_dir=tmp_path / "media",
+        auto_enrich_property=False,
+    )
+
+    monkeypatch.delenv("RSC_AGENT_MODE", raising=False)
+    c_live = AppContainer.build(settings=settings, property_service=None, voice_service=None)
+    try:
+        assert isinstance(c_live.orchestrator.agent, SiteCheckSessionAgent)
+    finally:
+        c_live.close()
+
+    monkeypatch.setenv("RSC_AGENT_MODE", "dummy")
+    c_dummy = AppContainer.build(settings=settings, property_service=None, voice_service=None)
+    try:
+        assert isinstance(c_dummy.orchestrator.agent, DummySessionAgent)
+    finally:
+        c_dummy.close()
+
+
 def test_eval_suite_point_cases_and_simulations() -> None:
     eval_dir = Path(__file__).resolve().parents[2] / "eval"
     if str(eval_dir) not in sys.path:
