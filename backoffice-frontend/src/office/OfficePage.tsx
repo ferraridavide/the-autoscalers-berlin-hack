@@ -69,7 +69,7 @@ const ITEM_STATUS_DOT: Record<ItemStatus, string> = {
   complete: 'bg-emerald-500',
   needs_more: 'bg-amber-500',
   conflict: 'bg-rose-500',
-  installer_todo: 'bg-indigo-500',
+  installer_todo: 'bg-rose-500',
   not_applicable: 'bg-slate-400',
   hidden: 'bg-slate-300',
 }
