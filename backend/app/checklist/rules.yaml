@@ -1,0 +1,72 @@
+# Domain risk flags evaluated across the checklist and photo observations (B4)
+
+rules:
+  - flag_id: flag_asbestos_roof
+    level: high
+    needs_site_visit: true
+    text: >-
+      Possible asbestos: corrugated fibre-cement roof panels detected. Specialist on-site
+      inspection required before any PV mounting work (TRGS 519).
+    item_ids:
+      - pv_roof_photos
+      - pv_tile_type
+    tavily_query: "Germany TRGS 519 asbestos corrugated fibre cement roof solar PV installation regulations"
+    fallback_guidance_url: "https://www.baua.de/EN/Topics/Chemicals-biological-agents/Hazardous-substances/TRGS/TRGS-519.html"
+
+  - flag_id: flag_old_meter_cabinet
+    level: high
+    needs_site_visit: false
+    text: >-
+      Meter cabinet replacement likely: outdated equipment detected (screw-in fuses, wooden
+      board, Ferraris meter, or no free meter space under VDE-AR-N 4100).
+    item_ids:
+      - pv_meter_cabinet_photo
+      - pv_meter_cabinet_replacement
+    tavily_query: "VDE-AR-N 4100 meter cabinet replacement requirements PV heat pump Germany"
+    fallback_guidance_url: "https://www.vde.com/en/fnn/topics/metering/vde-ar-n-4100"
+
+  - flag_id: flag_no_hot_water_tank
+    level: medium
+    needs_site_visit: false
+    text: >-
+      Heat pump planned with no existing hot water storage tank (combi boiler or
+      instantaneous water heater only) — budget for a new domestic hot water tank.
+    item_ids:
+      - hp_hot_water_type
+      - hp_heating_photo
+    tavily_query: "heat pump domestic hot water storage tank sizing combi boiler replacement"
+    fallback_guidance_url: "https://www.waermepumpe.de/waermepumpe/funktion-technik/"
+
+  - flag_id: flag_main_fuse_unknown
+    level: medium
+    needs_site_visit: false
+    text: >-
+      Main service connection fuse rating (HAK) is unknown while a heat pump or wallbox
+      is planned — verify grid connection capacity before installation.
+    item_ids:
+      - grid_connection_box_photo
+    tavily_query: "Hausanschlusskasten HAK 35A 63A heat pump wallbox VDE Germany"
+    fallback_guidance_url: "https://www.vde.com/en/fnn/topics/grid-connection"
+
+  - flag_id: flag_possibly_listed_building
+    level: medium
+    needs_site_visit: false
+    text: >-
+      Half-timbered (Fachwerk) facade observed while listed-building status is unanswered —
+      check municipal heritage protection before PV/heat pump approval.
+    item_ids:
+      - pv_building_listed
+      - pv_roof_photos
+    tavily_query: "Denkmalschutz solar PV heat pump Fachwerkhaus Germany"
+    fallback_guidance_url: "https://www.bafa.de/DE/Energie/Effiziente_Gebaeude/effiziente_gebaeude_node.html"
+
+  - flag_id: flag_roof_obstacles
+    level: low
+    needs_site_visit: false
+    text: >-
+      Roof obstacles or shading detected (chimney, skylight, dormer, satellite dish, or
+      nearby tree) — verify usable module layout area.
+    item_ids:
+      - pv_roof_photos
+    tavily_query: "solar PV roof shading chimney dormer layout planning"
+    fallback_guidance_url: null

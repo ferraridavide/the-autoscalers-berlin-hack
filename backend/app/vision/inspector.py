@@ -1,0 +1,328 @@
+"""Gemini Vision photo inspector with SHA-256 disk caching and parallel inspection."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import mimetypes
+import os
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+from app.models import ChecklistPart, Observation, PhotoCheck, PhotoQuality, Point
+from app.vision.quality import (
+    SPOKEN_REASON_MAP,
+    check_photo_quality,
+    is_severely_unreadable,
+)
+from app.vision.vocab import vocab_prompt_block
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+load_dotenv(REPO_ROOT / ".env")
+
+DEFAULT_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "gemini-3.8-flash")
+VISION_CACHE_DIR = Path(__file__).resolve().parents[2] / "cache" / "vision"
+
+_MEM_CACHE: dict[tuple[str, str], PhotoCheck] = {}
+
+
+class _VisionObservationOut(BaseModel):
+    key: str
+    value: str | bool | int | float | list[str] | None = None
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+
+class _VisionInspectionOut(BaseModel):
+    slot_part_id: str | None = None
+    slot_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    on_target: bool = True
+    what_is_wrong: str | None = None
+    visual_issues: list[str] = Field(
+        default_factory=list,
+        description="Any of: finger_in_frame, glare, door_closed, cut_off, too_dark, blurry, wrong_subject",
+    )
+    clear: bool = True
+    observations: list[_VisionObservationOut] = Field(default_factory=list)
+
+
+def _cache_file(sha: str, point_id: str) -> Path:
+    safe_pid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in point_id)
+    return VISION_CACHE_DIR / f"{sha[:24]}_{safe_pid}.json"
+
+
+def _load_cached(sha: str, point_id: str, filename: str) -> PhotoCheck | None:
+    key = (sha, point_id)
+    if key in _MEM_CACHE:
+        cached = _MEM_CACHE[key].model_copy(deep=True)
+        cached.file = filename
+        return cached
+
+    path = _cache_file(sha, point_id)
+    if path.exists():
+        try:
+            pc = PhotoCheck.model_validate(json.loads(path.read_text(encoding="utf-8")))
+            pc.file = filename
+            _MEM_CACHE[key] = pc
+            return pc.model_copy(deep=True)
+        except Exception:
+            return None
+    return None
+
+
+def _save_cached(sha: str, point_id: str, pc: PhotoCheck) -> None:
+    _MEM_CACHE[(sha, point_id)] = pc.model_copy(deep=True)
+    try:
+        VISION_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _cache_file(sha, point_id).write_text(
+            pc.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _build_vision_prompt(
+    point: Point,
+    candidate_slots: list[ChecklistPart],
+    code_quality: PhotoQuality,
+) -> str:
+    slots_text = (
+        "\n".join(
+            f"- {s.id}: {s.title or s.text or s.id}" for s in candidate_slots
+        )
+        if candidate_slots
+        else "- (no specific image slot — general evidence photo)"
+    )
+    criteria_text = "\n".join(f"- {c}" for c in point.criteria) or "- Clear, well-lit, on-target photo"
+
+    return f"""You are a solar PV and heat pump site-audit vision inspector for Reonic.
+Inspect the uploaded homeowner photo for the current checklist point.
+
+Point: {point.point_id} — {point.title}
+Homeowner instructions given: {point.script}
+
+Candidate image slots (pick the best matching slot_part_id or null if wrong subject):
+{slots_text}
+
+Completion criteria:
+{criteria_text}
+
+Code-level image metrics already measured:
+- brightness={code_quality.brightness}/255, blur_laplacian={code_quality.blur}, size={code_quality.width}x{code_quality.height}, code_issues={code_quality.issues}
+
+Inspection rules:
+1. Check if the photo shows the RIGHT subject for this point (`on_target`).
+   - For `pv_meter_cabinet`: door MUST be open showing fuses/breakers/meters. If closed or wrong room, set `on_target=false`, add `"door_closed"` or `"wrong_subject"` to `visual_issues`, and explain in plain friendly English in `what_is_wrong`.
+   - For `grid_connection_box`: service connection box (HAK) should be closed with sticker readable; meter 1.8.0 photo must have readable digits (not blocked by glare).
+2. Check for visual defects code cannot catch: finger/glove covering frame (`finger_in_frame`), glare/reflection blocking a meter display (`glare`), subject cut off (`cut_off`), too dark to read details (`too_dark`), too blurry (`blurry`).
+   - If any severe defect prevents reading required details, set `clear=false` and give a short, helpful homeowner instruction in `what_is_wrong`.
+3. Extract structured technical `observations` ONLY when clearly visible. Be accurate on:
+   - Old screw-in porcelain fuses (`fuse_type="screw_in"`), wooden board (`board_material="wood"`), black Ferraris disc meter (`meter_type="ferraris"`), vs modern breakers (`fuse_type="breakers"`).
+   - Corrugated fibre-cement / Eternit roof (`roof_covering="corrugated_fibre_cement"`, `possible_asbestos=true`, `tile_type="other"`).
+   - Roof tile types (`beaver_tail`, `flat_tile`, `pantile`, `frankfurt_pan_tile`, `other`) and obstacles (`roof_obstacles`).
+   - Existing PV panels (`existing_pv_panels`) or solar thermal collectors (`solar_thermal_collectors`).
+   - Heating boiler + whether a hot water storage tank is visible (`hot_water_tank`, `boiler_type`).
+   - Main fuse rating sticker (`main_fuse_rating`, e.g. `"3 x 35 A"`).
+   - Half-timbered house (`half_timbered=true`), EV wallbox (`wallbox_present=true`).
+
+{vocab_prompt_block()}
+
+Return strictly valid JSON matching the schema."""
+
+
+def _call_gemini_vision_sync(
+    image_path: Path,
+    prompt: str,
+    model_name: str,
+) -> _VisionInspectionOut:
+    from google import genai
+    from google.genai import types
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+
+    client = genai.Client(api_key=api_key)
+    mime_type, _ = mimetypes.guess_type(str(image_path))
+    mime_type = mime_type or "image/jpeg"
+    img_bytes = image_path.read_bytes()
+
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=[
+            types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=_VisionInspectionOut,
+            temperature=0.1,
+        ),
+    )
+    if not resp.text:
+        raise RuntimeError("Empty Gemini vision response")
+    return _VisionInspectionOut.model_validate_json(resp.text)
+
+
+def _merge_quality_and_vision(
+    filename: str,
+    sha: str,
+    code_quality: PhotoQuality,
+    vision: _VisionInspectionOut,
+) -> PhotoCheck:
+    merged_issues = list(code_quality.issues)
+    merged_reasons = list(code_quality.spoken_reasons)
+    for issue in vision.visual_issues:
+        norm = issue.strip().lower()
+        if norm and norm not in merged_issues:
+            merged_issues.append(norm)
+            if norm in SPOKEN_REASON_MAP and SPOKEN_REASON_MAP[norm] not in merged_reasons:
+                merged_reasons.append(SPOKEN_REASON_MAP[norm])
+
+    quality = PhotoQuality(
+        blur=code_quality.blur,
+        brightness=code_quality.brightness,
+        width=code_quality.width,
+        height=code_quality.height,
+        issues=merged_issues,
+        spoken_reasons=merged_reasons,
+    )
+
+    blocking_issues = {"too_dark", "blurry", "too_small", "finger_in_frame", "glare", "glare_or_overexposed", "door_closed", "wrong_subject"}
+    has_blocking = any(i in blocking_issues for i in merged_issues)
+    is_clear = bool(vision.clear) and not has_blocking
+    on_target = bool(vision.on_target) and ("wrong_subject" not in merged_issues) and ("door_closed" not in merged_issues)
+
+    what_is_wrong = vision.what_is_wrong
+    if not what_is_wrong and (not is_clear or not on_target):
+        what_is_wrong = merged_reasons[0] if merged_reasons else "The photo isn't clear enough — please try taking another one."
+
+    observations = [
+        Observation(key=o.key, value=o.value, confidence=o.confidence)
+        for o in vision.observations
+        if o.value is not None
+    ]
+
+    return PhotoCheck(
+        file=filename,
+        sha=sha,
+        slot_part_id=vision.slot_part_id,
+        slot_confidence=vision.slot_confidence,
+        on_target=on_target,
+        what_is_wrong=what_is_wrong,
+        quality=quality,
+        clear=is_clear,
+        observations=observations,
+    )
+
+
+async def inspect_photo(
+    image_path: Path,
+    point: Point,
+    candidate_slots: list[ChecklistPart] | None = None,
+    *,
+    display_name: str | None = None,
+    use_llm: bool = True,
+    use_cache: bool = True,
+    model_name: str = DEFAULT_VISION_MODEL,
+) -> PhotoCheck:
+    """Inspect a single homeowner photo: fast code quality check + cached Gemini Vision."""
+    filename = display_name or image_path.name
+    code_quality, sha = await asyncio.to_thread(check_photo_quality, image_path)
+
+    # Instant code short-circuit for pitch-black / tiny / severely blurred images (< 50 ms)
+    if is_severely_unreadable(code_quality):
+        reason = (
+            code_quality.spoken_reasons[0]
+            if code_quality.spoken_reasons
+            else "The photo is unreadable — please take another photo with better lighting."
+        )
+        default_slot = candidate_slots[0].id if candidate_slots else None
+        return PhotoCheck(
+            file=filename,
+            sha=sha,
+            slot_part_id=default_slot,
+            slot_confidence=0.25,
+            on_target=False,
+            what_is_wrong=reason,
+            quality=code_quality,
+            clear=False,
+            observations=[],
+        )
+
+    if use_cache:
+        cached = _load_cached(sha, point.point_id, filename)
+        if cached is not None:
+            return cached
+
+    if not use_llm or not os.environ.get("GEMINI_API_KEY", "").strip():
+        default_slot = candidate_slots[0].id if candidate_slots else None
+        is_clear = len(code_quality.issues) == 0
+        return PhotoCheck(
+            file=filename,
+            sha=sha,
+            slot_part_id=default_slot,
+            slot_confidence=0.8 if is_clear else 0.35,
+            on_target=is_clear,
+            what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
+            quality=code_quality,
+            clear=is_clear,
+            observations=[],
+        )
+
+    prompt = _build_vision_prompt(point, candidate_slots or [], code_quality)
+    try:
+        vision_out = await asyncio.to_thread(
+            _call_gemini_vision_sync, image_path, prompt, model_name
+        )
+        result = _merge_quality_and_vision(filename, sha, code_quality, vision_out)
+        if use_cache:
+            _save_cached(sha, point.point_id, result)
+        return result
+    except Exception:
+        # Graceful degradation: return code-quality verdict rather than failing the turn
+        default_slot = candidate_slots[0].id if candidate_slots else None
+        is_clear = len(code_quality.issues) == 0
+        return PhotoCheck(
+            file=filename,
+            sha=sha,
+            slot_part_id=default_slot,
+            slot_confidence=0.6 if is_clear else 0.3,
+            on_target=is_clear,
+            what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
+            quality=code_quality,
+            clear=is_clear,
+            observations=[],
+        )
+
+
+async def inspect_photos_parallel(
+    image_paths: list[Path],
+    point: Point,
+    candidate_slots: list[ChecklistPart] | None = None,
+    *,
+    display_names: list[str] | None = None,
+    use_llm: bool = True,
+    use_cache: bool = True,
+    model_name: str = DEFAULT_VISION_MODEL,
+) -> list[PhotoCheck]:
+    """Run photo inspection concurrently across multiple images in one turn."""
+    if not image_paths:
+        return []
+    names = display_names or [p.name for p in image_paths]
+    tasks = [
+        inspect_photo(
+            path,
+            point,
+            candidate_slots,
+            display_name=name,
+            use_llm=use_llm,
+            use_cache=use_cache,
+            model_name=model_name,
+        )
+        for path, name in zip(image_paths, names)
+    ]
+    return list(await asyncio.gather(*tasks))

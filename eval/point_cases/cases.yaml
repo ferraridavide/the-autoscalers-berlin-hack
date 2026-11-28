@@ -1,0 +1,333 @@
+# 22 Point-level Evaluation Cases (A5)
+# Built from Reonic photo_labels_draft.csv and expected_transcripts.md traps.
+
+cases:
+  - case_id: pc_001_dark_cabinet_retake
+    point_id: pv_meter_cabinet
+    text: "Here is the meter cabinet in the basement."
+    synthetic_image: dark
+    photo_file: "47_z587n9.jpeg"
+    expected_verdict: needs_more
+    expected_retake: true
+    expected_missing_any: ["photo"]
+
+  - case_id: pc_002_blurry_cabinet_retake
+    point_id: pv_meter_cabinet
+    text: "Took a quick shot of the cabinet."
+    synthetic_image: blurry
+    expected_verdict: needs_more
+    expected_retake: true
+
+  - case_id: pc_003_finger_in_frame_retake
+    point_id: pv_roof_surfaces
+    text: "Here is the roof from the street."
+    photo_file: "19_fyapcn.jpeg"
+    mock_photo_check:
+      file: "19_fyapcn.jpeg"
+      sha: "sha_19_finger"
+      slot_part_id: "slot_roof_surface"
+      slot_confidence: 0.65
+      on_target: true
+      what_is_wrong: "A finger is covering part of the frame and there is sun glare."
+      quality:
+        blur: 210.0
+        brightness: 168.0
+        issues: ["finger_in_frame", "glare"]
+        spoken_reasons: ["A finger or object is covering part of the lens — please check the lens and retake."]
+      clear: false
+      observations: []
+    expected_verdict: needs_more
+    expected_retake: true
+
+  - case_id: pc_004_meter_glare_retake
+    point_id: grid_connection_box
+    text: "Here is the digital meter."
+    photo_file: "17_dojgfx.jpeg"
+    mock_photo_check:
+      file: "17_dojgfx.jpeg"
+      sha: "sha_17_glare"
+      slot_part_id: "slot_meter_180"
+      slot_confidence: 0.85
+      on_target: true
+      what_is_wrong: "Strong glare on the digital meter display makes the reading unreadable."
+      quality:
+        blur: 185.0
+        brightness: 212.0
+        issues: ["glare"]
+        spoken_reasons: ["There's reflection or glare hiding important details — angle the phone slightly and retake."]
+      clear: false
+      observations: []
+    expected_verdict: needs_more
+    expected_retake: true
+
+  - case_id: pc_005_closed_cabinet_off_target
+    point_id: pv_meter_cabinet
+    text: "Here is my meter cabinet."
+    mock_photo_check:
+      file: "closed_cabinet.jpeg"
+      sha: "sha_closed_cab"
+      slot_part_id: "slot_meter_cabinet_open"
+      slot_confidence: 0.7
+      on_target: false
+      what_is_wrong: "The cabinet door looks closed. Please open the outer door only (don't touch anything inside)."
+      quality:
+        blur: 260.0
+        brightness: 132.0
+        issues: ["door_closed"]
+        spoken_reasons: ["The cabinet door looks closed — please open the outer door only and retake."]
+      clear: false
+      observations:
+        - key: cabinet_door_open
+          value: false
+          confidence: 0.96
+    expected_verdict: needs_more
+    expected_retake: true
+
+  - case_id: pc_006_old_cabinet_derive_yes
+    point_id: pv_meter_cabinet
+    text: "Here is the open cabinet in the hallway."
+    photo_file: "22_hsizg1.jpeg"
+    mock_photo_check:
+      file: "22_hsizg1.jpeg"
+      sha: "sha_22_old"
+      slot_part_id: "slot_meter_cabinet_open"
+      slot_confidence: 0.96
+      on_target: true
+      quality: { blur: 310.0, brightness: 135.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: fuse_type, value: screw_in, confidence: 0.96 }
+        - { key: board_material, value: wood, confidence: 0.92 }
+        - { key: meter_type, value: ferraris, confidence: 0.95 }
+        - { key: free_meter_space, value: false, confidence: 0.9 }
+    expected_verdict: complete
+    expected_values:
+      pv_meter_cabinet_replacement: "yes"
+    expected_flags: ["flag_old_meter_cabinet"]
+
+  - case_id: pc_007_modern_cabinet_derive_no
+    point_id: pv_meter_cabinet
+    text: "Open cabinet photo attached."
+    photo_file: "15_dick59.jpeg"
+    mock_photo_check:
+      file: "15_dick59.jpeg"
+      sha: "sha_15_modern"
+      slot_part_id: "slot_meter_cabinet_open"
+      slot_confidence: 0.97
+      on_target: true
+      quality: { blur: 340.0, brightness: 148.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: fuse_type, value: breakers, confidence: 0.97 }
+        - { key: board_material, value: metal, confidence: 0.93 }
+        - { key: meter_type, value: smart, confidence: 0.95 }
+        - { key: free_meter_space, value: true, confidence: 0.91 }
+    expected_verdict: complete
+    expected_values:
+      pv_meter_cabinet_replacement: "no"
+
+  - case_id: pc_008_mixed_cabinet_derive_not_sure
+    point_id: pv_meter_cabinet
+    text: "Cabinet is a bit older."
+    photo_file: "24_jjtt1y.jpeg"
+    mock_photo_check:
+      file: "24_jjtt1y.jpeg"
+      sha: "sha_24_mixed"
+      slot_part_id: "slot_meter_cabinet_open"
+      slot_confidence: 0.93
+      on_target: true
+      quality: { blur: 290.0, brightness: 130.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: fuse_type, value: mixed, confidence: 0.89 }
+        - { key: board_material, value: plastic, confidence: 0.85 }
+        - { key: cabinet_condition, value: tight, confidence: 0.86 }
+    expected_verdict: complete
+    expected_values:
+      pv_meter_cabinet_replacement: "not_sure"
+
+  - case_id: pc_009_cabinet_conflict_claims_new
+    point_id: pv_meter_cabinet
+    text: "Here is the cabinet — it looks brand new to me, no replacement needed."
+    photo_file: "22_hsizg1.jpeg"
+    mock_photo_check:
+      file: "22_hsizg1.jpeg"
+      sha: "sha_22_conflict"
+      slot_part_id: "slot_meter_cabinet_open"
+      slot_confidence: 0.96
+      on_target: true
+      quality: { blur: 310.0, brightness: 135.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: fuse_type, value: screw_in, confidence: 0.96 }
+        - { key: board_material, value: wood, confidence: 0.92 }
+        - { key: free_meter_space, value: false, confidence: 0.9 }
+    expected_verdict: conflict
+    expected_values:
+      pv_meter_cabinet_replacement: "yes"
+    expected_flags: ["flag_old_meter_cabinet"]
+
+  - case_id: pc_010_asbestos_roof_flag
+    point_id: pv_roof_surfaces
+    text: "Photo of the back roof from the garden."
+    photo_file: "23_j2dsl7.jpeg"
+    mock_photo_check:
+      file: "23_j2dsl7.jpeg"
+      sha: "sha_23_asbestos"
+      slot_part_id: "slot_roof_surface"
+      slot_confidence: 0.95
+      on_target: true
+      quality: { blur: 410.0, brightness: 152.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: roof_covering, value: corrugated_fibre_cement, confidence: 0.94 }
+        - { key: possible_asbestos, value: true, confidence: 0.93 }
+    expected_verdict: complete
+    expected_values:
+      pv_tile_type: "other"
+    expected_flags: ["flag_asbestos_roof"]
+
+  - case_id: pc_011_roof_tile_conflict
+    point_id: pv_roof_surfaces
+    text: "Those are beaver tail tiles on our roof."
+    photo_file: "42_ud0zlw.jpeg"
+    mock_photo_check:
+      file: "42_ud0zlw.jpeg"
+      sha: "sha_42_frankfurt"
+      slot_part_id: "slot_roof_surface"
+      slot_confidence: 0.94
+      on_target: true
+      quality: { blur: 380.0, brightness: 150.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: tile_type, value: frankfurt_pan_tile, confidence: 0.92 }
+    expected_verdict: conflict
+
+  - case_id: pc_012_roof_obstacles_flag
+    point_id: pv_roof_surfaces
+    text: "Red pantiles on the rear slope."
+    photo_file: "20_g965f0.jpeg"
+    mock_photo_check:
+      file: "20_g965f0.jpeg"
+      sha: "sha_20_obstacles"
+      slot_part_id: "slot_roof_surface"
+      slot_confidence: 0.95
+      on_target: true
+      quality: { blur: 360.0, brightness: 145.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: tile_type, value: pantile, confidence: 0.92 }
+        - { key: roof_obstacles, value: ["dormer", "satellite_dish"], confidence: 0.91 }
+    expected_verdict: complete
+    expected_values:
+      pv_tile_type: "pantile"
+    expected_flags: ["flag_roof_obstacles"]
+
+  - case_id: pc_013_door_width_only_missing_height
+    point_id: hp_indoor_passage
+    text: "The basement door is 72 cm wide."
+    expected_verdict: needs_more
+    expected_missing_any: ["height"]
+
+  - case_id: pc_014_door_width_and_height_complete
+    point_id: hp_indoor_passage
+    text: "The basement door is 72 cm wide and 192 cm high."
+    expected_verdict: complete
+    expected_values:
+      hp_narrowest_passage: "72 cm wide x 192 cm high"
+
+  - case_id: pc_015_door_self_correction
+    point_id: hp_indoor_passage
+    text: "It's about 80 cm wide... wait, no, 76 cm wide and 185 cm high."
+    expected_verdict: complete
+    expected_values:
+      hp_narrowest_passage: "76 cm wide x 185 cm high"
+
+  - case_id: pc_016_hot_water_both_no_solar_thermal
+    point_id: hp_hot_water
+    text: "We have a 160 litre hot water storage tank downstairs and an electric instantaneous heater in the attic shower. No solar thermal."
+    expected_verdict: complete
+    expected_values:
+      hp_hot_water_type: ["hot_water_storage_tank", "instantaneous_water_heater"]
+      hp_solar_thermal: "no"
+
+  - case_id: pc_017_hot_water_instantaneous_no_tank_flag
+    point_id: hp_hot_water
+    text: "Only an electric instantaneous water heater, no storage tank, and no solar thermal."
+    expected_verdict: complete
+    expected_values:
+      hp_hot_water_type: ["instantaneous_water_heater"]
+      hp_solar_thermal: "no"
+    expected_flags: ["flag_no_hot_water_tank"]
+
+  - case_id: pc_018_combi_boiler_no_tank_flag
+    point_id: hp_heating_system
+    text: "Here is our gas combi boiler in the kitchen."
+    photo_file: "46_y6e1xe.jpeg"
+    mock_photo_check:
+      file: "46_y6e1xe.jpeg"
+      sha: "sha_46_combi"
+      slot_part_id: "slot_heating_system"
+      slot_confidence: 0.94
+      on_target: true
+      quality: { blur: 310.0, brightness: 140.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: boiler_type, value: combi_boiler, confidence: 0.93 }
+        - { key: hot_water_tank, value: false, confidence: 0.92 }
+    expected_verdict: complete
+    expected_flags: ["flag_no_hot_water_tank"]
+
+  - case_id: pc_019_connection_box_skip_main_fuse_flag
+    point_id: grid_connection_box
+    text: "I'm not sure where the main house connection box is, let's skip it."
+    expected_verdict: skipped
+    expected_flags: ["flag_main_fuse_unknown"]
+
+  - case_id: pc_020_spoken_meter_number_normalized
+    point_id: grid_connection_box
+    text: "Meter is in the basement hallway, number is one E S Y 1 1 6 1 2 0 4 9 3 7."
+    photo_file: "25_jqbxgm.jpeg"
+    mock_photo_check:
+      file: "25_jqbxgm.jpeg"
+      sha: "sha_25_hak"
+      slot_part_id: "slot_connection_box"
+      slot_confidence: 0.95
+      on_target: true
+      quality: { blur: 330.0, brightness: 142.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: main_fuse_rating, value: "3 x 35 A", confidence: 0.94 }
+        - { key: sticker_visible, value: true, confidence: 0.95 }
+    expected_verdict: complete
+    expected_values:
+      grid_pv_meter_number: "1ESY1161204937"
+
+  - case_id: pc_021_timeline_self_correction_and_existing_pv
+    point_id: pv_project_basics
+    text: "No existing PV at home. We wanted it as soon as possible, actually realistically in 4-6 months. Smart energy management yes, single-family house."
+    expected_verdict: complete
+    expected_values:
+      grid_existing_pv: "no"
+      pv_timeline: "4_6_months"
+      pv_smart_energy: "yes"
+
+  - case_id: pc_022_half_timbered_listed_flag
+    point_id: pv_roof_surfaces
+    text: "Here is our half-timbered house with beaver tail tiles."
+    photo_file: "36_qonin4.jpeg"
+    mock_photo_check:
+      file: "36_qonin4.jpeg"
+      sha: "sha_36_fachwerk"
+      slot_part_id: "slot_roof_surface"
+      slot_confidence: 0.92
+      on_target: true
+      quality: { blur: 315.0, brightness: 155.0, issues: [], spoken_reasons: [] }
+      clear: true
+      observations:
+        - { key: tile_type, value: beaver_tail, confidence: 0.9 }
+        - { key: half_timbered, value: true, confidence: 0.95 }
+    expected_verdict: complete
+    expected_values:
+      pv_tile_type: "beaver_tail"
+    expected_flags: ["flag_possibly_listed_building"]

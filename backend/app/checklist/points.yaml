@@ -1,0 +1,309 @@
+# Conversation points for Remote Site Check (Reonic PV + Heat Pump + Grid Registration)
+# Deterministic state machine walks visible homeowner/guided points in this order.
+# Installer points are auto-marked installer_todo in homeowner mode, unlocked in consultant mode.
+
+points:
+  - point_id: pv_meter_cabinet
+    title: Meter cabinet
+    block: PV
+    segment: Meter cabinet
+    item_ids:
+      - pv_meter_cabinet_photo
+      - pv_meter_cabinet_replacement
+      - pv_meter_cabinet_number
+    audience: guided
+    critical: true
+    reference_image: meter_cabinet
+    script: >-
+      Let's start with your electricity meter cabinet. Please open the outer door only —
+      don't touch anything inside — make sure the light is on, and take one clear photo
+      showing the whole open cabinet. If you know the cabinet number or have any notes,
+      feel free to mention them too.
+    consultant_script: >-
+      Open meter cabinet photo (full cabinet, fuses, meter space), cabinet number if labelled,
+      and whether replacement is required.
+    criteria:
+      - Clear, well-lit photo of the open meter cabinet
+      - Cabinet door open with fuses, meters, and available space visible
+      - No finger, glare, or heavy blur obscuring the interior
+    derive:
+      pv_meter_cabinet_replacement: meter_cabinet_replacement_from_photo
+    quick_replies:
+      - id: qr_skip_cabinet
+        label: "I can't find it"
+        value: "skip"
+
+  - point_id: pv_roof_surfaces
+    title: Roof surfaces & covering
+    block: PV
+    segment: Roof planning
+    item_ids:
+      - pv_roof_photos
+      - pv_tile_type
+      - pv_tile_photo
+    audience: guided
+    critical: true
+    reference_image: roof
+    script: >-
+      Next, please step outside to the garden or street (never climb onto the roof) and
+      send a clear photo of the roof surfaces you'd like to use for solar. Also tell me
+      what kind of roof tiles or covering you have if you know (for example beaver tail,
+      flat tile, pantile, Frankfurt pan tile, or something else).
+    consultant_script: >-
+      Photos of roof surfaces to cover (and exclude if relevant), roof tile type, and tile close-up.
+    criteria:
+      - Clear exterior photo of the roof surface taken safely from ground level
+      - Roof covering or tile type identified (from photo or homeowner answer)
+    quick_replies:
+      - id: qr_tile_frankfurt
+        label: "Frankfurt pan tile"
+        value: "Frankfurt pan tile"
+      - id: qr_tile_beaver
+        label: "Beaver tail"
+        value: "Beaver tail"
+      - id: qr_tile_pantile
+        label: "Pantile"
+        value: "Pantile"
+      - id: qr_skip_roof
+        label: "Not doing PV (heat pump only)"
+        value: "We only want a heat pump, no solar PV."
+
+  - point_id: hp_hot_water
+    title: Hot water supply
+    block: Heat pump
+    segment: Basic planning info
+    item_ids:
+      - hp_hot_water_type
+      - hp_solar_thermal
+      - hp_solar_thermal_photo
+      - hp_hot_water_info
+    audience: homeowner
+    critical: true
+    script: >-
+      How is your hot water heated today — by a hot water storage tank, an electric
+      instantaneous water heater, or both? Also, do you currently have solar thermal
+      collectors on your roof?
+    consultant_script: >-
+      Hot water supply type (storage tank and/or instantaneous heater), existing solar thermal
+      yes/no (photo if yes), and tank capacity/notes.
+    criteria:
+      - Hot water supply type clearly specified (storage tank, instantaneous heater, or both)
+      - Whether an existing solar thermal system is installed (yes or no)
+    quick_replies:
+      - id: qr_hw_tank
+        label: "Storage tank only"
+        value: "Hot water storage tank, no solar thermal"
+      - id: qr_hw_instant
+        label: "Instantaneous heater only"
+        value: "Instantaneous electric water heater only, no solar thermal"
+      - id: qr_hw_both
+        label: "Both tank & instantaneous"
+        value: "Both a hot water storage tank and an electric instantaneous heater, no solar thermal"
+
+  - point_id: hp_indoor_passage
+    title: Narrowest passage to boiler room
+    block: Heat pump
+    segment: Indoor feasibility
+    item_ids:
+      - hp_narrowest_passage
+    audience: guided
+    critical: false
+    script: >-
+      To make sure the indoor heat pump unit fits into your basement or utility room,
+      please measure the narrowest doorway or passage along the way. Tell me BOTH the
+      clear width and the clear height in centimetres.
+    consultant_script: >-
+      Measured narrowest/lowest passage to the installation room (width x height in cm).
+    criteria:
+      - Clear passage width in cm
+      - Clear passage height in cm
+    quick_replies:
+      - id: qr_skip_passage
+        label: "I don't have a tape measure"
+        value: "skip"
+
+  - point_id: hp_heating_system
+    title: Current heating system & boiler room
+    block: Heat pump
+    segment: Indoor feasibility
+    item_ids:
+      - hp_heating_photo
+      - hp_indoor_location_photo
+      - hp_boiler_room_notes
+    audience: guided
+    critical: true
+    reference_image: heating
+    script: >-
+      Please take a clear photo of your current heating boiler (and the area around it so
+      we can see if there's a hot water tank and room for the new indoor unit). If the
+      boiler has a readable nameplate, feel free to include a close-up photo or tell us
+      anything notable about the room.
+    consultant_script: >-
+      Photos of current heating system, nameplate, planned indoor unit area, and boiler room notes.
+    criteria:
+      - Clear, well-lit photo showing the current heating system and surrounding space
+    quick_replies:
+      - id: qr_skip_heating
+        label: "Skip for now"
+        value: "skip"
+
+  - point_id: hp_outdoor_area
+    title: Outdoor unit location & neighbour distance
+    block: Heat pump
+    segment: Outdoor feasibility
+    item_ids:
+      - hp_outdoor_location_photo
+      - hp_neighbour_distance
+      - hp_outdoor_info
+    audience: guided
+    critical: false
+    script: >-
+      Now let's check where the outdoor heat pump unit could sit. Please send a photo of
+      the planned spot outside and tell me roughly how far it is from your nearest
+      neighbour's building (under 5 m, 5-10 m, 10-20 m, 20-50 m, or over 50 m).
+    consultant_script: >-
+      Photo of planned outdoor unit location, measured distance to neighbour building, and outdoor notes.
+    criteria:
+      - Clear photo of the planned outdoor unit area with surroundings visible
+      - Distance to neighbouring buildings selected
+    quick_replies:
+      - id: qr_dist_u5
+        label: "< 5 m"
+        value: "Under 5 metres from the neighbour"
+      - id: qr_dist_5_10
+        label: "5-10 m"
+        value: "5 to 10 metres from the neighbour"
+      - id: qr_dist_10_20
+        label: "10-20 m"
+        value: "10 to 20 metres from the neighbour"
+
+  - point_id: grid_connection_box
+    title: Electricity meter & service connection box
+    block: "Step 1: Grid operator registration (PV)"
+    segment: Grid registration PV
+    item_ids:
+      - grid_connection_box_photo
+      - grid_pv_meter_180_photo
+      - grid_pv_meter_280_photo
+      - grid_pv_meter_number
+      - grid_pv_meter_location
+    audience: guided
+    critical: false
+    reference_image: connection_box
+    script: >-
+      Please send two quick photos: (1) your electricity meter showing the 1.8.0 reading
+      and meter number clearly without glare, and (2) your main service connection box
+      (keep it closed, with any fuse rating sticker visible). Also tell me where the meter
+      is located (e.g. basement hallway).
+    consultant_script: >-
+      Meter 1.8.0 (and 2.8.0 if bidirectional) photo with readable meter number, closed HAK
+      connection box with sticker visible, meter number and location.
+    criteria:
+      - Readable photo of meter 1.8.0 reading (or service connection box closed with sticker)
+      - No glare obscuring the meter display
+    quick_replies:
+      - id: qr_skip_grid_box
+        label: "Can't find connection box"
+        value: "skip"
+
+  - point_id: pv_building_scaffolding
+    title: Building details & ownership
+    block: PV
+    segment: Building and scaffolding
+    item_ids:
+      - pv_building_listed
+      - pv_ownership
+      - pv_scaffolding_possible
+      - pv_scaffolding_photo
+      - pv_building_info
+    audience: homeowner
+    critical: false
+    script: >-
+      Quick building check: Are you the owner living in the home? Is the building a listed
+      historic monument? And is there clear space around the house for scaffolding if needed?
+    consultant_script: >-
+      Ownership status, listed building status, scaffolding feasibility + area photo, and building notes.
+    criteria:
+      - Ownership status answered
+      - Listed building status answered (yes, no, or not sure)
+    quick_replies:
+      - id: qr_bld_standard
+        label: "Owner, not listed, scaffolding ok"
+        value: "We own and live in the house, it is not listed, and scaffolding can be put up easily."
+
+  - point_id: pv_project_basics
+    title: Project goals & existing PV
+    block: PV
+    segment: Basic customer info
+    item_ids:
+      - pv_desired_size
+      - pv_smart_energy
+      - pv_timeline
+      - pv_competing_offer
+      - pv_other_wishes
+      - grid_existing_pv
+      - grid_existing_pv_details
+      - grid_property_type
+    audience: homeowner
+    critical: false
+    script: >-
+      Almost done! Do you already have any solar panels at home (including a balcony solar
+      kit)? Roughly when would you like the project installed, and do you have any special
+      wishes like a battery, wallbox, or smart energy management?
+    consultant_script: >-
+      Existing PV (incl. balcony kit) + details, desired kWp, smart energy management, timeline,
+      competing offers, property type, and other wishes.
+    criteria:
+      - Whether an existing PV system (including balcony solar) is installed
+    quick_replies:
+      - id: qr_no_existing_pv
+        label: "No existing PV, 2-3 months"
+        value: "No existing PV or balcony solar. Single-family house, timeline 2-3 months, smart energy management yes."
+
+  # ---- Installer-only points (never asked of homeowner for safety / technical complexity) ----
+  - point_id: pv_roof_pitch_installer
+    title: Roof pitch (installer)
+    block: PV
+    segment: Roof planning
+    item_ids:
+      - pv_roof_pitch
+    audience: installer
+    critical: false
+    script: "Installer measurement required: roof pitch in degrees."
+    consultant_script: "Measured roof pitch in degrees."
+    criteria:
+      - Roof pitch measured in degrees
+
+  - point_id: hp_wall_penetrations_installer
+    title: Wall penetrations (installer)
+    block: Heat pump
+    segment: Indoor feasibility
+    item_ids:
+      - hp_wall_penetration_inside
+      - hp_wall_penetration_outside
+    audience: installer
+    critical: false
+    script: "Installer technical assessment: inside and outside wall penetration locations."
+    consultant_script: "Photos of planned inside and outside wall penetration points."
+    criteria:
+      - Inside and outside wall penetration photos
+
+  - point_id: grid_technical_installer
+    title: Grid registration technicals (installer)
+    block: "Step 1: Grid operator registration (PV)"
+    segment: Grid registration PV
+    item_ids:
+      - grid_pv_14a
+      - grid_pv_control_box
+      - grid_meters_merge
+      - grid_meter_change
+      - grid_hp_apply_meter
+      - grid_pv_photo_quality
+    audience: installer
+    critical: false
+    script: "Installer technical fields: §14a module, control box, meter merge/change, and HP meter application."
+    consultant_script: "Confirm §14a module (1/2), control box (EEBUS/relay), meter merging, meter change, and separate HP meter."
+    criteria:
+      - Technical grid registration selections
+    derive:
+      grid_pv_photo_quality: photo_quality_summary

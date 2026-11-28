@@ -1,0 +1,18 @@
+# Explainable mismatch scoring weights and decision thresholds (A6)
+
+weights:
+  site_visit_flag: 5.0
+  high_flag: 1.0
+  medium_flag: 0.5
+  critical_conflict: 3.0
+  minor_conflict: 1.5
+  failed_photo_after_retakes: 2.0
+  skipped_required_guided: 1.5
+  low_confidence_answer: 0.75
+
+low_confidence_threshold: 0.65
+max_retakes: 2
+
+thresholds:
+  call_min_score: 1.5
+  visit_min_score: 5.0

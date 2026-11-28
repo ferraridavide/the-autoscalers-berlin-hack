@@ -1,0 +1,99 @@
+{
+  "generated_at": "2026-11-28T17:21:03.879368Z",
+  "is_fixture": false,
+  "point_cases": {
+    "total": 22,
+    "verdict_accuracy": 1.0,
+    "missing_recall": 1.0,
+    "retake_precision": 1.0,
+    "value_accuracy": 1.0,
+    "flag_recall": 1.0,
+    "median_turn_seconds": 0.0,
+    "failures": []
+  },
+  "simulated_homeowners": {
+    "decision_accuracy": 1.0,
+    "runs": [
+      {
+        "case_id": "becker_accurate",
+        "home": "Becker (T1)",
+        "persona": "accurate",
+        "value_accuracy": 1.0,
+        "expected_decision": "approve",
+        "suggested_decision": "approve",
+        "turns": 19,
+        "mismatch_score": 0.0,
+        "flags": [],
+        "passed": true
+      },
+      {
+        "case_id": "becker_sloppy",
+        "home": "Becker (T1)",
+        "persona": "sloppy",
+        "value_accuracy": 1.0,
+        "expected_decision": "visit",
+        "suggested_decision": "visit",
+        "turns": 23,
+        "mismatch_score": 11.0,
+        "flags": [
+          "flag_asbestos_roof",
+          "flag_old_meter_cabinet",
+          "flag_main_fuse_unknown"
+        ],
+        "passed": true
+      },
+      {
+        "case_id": "fischer_accurate",
+        "home": "Fischer (T2)",
+        "persona": "accurate",
+        "value_accuracy": 1.0,
+        "expected_decision": "approve",
+        "suggested_decision": "approve",
+        "turns": 19,
+        "mismatch_score": 0.0,
+        "flags": [],
+        "passed": true
+      },
+      {
+        "case_id": "fischer_sloppy",
+        "home": "Fischer (T2)",
+        "persona": "sloppy",
+        "value_accuracy": 1.0,
+        "expected_decision": "call",
+        "suggested_decision": "call",
+        "turns": 19,
+        "mismatch_score": 3.0,
+        "flags": [],
+        "passed": true
+      },
+      {
+        "case_id": "hoffmann_accurate",
+        "home": "Hoffmann (T3)",
+        "persona": "accurate",
+        "value_accuracy": 1.0,
+        "expected_decision": "approve",
+        "suggested_decision": "approve",
+        "turns": 13,
+        "mismatch_score": 0.0,
+        "flags": [],
+        "passed": true
+      },
+      {
+        "case_id": "hoffmann_sloppy",
+        "home": "Hoffmann (T3)",
+        "persona": "sloppy",
+        "value_accuracy": 1.0,
+        "expected_decision": "visit",
+        "suggested_decision": "visit",
+        "turns": 19,
+        "mismatch_score": 9.5,
+        "flags": [
+          "flag_old_meter_cabinet",
+          "flag_no_hot_water_tank",
+          "flag_main_fuse_unknown"
+        ],
+        "passed": true
+      }
+    ]
+  }
+}
