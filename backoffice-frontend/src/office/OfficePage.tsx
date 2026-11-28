@@ -11,12 +11,14 @@ import {
   ClipboardList,
   Code2,
   ExternalLink,
+  MapPin,
   Mic,
   MinusCircle,
   PhoneCall,
   RefreshCw,
   RotateCcw,
   Search,
+  User,
 } from 'lucide-react'
 import { createPlatformClient } from '../api'
 import type {
@@ -464,13 +466,17 @@ export function OfficePage() {
                                     : 'hover:bg-slate-50'
                                 }`}
                               >
-                                <p className="truncate text-sm font-semibold text-slate-900">
-                                  {audit.address}
+                                <p className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                                  <MapPin className="h-3.5 w-3.5 shrink-0 text-slate-900" />
+                                  <span className="truncate">{audit.address}</span>
                                 </p>
 
                                 <div className="flex items-center gap-1.5 text-xs text-slate-500">
-                                  <span className="min-w-0 flex-1 truncate">
-                                    {audit.homeowner_name || audit.homeowner_phone}
+                                  <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                    <User className="h-3 w-3 shrink-0 text-slate-400" />
+                                    <span className="truncate">
+                                      {audit.homeowner_name || audit.homeowner_phone}
+                                    </span>
                                   </span>
                                   {flagCount > 0 && (
                                     <span className="shrink-0 text-[11px] font-semibold text-rose-700">
