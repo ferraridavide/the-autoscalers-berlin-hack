@@ -22,21 +22,21 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Aikido CI API Client
-        if: ${{ secrets.AIKIDO_CLIENT_API_KEY != '' }}
-        run: npm install --global @aikidosec/ci-api-client@1.0.27
-
       - name: Run Aikido Scan
-        if: ${{ secrets.AIKIDO_CLIENT_API_KEY != '' }}
         env:
           REPO_NAME: ${{ github.event.repository.name }}
           COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           AIKIDO_API_KEY: ${{ secrets.AIKIDO_CLIENT_API_KEY }}
-        run: >-
-          aikido-api-client scan-release
-          "$REPO_NAME"
-          "$COMMIT_SHA"
-          --apikey "$AIKIDO_API_KEY"
-          --fail-on-sast-scan
-          --fail-on-iac-scan
-          --fail-on-secrets-scan
+        run: |
+          if [ -z "$AIKIDO_API_KEY" ]; then
+            echo "AIKIDO_CLIENT_API_KEY secret is not configured; skipping Aikido scan."
+            exit 0
+          fi
+          npm install --global @aikidosec/ci-api-client@1.0.27
+          aikido-api-client scan-release \
+            "$REPO_NAME" \
+            "$COMMIT_SHA" \
+            --apikey "$AIKIDO_API_KEY" \
+            --fail-on-sast-scan \
+            --fail-on-iac-scan \
+            --fail-on-secrets-scan

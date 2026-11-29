@@ -4,6 +4,7 @@ with batched ClickHouse SQL event logging, live analytics queries, security tele
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -177,7 +178,7 @@ def estimate_voice_cost_eur(
 
 @dataclass(frozen=True)
 class TelemetryConfig:
-    """Resolved ClickHouse OTLP + optional ClickHouse SQL configuration."""
+    """Resolved ClickHouse OTLP, ClickHouse SQL, and optional Langfuse OTLP configuration."""
 
     enabled: bool
     disabled_reason: str | None
@@ -192,6 +193,8 @@ class TelemetryConfig:
     sql_user: str
     sql_password: str
     sql_database: str
+    langfuse_otlp_endpoint: str | None = None
+    langfuse_otlp_headers: dict[str, str] = field(default_factory=dict)
 
 
 def resolve_telemetry_config() -> TelemetryConfig:
@@ -239,6 +242,23 @@ def resolve_telemetry_config() -> TelemetryConfig:
         or os.environ.get("CLICKHOUSE_PASSWORD", "").strip()
     )
 
+    # Optional Langfuse native OTLP trace ingestion (<base>/api/public/otel/v1/traces)
+    raw_lf_base = (
+        os.environ.get("LANGFUSE_BASE_URL", "").strip()
+        or os.environ.get("LANGFUSE_HOST", "").strip()
+    )
+    raw_lf_pk = os.environ.get("LANGFUSE_PUBLIC_KEY", "").strip()
+    raw_lf_sk = os.environ.get("LANGFUSE_SECRET_KEY", "").strip()
+    langfuse_otlp_endpoint: str | None = None
+    langfuse_otlp_headers: dict[str, str] = {}
+    if raw_lf_base and raw_lf_pk and raw_lf_sk:
+        lf_base = raw_lf_base.rstrip("/")
+        if not lf_base.endswith("/api/public/otel"):
+            lf_base = f"{lf_base}/api/public/otel"
+        langfuse_otlp_endpoint = lf_base
+        basic_token = base64.b64encode(f"{raw_lf_pk}:{raw_lf_sk}".encode("utf-8")).decode("ascii")
+        langfuse_otlp_headers = {"Authorization": f"Basic {basic_token}"}
+
     # Disable cleanly if explicitly opted out or during pytest (including collection/import time)
     # unless explicitly allowed via RSC_TELEMETRY_ALLOW_IN_TESTS=1.
     disabled_reason: str | None = None
@@ -252,7 +272,7 @@ def resolve_telemetry_config() -> TelemetryConfig:
         os.environ.get("RSC_TELEMETRY_ALLOW_IN_TESTS"), default=False
     ):
         disabled_reason = "disabled_in_pytest"
-    elif not otlp_endpoint and not sql_host:
+    elif not otlp_endpoint and not sql_host and not langfuse_otlp_endpoint:
         disabled_reason = "no_endpoint_configured"
 
     return TelemetryConfig(
@@ -269,6 +289,8 @@ def resolve_telemetry_config() -> TelemetryConfig:
         sql_user=os.environ.get("CLICKHOUSE_USER", "default").strip() or "default",
         sql_password=sql_password,
         sql_database=os.environ.get("CLICKHOUSE_DATABASE", "default").strip() or "default",
+        langfuse_otlp_endpoint=langfuse_otlp_endpoint,
+        langfuse_otlp_headers=langfuse_otlp_headers,
     )
 
 
@@ -1041,13 +1063,17 @@ class _TelemetryRuntime:
 
             if not self.initialized:
                 self.config = resolve_telemetry_config()
-                if self.config.enabled and self.config.otlp_endpoint:
+                if self.config.enabled and (
+                    self.config.otlp_endpoint or self.config.langfuse_otlp_endpoint
+                ):
                     self._setup_otel_locked(self.config)
                 if self.config.enabled and self.config.sql_host:
                     self.sql_writer = _ClickHouseBatchWriter(self.config)
                 self.initialized = True
 
-            if app is not None and self.config.enabled and self.config.otlp_endpoint:
+            if app is not None and self.config.enabled and (
+                self.config.otlp_endpoint or self.config.langfuse_otlp_endpoint
+            ):
                 self._instrument_fastapi_locked(app)
 
             return self.status()
@@ -1075,24 +1101,43 @@ class _TelemetryRuntime:
             }
         )
 
-        # 1. Traces -> <endpoint>/v1/traces
-        span_exporter = OTLPSpanExporter(
-            endpoint=f"{endpoint}/v1/traces",
-            headers=headers,
-            timeout=5,
-        )
+        # 1. Traces -> ClickHouse OTLP and/or Langfuse OTLP
         tracer_provider = TracerProvider(resource=resource)
-        tracer_provider.add_span_processor(
-            BatchSpanProcessor(
-                span_exporter,
-                schedule_delay_millis=2000,
-                export_timeout_millis=5000,
-                max_queue_size=2048,
-                max_export_batch_size=256,
+        if endpoint:
+            span_exporter = OTLPSpanExporter(
+                endpoint=f"{endpoint}/v1/traces",
+                headers=headers,
+                timeout=5,
             )
-        )
+            tracer_provider.add_span_processor(
+                BatchSpanProcessor(
+                    span_exporter,
+                    schedule_delay_millis=2000,
+                    export_timeout_millis=5000,
+                    max_queue_size=2048,
+                    max_export_batch_size=256,
+                )
+            )
+        if cfg.langfuse_otlp_endpoint:
+            lf_span_exporter = OTLPSpanExporter(
+                endpoint=f"{cfg.langfuse_otlp_endpoint}/v1/traces",
+                headers=dict(cfg.langfuse_otlp_headers),
+                timeout=5,
+            )
+            tracer_provider.add_span_processor(
+                BatchSpanProcessor(
+                    lf_span_exporter,
+                    schedule_delay_millis=2000,
+                    export_timeout_millis=5000,
+                    max_queue_size=2048,
+                    max_export_batch_size=256,
+                )
+            )
         trace.set_tracer_provider(tracer_provider)
         self.tracer_provider = tracer_provider
+
+        if not endpoint:
+            return
 
         # 2. Logs & structured events -> <endpoint>/v1/logs
         log_exporter = OTLPLogExporter(
@@ -1356,9 +1401,17 @@ class _TelemetryRuntime:
     def status(self) -> dict[str, Any]:
         cfg = self.config
         otlp_active = bool(self.tracer_provider is not None and cfg.enabled and cfg.otlp_endpoint)
+        langfuse_active = bool(
+            self.tracer_provider is not None and cfg.enabled and cfg.langfuse_otlp_endpoint
+        )
         sql_active = bool(cfg.enabled and cfg.sql_host and self.sql_writer is not None)
+        signals: list[str] = []
+        if otlp_active:
+            signals = ["traces", "logs", "metrics"]
+        elif langfuse_active:
+            signals = ["traces"]
         return {
-            "enabled": bool(cfg.enabled and (otlp_active or sql_active)),
+            "enabled": bool(cfg.enabled and (otlp_active or langfuse_active or sql_active)),
             "initialized": self.initialized,
             "service_name": cfg.service_name,
             "service_version": cfg.service_version,
@@ -1366,7 +1419,9 @@ class _TelemetryRuntime:
             "otlp_enabled": otlp_active,
             "otlp_endpoint": cfg.otlp_endpoint,
             "otlp_auth_configured": bool(cfg.otlp_headers),
-            "signals": ["traces", "logs", "metrics"] if otlp_active else [],
+            "langfuse_enabled": langfuse_active,
+            "langfuse_endpoint": cfg.langfuse_otlp_endpoint if langfuse_active else None,
+            "signals": signals,
             "sql_enabled": sql_active,
             "sql_host": cfg.sql_host,
             "sql_database": cfg.sql_database if sql_active else None,

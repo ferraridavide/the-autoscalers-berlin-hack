@@ -990,3 +990,21 @@ def test_olap_sync_flag_dismissed_writes_inactive_tombstone() -> None:
     active_idx = cols.index("is_active")
     assert rows[0][active_idx] == 0
     assert "Musterstraße" not in " ".join(str(x) for x in rows[0])
+
+
+def test_resolve_telemetry_config_detects_langfuse_otlp_and_basic_auth(monkeypatch: Any) -> None:
+    import base64
+
+    monkeypatch.delenv("CLICKHOUSE_HOST", raising=False)
+    monkeypatch.delenv("CLICKHOUSE_SQL_HOST", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://cloud.langfuse.com/")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-secret")
+    monkeypatch.setenv("RSC_TELEMETRY_ALLOW_IN_TESTS", "1")
+
+    cfg = telemetry.resolve_telemetry_config()
+    assert cfg.enabled is True
+    assert cfg.langfuse_otlp_endpoint == "https://cloud.langfuse.com/api/public/otel"
+    expected_basic = base64.b64encode(b"pk-lf-test:sk-lf-secret").decode("ascii")
+    assert cfg.langfuse_otlp_headers == {"Authorization": f"Basic {expected_basic}"}
