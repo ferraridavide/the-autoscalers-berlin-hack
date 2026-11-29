@@ -11,7 +11,7 @@ export function Scene3DPage() {
       {/* Top nav matching OfficePage / EvalPage */}
       <header className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between">
         <div className="flex items-center gap-6">
-          <span className="font-bold text-slate-900">Remote Site Check · 3D House Tour</span>
+          <span className="font-bold text-slate-900">SiteCheck · 3D House Tour</span>
           <nav className="flex items-center gap-4 text-sm">
             <Link to="/office" className="text-slate-600 hover:text-slate-900">
               Queue &amp; Review
@@ -42,7 +42,7 @@ export function Scene3DPage() {
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Active Remote Site Check
+                Active SiteCheck
               </span>
               <span className="text-xs font-semibold rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5">
                 {check.status}

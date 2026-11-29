@@ -376,6 +376,8 @@ def to_audit_summary(audit: AuditDetail) -> AuditSummary:
 
 
 def to_thread_summary(audit: AuditDetail, installer_company: str | None = None) -> ThreadSummary:
+    from app.services.home_tour import compute_home_tour_status
+
     last_msg = audit.messages[-1] if audit.messages else None
     thread_status: ThreadStatus = "active"
     if audit.status == "submitted":
@@ -397,9 +399,10 @@ def to_thread_summary(audit: AuditDetail, installer_company: str | None = None) 
     return ThreadSummary(
         thread_id=audit.thread_id,
         audit_id=audit.audit_id,
-        title=f"Site Check · {audit.address}",
-        installer_company=installer_company or "Reonic Partner Installer",
+        title=f"SiteCheck · {audit.address}",
+        installer_company=installer_company or "SiteCheck Partner Installer",
         status=thread_status,
+        home_tour_status=compute_home_tour_status(audit),
         unread_count=audit.session.connection.unread_by_homeowner_count,
         completed_points=audit.checklist.completed_points,
         total_points=audit.checklist.total_points,

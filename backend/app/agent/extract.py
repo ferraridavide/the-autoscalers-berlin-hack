@@ -850,7 +850,7 @@ def _build_extraction_prompt(
             obs_str = ", ".join(f"{o.key}={o.value}" for o in pc.observations)
             obs_lines.append(f"- Photo {pc.file}: {obs_str}")
 
-    return f"""You are a structured information extractor for a Reonic remote site check.
+    return f"""You are a structured information extractor for SiteCheck.
 Extract ONLY facts actually stated by the homeowner or observed in clear photos for this checklist point.
 
 Point: {point.point_id} — {point.title}

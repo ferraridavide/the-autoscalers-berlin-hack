@@ -26,6 +26,7 @@ def test_health_details_requires_auth(tmp_path: Path) -> None:
             media_dir=tmp_path / "media",
             auto_enrich_property=False,
             auth_required=True,
+            backoffice_allowed_phones=("+4915100001234",),
         ),
         property_service=None,
     )

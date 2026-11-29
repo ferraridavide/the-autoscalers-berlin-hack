@@ -1,4 +1,4 @@
-# READ_ME_AGENTS.md — Remote Site Check (Site Visit Copilot)
+# READ_ME_AGENTS.md — SiteCheck (Site Visit Copilot)
 
 > Architecture, feature traces, contracts, and safe-modification guide for AI coding agents working on `the-autoscalers-berlin-hack`.
 
@@ -29,7 +29,7 @@
 
 ## 1. Project Overview
 
-**Remote Site Check (Site Visit Copilot)** is a voice-and-photo-first pre-installation site audit platform built for solar PV, battery, and heat pump installers (Reonic Track, Big Berlin Hack 2026). An AI session agent walks homeowners through Reonic's checklist inside a WhatsApp-style chat app (`clientchat-frontend`), validating photo quality and completeness on the spot, while installers manage audits, inline checklist edits/photo corrections, flag dismissals, 3D roof/solar data, bulk after-visit uploads, 3D Gaussian Splatting walkthroughs, live ClickHouse observability, and service-keyed JSON exports inside the backoffice (`backoffice-frontend`). Both frontends (plus a standalone `/devblog` site) talk to a single FastAPI backend (`backend/`) backed by SQLite, local object storage, WebSockets, ClickHouse OTLP/OLAP replication, and optional GCP Cloud Run GPU workers.
+**SiteCheck (Site Visit Copilot)** is a voice-and-photo-first pre-installation site audit platform built for solar PV, battery, and heat pump installers (Reonic Track, Big Berlin Hack 2026). An AI session agent walks homeowners through Reonic's checklist inside a WhatsApp-style chat app (`clientchat-frontend`), validating photo quality and completeness on the spot, while installers manage audits, inline checklist edits/photo corrections, flag dismissals, 3D roof/solar data, bulk after-visit uploads, 3D Gaussian Splatting walkthroughs, live ClickHouse observability, and service-keyed JSON exports inside the backoffice (`backoffice-frontend`). Both frontends (plus a standalone `/devblog` site) talk to a single FastAPI backend (`backend/`) backed by SQLite, local object storage, WebSockets, ClickHouse OTLP/OLAP replication, and optional GCP Cloud Run GPU workers.
 
 ### Tech Stack & Versions
 
@@ -251,7 +251,7 @@ All backend env vars are loaded from `<repo_root>/.env` via `load_dotenv(overrid
 | `GRADIUM_API_KEY` | Backend Voice | Gradium STT & TTS authentication | Optional (skips STT/TTS gracefully if unset) |
 | `GRADIUM_BASE_URL`, `GRADIUM_STT_MODEL`, `GRADIUM_LANGUAGE`, `GRADIUM_TTS_VOICE_ID` | Backend Voice | Gradium endpoint, STT model, language hints, and TTS voice ID | `https://eu.api.gradium.ai/api/`, `default`, `en,de`, `YTpq7expH9539ERJ` |
 | `VONAGE_API_KEY`, `VONAGE_API_SECRET` | Backend Auth | Vonage Verify API v2 SMS 2FA credentials | Required for live backoffice login |
-| `VONAGE_FROM`, `VONAGE_VERIFY_BASE_URL`, `VONAGE_CODE_LENGTH`, `VONAGE_CHANNEL_TIMEOUT` | Backend Auth | SMS brand, Verify endpoint, OTP length (4–10), TTL (60–900s) | `ReonicCheck`, `https://api.nexmo.com/v2/verify`, `6`, `300` |
+| `VONAGE_FROM`, `VONAGE_VERIFY_BASE_URL`, `VONAGE_CODE_LENGTH`, `VONAGE_CHANNEL_TIMEOUT` | Backend Auth | SMS brand, Verify endpoint, OTP length (4–10), TTL (60–900s) | `SiteCheck`, `https://api.nexmo.com/v2/verify`, `6`, `300` |
 | `RSC_AUTH_SESSION_TTL_HOURS`, `RSC_AUTH_OTP_COOLDOWN_SECONDS`, `RSC_AUTH_OTP_MAX_PER_WINDOW`, `RSC_AUTH_OTP_MAX_PER_IP_WINDOW`, `RSC_AUTH_OTP_MAX_ATTEMPTS` | Backend Auth | Session lifetime, resend cooldown, 15-min per-phone & per-IP limits, max verify attempts before lockout | `168`, `30`, `5`, `15`, `5` |
 | `CORS_ALLOW_ORIGINS`, `FRONTEND_ORIGIN` | Backend HTTP | Comma-separated allowed CORS origins (never `*`) | `http://localhost:5173,5174,5175` + `127.0.0.1` equivalents |
 | `RSC_EXPORT_API_KEY` | Backend Export | Optional env-level service API key for `/api/v1/public/audits/{id}/export` (in addition to DB-managed keys) | Unset (create keys via `/api/v1/export-api/keys`) |
@@ -622,7 +622,7 @@ sequenceDiagram
   2. Live WS events (`audit.created`, `audit.state_changed`, `checklist.point_updated`, `audit.message_added`, `audit.flags_updated`, `homeowner.presence_changed`) patch React state in real time; `audit.state_changed` also debounces (250 ms) a full `getAudit()` sync for the open project.
   3. **Inline Checklist Edit (`PATCH /api/v1/audits/{id}/items/{item_id}`)**: `ProjectChecklistTab.tsx` invokes `onPatchItem` → `routes/audits.py → patch_audit_item()`, which acquires `orchestrator.lock_for(audit_id)`, updates the item with `source="installer"` and `expected_version`, propagates mirrored fields via `apply_mirrored_items_to_points()`, recomputes point verdicts via `recompute_point_verdict()`, re-evaluates domain flags via `evaluate_flags_async()`, and broadcasts `checklist.point_updated`, `audit.flags_updated`, and `audit.state_changed`.
   4. **Persistent Flag Dismissal (`POST /api/v1/audits/{id}/flags/{flag_id}/dismiss`)**: `ProjectFlagsTab.tsx` invokes `onDismissFlag` → `routes/audits.py → dismiss_audit_flag()`, which acquires `orchestrator.lock_for(audit_id)`, calls `SQLiteStore.dismiss_flag()` (removing the flag AND marking its linked checklist items complete with `recompute_point_verdict()`), and broadcasts `checklist.point_updated`, `audit.flags_updated`, `audit.state_changed`, and `thread.updated`.
-  5. **Request More / Direct Message / Nudge / Pause**: `POST /api/v1/audits/{id}/request-more` invokes `AgentOrchestrator.handle_request_more()` to reopen points and follow up with the homeowner; `PATCH /api/v1/audits/{id}` pauses/resumes the agent; `POST /api/v1/audits/{id}/messages` (with cross-audit media ownership check) and `/nudge` inject installer messages (sanitizing raw operator phones to `"Reonic Engineer"` via `_resolve_installer_sender_name()`).
+  5. **Request More / Direct Message / Nudge / Pause**: `POST /api/v1/audits/{id}/request-more` invokes `AgentOrchestrator.handle_request_more()` to reopen points and follow up with the homeowner; `PATCH /api/v1/audits/{id}` pauses/resumes the agent; `POST /api/v1/audits/{id}/messages` (with cross-audit media ownership check) and `/nudge` inject installer messages (sanitizing raw operator phones to `"SiteCheck Engineer"` via `_resolve_installer_sender_name()`).
   6. **Decisions & Scheduled Call Loop**:
      - `POST /api/v1/audits/{id}/decision` records `Decision(by, at, choice, note)` under `orchestrator.lock_for(audit_id)` + `expected_version` and sets status to `approved`, `call`, or `visit`.
      - If `choice == "call"`, `submit_decision()` automatically sends a scheduled-call message to the homeowner with `Accept scheduled call` and `Reject scheduled call` quick replies.

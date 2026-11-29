@@ -27,6 +27,7 @@ from app.deps import (
     extract_bearer_token,
     get_container,
     get_ws_container,
+    is_backoffice_user,
     require_backoffice_user,
     validate_backoffice_ws_user,
 )
@@ -66,6 +67,7 @@ from app.models import (
     utc_now,
 )
 from app.routes.scenes3d import get_scene3d_service
+from app.services.home_tour import is_questionnaire_completed
 from app.store import ServiceApiKeyRecord, UserRecord, to_thread_summary
 from app.telemetry import emit_security_event, record_audit_lifecycle_event
 
@@ -115,7 +117,11 @@ async def create_audit(
     """Create a new installation/audit and trigger the session agent to contact the homeowner."""
     if container.settings.auth_required:
         bearer = extract_bearer_token(request, allow_query=False)
-        backoffice_ok = bool(bearer and container.store.validate_user_session(bearer))
+        validated_user = container.store.validate_user_session(bearer) if bearer else None
+        backoffice_ok = bool(
+            validated_user is not None
+            and is_backoffice_user(validated_user[0], container.settings)
+        )
         if not backoffice_ok:
             homeowner_ok = False
             if x_homeowner_token and x_homeowner_token.strip():
@@ -126,6 +132,11 @@ async def create_audit(
                 ):
                     homeowner_ok = True
             if not homeowner_ok:
+                if validated_user is not None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Backoffice authorization required.",
+                    )
                 raise HTTPException(
                     status_code=401,
                     detail="Authentication required. Sign in with your phone number via Vonage 2FA.",
@@ -444,7 +455,11 @@ def export_audit_json(
     export_channel = "backoffice"
     if container.settings.auth_required:
         bearer = extract_bearer_token(request, allow_query=False)
-        backoffice_ok = bool(bearer and container.store.validate_user_session(bearer))
+        validated_user = container.store.validate_user_session(bearer) if bearer else None
+        backoffice_ok = bool(
+            validated_user is not None
+            and is_backoffice_user(validated_user[0], container.settings)
+        )
         if not backoffice_ok:
             raw_export_key = _extract_export_api_key(request, api_key)
             if not _validate_service_api_key(raw_export_key, container):
@@ -454,6 +469,11 @@ def export_audit_json(
                     audit_id=audit_id,
                     detail="Unauthorized audit export attempt",
                 )
+                if validated_user is not None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Backoffice authorization required.",
+                    )
                 raise HTTPException(
                     status_code=401,
                     detail="Authentication required. Sign in via Vonage 2FA or supply a valid service API key.",
@@ -843,10 +863,17 @@ async def patch_audit_item(
         WsThreadUpdatedPayload(
             thread_id=updated.thread_id,
             status=thread.status,
+            home_tour_status=thread.home_tour_status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
         ),
     )
+    if updated.mode == "bulk_upload" and is_questionnaire_completed(updated):
+        prompted = await container.orchestrator.maybe_prompt_home_tour_video(
+            audit_id, send_incoming_notification=True
+        )
+        if prompted is not None:
+            updated = prompted
     record_audit_lifecycle_event(
         "checklist_item_edited",
         audit_id=audit_id,
@@ -937,10 +964,17 @@ async def dismiss_audit_flag(
         WsThreadUpdatedPayload(
             thread_id=updated.thread_id,
             status=thread.status,
+            home_tour_status=thread.home_tour_status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
         ),
     )
+    if updated.mode == "bulk_upload" and is_questionnaire_completed(updated):
+        prompted = await container.orchestrator.maybe_prompt_home_tour_video(
+            audit_id, send_incoming_notification=True
+        )
+        if prompted is not None:
+            updated = prompted
     return updated
 
 
@@ -1093,7 +1127,7 @@ async def nudge_homeowner(
     return {"ok": True}
 
 
-DEFAULT_ENGINEER_SENDER_NAME = "Reonic Engineer"
+DEFAULT_ENGINEER_SENDER_NAME = "SiteCheck Engineer"
 
 
 def _resolve_installer_sender_name(raw_name: str | None) -> str:
@@ -1220,6 +1254,7 @@ async def submit_decision(
         WsThreadUpdatedPayload(
             thread_id=updated.thread_id,
             status=thread.status,
+            home_tour_status=thread.home_tour_status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
         ),
@@ -1281,11 +1316,33 @@ async def revert_decision(
         WsThreadUpdatedPayload(
             thread_id=updated.thread_id,
             status=thread.status,
+            home_tour_status=thread.home_tour_status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
         ),
     )
     return updated
+
+
+PLATFORM_WS_SESSION_CHECK_INTERVAL_SECONDS = 15.0
+
+
+def _extract_ws_session_token(websocket: WebSocket, token: str | None = None) -> str | None:
+    """Extract the backoffice session token using the same precedence as validate_backoffice_ws_user."""
+    from app.deps import AUTH_COOKIE_NAME
+
+    auth_header = websocket.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        raw = auth_header[7:].strip()
+        if raw:
+            return raw
+    cookie_token = (websocket.cookies.get(AUTH_COOKIE_NAME) or "").strip()
+    if cookie_token:
+        return cookie_token
+    query_token = (token or "").strip()
+    if query_token:
+        return query_token
+    return None
 
 
 @router.websocket("/ws/platform")
@@ -1296,7 +1353,35 @@ async def platform_websocket(
     container: AppContainer = Depends(get_ws_container),
 ) -> None:
     """Live server-push WebSocket for the Auditor / Installer Platform App."""
+    import asyncio
+
+    from app.ws.hub import WS_CLOSE_SESSION_INVALID
+
     authorized, _user = validate_backoffice_ws_user(websocket, container, token=token)
+    session_id: str | None = None
+    user_id: str | None = None
+    session_expires_at = None
+    session_validator = None
+
+    if authorized and container.settings.auth_required:
+        raw_token = _extract_ws_session_token(websocket, token=token)
+        validated = container.store.validate_user_session(raw_token) if raw_token else None
+        if validated is None:
+            authorized = False
+        else:
+            session_user, session_record = validated
+            session_id = session_record.session_id
+            user_id = session_user.user_id
+            session_expires_at = session_record.expires_at
+
+            def _validate_ws_session() -> bool:
+                if not container.settings.auth_required:
+                    return True
+                still_ok, _ = validate_backoffice_ws_user(websocket, container, token=token)
+                return still_ok
+
+            session_validator = _validate_ws_session
+
     await websocket.accept()
     if not authorized:
         await container.hub.send_frame(
@@ -1308,20 +1393,49 @@ async def platform_websocket(
                 retryable=False,
             ),
         )
-        await websocket.close(code=4401)
+        await websocket.close(code=WS_CLOSE_SESSION_INVALID)
         return
 
-    await container.hub.connect_platform(websocket, audit_id=audit_id)
+    await container.hub.connect_platform(
+        websocket,
+        audit_id=audit_id,
+        session_id=session_id,
+        user_id=user_id,
+        expires_at=session_expires_at,
+        session_validator=session_validator,
+    )
     try:
         while True:
-            raw = await websocket.receive_json()
+            if container.settings.auth_required:
+                check_interval = max(0.05, float(PLATFORM_WS_SESSION_CHECK_INTERVAL_SECONDS))
+                wait_timeout = check_interval
+                if session_expires_at is not None:
+                    remaining = (session_expires_at - utc_now()).total_seconds()
+                    if remaining <= 0:
+                        await container.hub.validate_platform_socket(
+                            websocket,
+                            reason="Session expired. Please sign in again.",
+                        )
+                        break
+                    wait_timeout = min(check_interval, max(0.05, remaining))
+                try:
+                    raw = await asyncio.wait_for(websocket.receive_json(), timeout=wait_timeout)
+                except TimeoutError:
+                    if not await container.hub.validate_platform_socket(websocket):
+                        break
+                    continue
+                if not await container.hub.validate_platform_socket(websocket):
+                    break
+            else:
+                raw = await websocket.receive_json()
+
             if isinstance(raw, dict) and raw.get("type") == "ping":
                 await container.hub.send_frame(
                     websocket,
                     "pong",
                     {"server_time": utc_now().isoformat().replace("+00:00", "Z")},
                 )
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         await container.hub.disconnect_platform(websocket)

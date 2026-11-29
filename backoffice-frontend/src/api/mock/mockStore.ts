@@ -153,7 +153,7 @@ export function toThreadSummary(audit: AuditDetail): ThreadSummary {
   return {
     thread_id: audit.thread_id,
     audit_id: audit.audit_id,
-    title: `Site Check · ${audit.address}`,
+    title: `SiteCheck · ${audit.address}`,
     installer_company: 'Sonne & Wärme Berlin GmbH',
     status,
     unread_count: audit.session.connection.unread_by_homeowner_count,
@@ -207,7 +207,7 @@ function buildAuditFromFixture(
       audit_id: opts.auditId,
       sender:
         t.speaker === 'bot'
-          ? { role: 'agent', name: 'Reonic Site Assistant' }
+          ? { role: 'agent', name: 'SiteCheck Assistant' }
           : { role: 'homeowner', name: check.homeowner_name ?? 'Homeowner' },
       text: t.text,
       attachments,
@@ -347,15 +347,15 @@ function createInitialSnapshot(): MockStoreSnapshot {
         message_id: 'msg_hoff_001',
         thread_id: 'thr_hoffmann_003',
         audit_id: 'aud_hoffmann_003',
-        sender: { role: 'agent', name: 'Reonic Site Assistant' },
-        text: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8.',
+        sender: { role: 'agent', name: 'SiteCheck Assistant' },
+        text: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute SiteCheck for Lindenstraße 8.',
         attachments: [
           {
             media_id: 'med_tts_hoff_001',
             kind: 'audio',
-            url: `mock-tts://${encodeURIComponent('Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8. First, please send a photo of your open meter cabinet.')}`,
+            url: `mock-tts://${encodeURIComponent('Hello Herr Hoffmann! Please open this chat to complete your 5-minute SiteCheck for Lindenstraße 8. First, please send a photo of your open meter cabinet.')}`,
             mime_type: 'audio/wav',
-            caption: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8. First, please send a photo of your open meter cabinet.',
+            caption: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute SiteCheck for Lindenstraße 8. First, please send a photo of your open meter cabinet.',
           },
           {
             media_id: 'med_ref_meter_cabinet',

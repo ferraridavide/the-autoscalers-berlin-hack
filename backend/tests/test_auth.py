@@ -67,6 +67,11 @@ def _auth_settings(
     cooldown_s: int = 30,
     max_per_window: int = 5,
     ttl_hours: int = 168,
+    backoffice_allowed_phones: tuple[str, ...] = (
+        "+4915123456789",
+        "+491701112233",
+        "+4915100099900",
+    ),
 ) -> Settings:
     return Settings(
         data_dir=tmp_path,
@@ -77,6 +82,7 @@ def _auth_settings(
         auth_otp_cooldown_seconds=cooldown_s,
         auth_otp_max_per_window=max_per_window,
         auth_session_ttl_hours=ttl_hours,
+        backoffice_allowed_phones=backoffice_allowed_phones,
     )
 
 
@@ -117,7 +123,7 @@ def test_vonage_verify_v2_http_contract_and_error_mapping() -> None:
     service = VonageVerifyService(
         api_key="my_key",
         api_secret="my_secret",
-        brand="ReonicCheck",
+        brand="SiteCheck",
         base_url="https://api.nexmo.com/v2/verify",
         transport=httpx.MockTransport(handler),
     )
@@ -131,7 +137,7 @@ def test_vonage_verify_v2_http_contract_and_error_mapping() -> None:
         expected_auth = "Basic " + base64.b64encode(b"my_key:my_secret").decode("ascii")
         assert start_req.headers["authorization"] == expected_auth
         payload = json.loads(start_req.content.decode("utf-8"))
-        assert payload["brand"] == "ReonicCheck"
+        assert payload["brand"] == "SiteCheck"
         assert payload["workflow"] == [{"channel": "sms", "to": "4915123456789"}]
 
         assert await service.check_verification("req-abc-123", "654321") is True
@@ -352,6 +358,11 @@ def test_otp_attempt_lockout_cooldown_non_pending_ip_limit_and_atomic_verify(tmp
         auth_otp_max_per_window=5,
         auth_otp_max_attempts=2,
         auth_otp_max_per_ip_window=2,
+        backoffice_allowed_phones=(
+            "+4915111110001",
+            "+4915111110002",
+            "+4915111110003",
+        ),
     )
     app = create_app(settings=settings, property_service=None, verify_service=stub)
 

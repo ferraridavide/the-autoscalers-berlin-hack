@@ -46,7 +46,7 @@ export function formatDateDivider(iso: string): string {
 }
 
 export function getInitials(label: string): string {
-  const cleaned = label.replace(/^Site Check\s*[·-]\s*/i, '').trim()
+  const cleaned = label.replace(/^Site\s*Check\s*[·-]\s*/i, '').trim()
   const parts = cleaned.split(/\s+/).filter(Boolean)
   if (parts.length === 0) return 'SC'
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase()

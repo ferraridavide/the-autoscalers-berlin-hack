@@ -246,7 +246,7 @@ export function Sidebar({
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-base font-bold leading-none text-white shadow-xs"
               style={{ fontFamily: 'ui-rounded, "SF Pro Rounded", system-ui, sans-serif' }}
             >
-              R
+              S
             </span>
             {!isCompact && (
               <div className="min-w-0">

@@ -20,7 +20,7 @@ export function DevBlogLayout({ children }: { children: ReactNode }) {
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-base font-bold leading-none text-white shadow-xs"
                 style={{ fontFamily: 'ui-rounded, "SF Pro Rounded", system-ui, sans-serif' }}
               >
-                R
+                S
               </span>
               <span className="hidden text-sm font-semibold tracking-tight text-slate-900 sm:inline">
                 SiteCheck
@@ -68,7 +68,7 @@ export function DevBlogLayout({ children }: { children: ReactNode }) {
       <footer className="border-t border-slate-200/80 bg-white">
         <div className="mx-auto flex w-full max-w-5xl flex-col items-start justify-between gap-2 px-4 py-5 text-xs text-slate-500 sm:flex-row sm:items-center sm:px-6">
           <p>
-            <strong className="font-semibold text-slate-700">Remote Site Check</strong> ·
+            <strong className="font-semibold text-slate-700">SiteCheck</strong> ·
             Engineering notes from{' '}
             <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-700">
               the-autoscalers-berlin-hack

@@ -1,12 +1,20 @@
-"""Application settings for the Remote Site Check backend."""
+"""Application settings for the SiteCheck backend."""
 
 from __future__ import annotations
 
+import logging
 import os
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
+
+from app.models import normalize_e164_phone
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_DIR = REPO_ROOT / "state"
@@ -25,6 +33,63 @@ DEFAULT_CORS_ALLOW_ORIGINS: tuple[str, ...] = (
 )
 
 
+def parse_backoffice_allowed_phones(
+    raw: str | Iterable[str] | None,
+) -> tuple[str, ...]:
+    """Parse and normalize a fail-closed E.164 allowlist of backoffice operator phone numbers.
+
+    Wildcards (e.g. ``*``) and invalid phone entries are ignored so misconfiguration fails closed.
+    """
+    if raw is None:
+        return ()
+    tokens = re.split(r"[,;\n]+", raw) if isinstance(raw, str) else list(raw)
+    normalized: list[str] = []
+    for item in tokens:
+        candidate = str(item or "").strip()
+        if not candidate:
+            continue
+        if "*" in candidate:
+            logger.warning(
+                "Ignoring wildcard entry in backoffice phone allowlist: %r",
+                candidate,
+            )
+            continue
+        try:
+            normalized.append(normalize_e164_phone(candidate))
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid E.164 entry in backoffice phone allowlist: %r",
+                candidate,
+            )
+    return tuple(dict.fromkeys(normalized))
+
+
+def parse_cors_origin(raw: str) -> str | None:
+    """Validate and normalize a strict HTTP(S) CORS origin (rejecting wildcards, null, paths, userinfo)."""
+    candidate = (raw or "").strip().rstrip("/")
+    if not candidate or candidate.lower() == "null" or "*" in candidate:
+        return None
+    parsed = urlsplit(candidate)
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if not parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname.lower()
+    if "*" in host:
+        return None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{parsed.scheme}://{host}:{port}" if port is not None else f"{parsed.scheme}://{host}"
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime configuration for SQLite DB, local object storage, auth, and voice/property services."""
@@ -41,7 +106,7 @@ class Settings:
     auto_transcribe_voice_memos: bool = True
     vonage_api_key: str | None = None
     vonage_api_secret: str | None = None
-    vonage_brand: str = "ReonicCheck"
+    vonage_brand: str = "SiteCheck"
     vonage_verify_base_url: str = DEFAULT_VONAGE_VERIFY_BASE_URL
     vonage_code_length: int = 6
     vonage_channel_timeout: int = 300
@@ -52,12 +117,20 @@ class Settings:
     auth_otp_max_per_ip_window: int = 15
     auth_required: bool = True
     demo_auth_skip_enabled: bool = True
+    backoffice_allowed_phones: tuple[str, ...] = ()
     export_api_key: str | None = None
     gemini_fast_model: str = DEFAULT_GEMINI_MODEL
     gemini_judge_model: str = DEFAULT_GEMINI_MODEL
     gemini_vision_model: str = DEFAULT_GEMINI_MODEL
     gemini_timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS
     cors_allow_origins: tuple[str, ...] = DEFAULT_CORS_ALLOW_ORIGINS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "backoffice_allowed_phones",
+            parse_backoffice_allowed_phones(self.backoffice_allowed_phones),
+        )
 
     @classmethod
     def from_env(cls, data_dir: Path | None = None) -> Settings:
@@ -85,7 +158,7 @@ class Settings:
         )
         raw_vonage_key = os.getenv("VONAGE_API_KEY", "").strip()
         raw_vonage_secret = os.getenv("VONAGE_API_SECRET", "").strip()
-        vonage_brand = (os.getenv("VONAGE_FROM", "ReonicCheck").strip() or "ReonicCheck")[:18]
+        vonage_brand = (os.getenv("VONAGE_FROM", "SiteCheck").strip() or "SiteCheck")[:18]
         vonage_verify_base_url = (
             os.getenv("VONAGE_VERIFY_BASE_URL", DEFAULT_VONAGE_VERIFY_BASE_URL).strip()
             or DEFAULT_VONAGE_VERIFY_BASE_URL
@@ -107,6 +180,9 @@ class Settings:
             "false",
             "no",
         )
+        backoffice_allowed_phones = parse_backoffice_allowed_phones(
+            os.getenv("RSC_BACKOFFICE_ALLOWED_PHONES", "")
+        )
         gemini_fast_model = (
             os.getenv("GEMINI_FAST_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
         )
@@ -122,15 +198,16 @@ class Settings:
         raw_cors_origins = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
         if raw_cors_origins:
             parsed_origins = [
-                o.strip().rstrip("/")
+                validated
                 for o in raw_cors_origins.split(",")
-                if o.strip() and o.strip() != "*"
+                if (validated := parse_cors_origin(o)) is not None
             ]
-            cors_allow_origins = tuple(dict.fromkeys(parsed_origins)) or DEFAULT_CORS_ALLOW_ORIGINS
+            # Fail closed to () when CORS_ALLOW_ORIGINS is explicitly configured with no valid entries.
+            cors_allow_origins = tuple(dict.fromkeys(parsed_origins))
         else:
-            extra_origin = os.getenv("FRONTEND_ORIGIN", "").strip().rstrip("/")
+            extra_origin = parse_cors_origin(os.getenv("FRONTEND_ORIGIN", ""))
             origins_list = list(DEFAULT_CORS_ALLOW_ORIGINS)
-            if extra_origin and extra_origin != "*" and extra_origin not in origins_list:
+            if extra_origin and extra_origin not in origins_list:
                 origins_list.append(extra_origin)
             cors_allow_origins = tuple(origins_list)
         return cls(
@@ -157,6 +234,7 @@ class Settings:
             auth_otp_max_per_ip_window=auth_otp_max_per_ip_window,
             auth_required=True,
             demo_auth_skip_enabled=demo_auth_skip_enabled,
+            backoffice_allowed_phones=backoffice_allowed_phones,
             export_api_key=raw_export_api_key or None,
             gemini_fast_model=gemini_fast_model,
             gemini_judge_model=gemini_judge_model,

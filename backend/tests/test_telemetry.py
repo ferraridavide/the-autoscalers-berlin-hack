@@ -261,6 +261,7 @@ def test_telemetry_and_eval_routes_require_auth_and_return_data(tmp_path: Any) -
         media_dir=tmp_path / "media",
         auto_enrich_property=False,
         auth_required=True,
+        backoffice_allowed_phones=("+4915123456789",),
     )
     app = create_app(settings=settings, property_service=None, voice_service=None)
     client = TestClient(app)

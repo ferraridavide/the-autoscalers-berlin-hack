@@ -1176,7 +1176,7 @@ class _TelemetryRuntime:
         meter = meter_provider.get_meter("app.telemetry", cfg.service_version)
         self.event_counter = meter.create_counter(
             name="rsc.analytics.events",
-            description="Count of Remote Site Check analytics events",
+            description="Count of SiteCheck analytics events",
             unit="1",
         )
         self.security_counter = meter.create_counter(

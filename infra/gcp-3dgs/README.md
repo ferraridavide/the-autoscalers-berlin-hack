@@ -1,6 +1,6 @@
 # GCP Cloud Run Jobs 3DGS Worker (`infra/gcp-3dgs`)
 
-Option A GPU infrastructure for **Remote Site Check** video-to-3D Gaussian Splatting (`.spz`) reconstruction on **Google Cloud Run Jobs** with **1x NVIDIA L4 (24 GB)** in `europe-west4`.
+Option A GPU infrastructure for **SiteCheck** video-to-3D Gaussian Splatting (`.spz`) reconstruction on **Google Cloud Run Jobs** with **1x NVIDIA L4 (24 GB)** in `europe-west4`.
 
 ## Architecture
 

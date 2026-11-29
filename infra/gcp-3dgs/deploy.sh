@@ -126,7 +126,7 @@ if ! gcloud artifacts repositories describe "${REPO_NAME}" \
   gcloud artifacts repositories create "${REPO_NAME}" \
     --repository-format=docker \
     --location="${REGION}" \
-    --description="Remote Site Check 3D Gaussian Splatting worker images" \
+    --description="SiteCheck 3D Gaussian Splatting worker images" \
     --project="${PROJECT_ID}" \
     --quiet
 else

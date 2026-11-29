@@ -107,7 +107,7 @@ class StubSessionAgent:
     allow_live_tavily = False
 
     def __init__(self) -> None:
-        self._sender = MessageSender(role="agent", name="Reonic Site Assistant")
+        self._sender = MessageSender(role="agent", name="SiteCheck Assistant")
 
     def _msg(self, audit: AuditDetail, text: str, point_id: str | None = None) -> ChatMessage:
         return ChatMessage(
@@ -334,6 +334,7 @@ def _build_app(tmp_path: Path, *, auth_required: bool = True):
         auth_required=auth_required,
         auth_otp_cooldown_seconds=0,
         auth_otp_max_per_window=20,
+        backoffice_allowed_phones=("+4915123456789",),
     )
     return create_app(
         settings=settings,

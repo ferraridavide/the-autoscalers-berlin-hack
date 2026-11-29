@@ -352,7 +352,7 @@ def test_webhook_updates_and_secret_protection(
                 "progress_pct": 100,
                 "stage_message": "Uploaded compressed SPZ to GCS.",
                 "gcs_scene_uri": f"gs://sitecheck-scenes-prod/scenes/audit-webhook-01/{job_id}/scene.spz",
-                "scene_url": "https://storage.googleapis.com/example/scene.spz",
+                "scene_url": f"https://storage.googleapis.com/sitecheck-scenes-prod/scenes/audit-webhook-01/{job_id}/scene.spz",
                 "gaussian_count": 245000,
                 "file_size_bytes": 3840120,
                 "metric_scale_calibrated": True,

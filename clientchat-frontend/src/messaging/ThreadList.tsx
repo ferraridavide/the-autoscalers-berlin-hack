@@ -230,7 +230,7 @@ export function ThreadList({
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-sm font-semibold text-slate-900 truncate">
-                      {thread.title.replace(/^Site Check\s*[·-]\s*/i, '')}
+                      {thread.title.replace(/^Site\s*Check\s*[·-]\s*/i, '')}
                     </p>
                     <span className="text-[11px] text-slate-400 shrink-0">
                       {formatThreadTimestamp(thread.last_message_at)}
@@ -252,6 +252,16 @@ export function ThreadList({
                     <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md ${statusPill.cls}`}>
                       {statusPill.label}
                     </span>
+                    {thread.home_tour_status === 'prompted' && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-teal-100 text-teal-800">
+                        POV video optional
+                      </span>
+                    )}
+                    {thread.home_tour_status === 'uploaded' && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800">
+                        POV video sent
+                      </span>
+                    )}
                     {thread.total_points > 0 && (
                       <span className="text-[10px] font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md">
                         {thread.completed_points}/{thread.total_points} steps

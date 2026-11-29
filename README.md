@@ -1,10 +1,10 @@
-![Remote Site Check — Site Visit Copilot](docs/assets/banner.svg)
+![SiteCheck — Site Visit Copilot](docs/assets/banner.svg)
 
-# Remote Site Check
+# SiteCheck
 
 **Reducing manual intervention. Increasing efficiency to reduce costs.**
 
-Remote Site Check is a pre-installation site visit copilot for solar, battery, and heat pump installers. The application reduces operational costs by cutting the number of on-site installer visits: homeowners self-gather verified photos, voice answers, and video walkthroughs before a technician is dispatched, while an AI pipeline validates completeness, cross-checks physical and geospatial evidence, and prepares a structured project record for backoffice review.
+SiteCheck is a pre-installation site visit copilot for solar, battery, and heat pump installers. The application reduces operational costs by cutting the number of on-site installer visits: homeowners self-gather verified photos, voice answers, and video walkthroughs before a technician is dispatched, while an AI pipeline validates completeness, cross-checks physical and geospatial evidence, and prepares a structured project record for backoffice review.
 
 | | |
 |---|---|
@@ -106,7 +106,7 @@ flowchart LR
 
 ## Partner technologies
 
-| Partner | Role in Remote Site Check |
+| Partner | Role in SiteCheck |
 |---|---|
 | **Google DeepMind (Gemini)** | Photo classification and hazard inspection, structured checklist answer extraction, completeness judging, bulk visit analysis, and simulated homeowner evaluation. |
 | **Gradium** | Speech-to-text (STT) for homeowner voice memos and visit recordings; text-to-speech (TTS) for voice-guided prompts and spoken retake instructions. |

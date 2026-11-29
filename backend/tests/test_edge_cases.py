@@ -178,6 +178,7 @@ def _make_settings(
         auto_enrich_property=False,
         auth_required=auth_required,
         auth_otp_cooldown_seconds=cooldown_s,
+        backoffice_allowed_phones=("+4915122223333", "+4915199998888"),
     )
 
 
@@ -1062,13 +1063,13 @@ def test_ws_edge_cases_cross_phone_plus_rescue_multitab_and_paused_call(tmp_path
                     break
             assert seen_offline
 
-        # Operator phone number as `by` is sanitized to "Reonic Engineer"
+        # Operator phone number as `by` is sanitized to "SiteCheck Engineer"
         dm_res = client.post(
             f"/api/v1/audits/{audit_id}/messages",
             json={"by": "+49 151 9988 7766", "text": "Quick check-in"},
         )
         assert dm_res.status_code == 200
-        assert dm_res.json()["sender"]["name"] == "Reonic Engineer"
+        assert dm_res.json()["sender"]["name"] == "SiteCheck Engineer"
 
         # Schedule a call, then PAUSE agent -> homeowner saying "Accept" MUST NOT auto-confirm!
         dec_res = client.post(

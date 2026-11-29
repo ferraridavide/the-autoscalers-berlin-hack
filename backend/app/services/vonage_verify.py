@@ -77,7 +77,7 @@ class VonageVerifyService:
         *,
         api_key: str | None,
         api_secret: str | None,
-        brand: str = "ReonicCheck",
+        brand: str = "SiteCheck",
         base_url: str = "https://api.nexmo.com/v2/verify",
         code_length: int = 6,
         channel_timeout: int = 300,
@@ -86,7 +86,7 @@ class VonageVerifyService:
     ) -> None:
         self._api_key = (api_key or "").strip() or None
         self._api_secret = (api_secret or "").strip() or None
-        self._brand = (brand.strip() or "ReonicCheck")[:18]
+        self._brand = (brand.strip() or "SiteCheck")[:18]
         self._base_url = base_url.rstrip("/")
         self._code_length = max(4, min(10, code_length))
         self._channel_timeout = max(60, min(900, channel_timeout))

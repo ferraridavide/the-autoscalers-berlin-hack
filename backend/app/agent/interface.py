@@ -83,7 +83,7 @@ class SessionAgent(Protocol):
 class DummySessionAgent:
     """Deterministic stub agent so Track 1 (Backend Core) can run end-to-end before Track 2 lands."""
 
-    def __init__(self, agent_name: str = "Reonic Site Assistant") -> None:
+    def __init__(self, agent_name: str = "SiteCheck Assistant") -> None:
         self._sender = MessageSender(role="agent", name=agent_name)
 
     def _msg(

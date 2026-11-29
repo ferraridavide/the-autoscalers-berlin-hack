@@ -324,12 +324,12 @@ export class MockMessagingClient implements MessagingClient {
     const threadId = overrides?.thread_id ?? `thr_demo_${idSuffix}`
     const address = 'Sonnenallee 88, 12045 Berlin'
 
-    const openingText = `Hi ${this.currentName}! Sonne & Wärme Berlin started your remote site check for ${address}. First, please open the door of your meter cabinet without touching anything inside, and send one clear photo like the example below.`
+    const openingText = `Hi ${this.currentName}! Sonne & Wärme Berlin started your SiteCheck for ${address}. First, please open the door of your meter cabinet without touching anything inside, and send one clear photo like the example below.`
     const openingMsg: ChatMessage = {
       message_id: `msg_open_${idSuffix}`,
       thread_id: threadId,
       audit_id: auditId,
-      sender: { role: 'agent', name: 'Reonic Site Assistant' },
+      sender: { role: 'agent', name: 'SiteCheck Assistant' },
       text: openingText,
       attachments: [
         {
@@ -423,7 +423,7 @@ export class MockMessagingClient implements MessagingClient {
       ts: now,
       payload: {
         thread,
-        title: 'New Site Check Request',
+        title: 'New SiteCheck Request',
         body: `${thread.installer_company} wants to start your site check for ${address}.`,
       },
     })
@@ -555,7 +555,7 @@ export class MockMessagingClient implements MessagingClient {
         message_id: `msg_ag_${Math.random().toString(36).slice(2, 10)}`,
         thread_id: threadId,
         audit_id: auditId,
-        sender: { role: 'agent', name: 'Reonic Site Assistant' },
+        sender: { role: 'agent', name: 'SiteCheck Assistant' },
         text: replyText,
         attachments: [
           {

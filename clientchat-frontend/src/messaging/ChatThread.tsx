@@ -23,10 +23,17 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  Upload,
+  Video,
   Wrench,
   X,
 } from 'lucide-react'
-import type { ChatAttachment, MediaUploadResponse, ThreadSummary } from '../api'
+import type {
+  ChatAttachment,
+  HomeTourVideoUploadResponse,
+  MediaUploadResponse,
+  ThreadSummary,
+} from '../api'
 import {
   formatDateDivider,
   formatMessageTime,
@@ -43,6 +50,15 @@ interface ChatThreadProps {
   autoPlayVoice: boolean
   onBack: () => void
   onUploadMedia: (file: File, threadId: string) => Promise<MediaUploadResponse>
+  onUploadHomeTourVideo: (
+    threadId: string,
+    file: File,
+    opts?: {
+      zoneName?: string
+      note?: string
+      onProgress?: (percent: number) => void
+    }
+  ) => Promise<HomeTourVideoUploadResponse>
   onSendMessage: (opts: {
     threadId: string
     text?: string
@@ -79,6 +95,13 @@ function isImageAttachment(att: ChatAttachment): boolean {
   return att.kind === 'image' || att.mime_type.startsWith('image/')
 }
 
+const HOME_TOUR_ZONES = [
+  'Solar Installation Room',
+  'Utility / Boiler Room',
+  'Basement',
+  'Garage',
+]
+
 function formatRecTime(seconds: number): string {
   const m = Math.floor(seconds / 60)
   const s = seconds % 60
@@ -93,6 +116,7 @@ export function ChatThread({
   autoPlayVoice,
   onBack,
   onUploadMedia,
+  onUploadHomeTourVideo,
   onSendMessage,
   onTypingChange,
   onOpenLightbox,
@@ -100,6 +124,13 @@ export function ChatThread({
   const [draft, setDraft] = useState('')
   const [staged, setStaged] = useState<ReadyAttachment[]>([])
   const [isDragOver, setIsDragOver] = useState(false)
+
+  // Post-questionnaire optional POV home tour video upload state
+  const [homeTourZone, setHomeTourZone] = useState(HOME_TOUR_ZONES[0])
+  const [isUploadingTourVideo, setIsUploadingTourVideo] = useState(false)
+  const [tourVideoProgress, setTourVideoProgress] = useState(0)
+  const [tourVideoName, setTourVideoName] = useState<string | null>(null)
+  const [tourVideoError, setTourVideoError] = useState<string | null>(null)
 
   // Voice note recording state (homeowner reply)
   const [isRecording, setIsRecording] = useState(false)
@@ -110,6 +141,7 @@ export function ChatThread({
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const cameraInputRef = useRef<HTMLInputElement | null>(null)
+  const videoInputRef = useRef<HTMLInputElement | null>(null)
   const typingTimeoutRef = useRef<number | null>(null)
   const stagedRef = useRef<ReadyAttachment[]>(staged)
   stagedRef.current = staged
@@ -154,11 +186,50 @@ export function ChatThread({
   useEffect(() => {
     setDraft('')
     setMicError(null)
+    setTourVideoError(null)
+    setTourVideoProgress(0)
+    setTourVideoName(null)
+    setIsUploadingTourVideo(false)
     setStaged((prev) => {
       for (const item of prev) URL.revokeObjectURL(item.previewUrl)
       return []
     })
   }, [thread.thread_id])
+
+  const handleHomeTourVideoSelected = async (file: File) => {
+    setTourVideoError(null)
+    const lowerName = file.name.toLowerCase()
+    const isVideoFile =
+      file.type.startsWith('video/') ||
+      /\.(mp4|mov|webm|m4v|mkv|avi|3gp|mpeg|mpg|ogv)$/i.test(lowerName)
+    if (!isVideoFile) {
+      setTourVideoError('Please select a video file (.mp4, .mov, .webm, or .m4v).')
+      return
+    }
+    if (file.size === 0) {
+      setTourVideoError('Selected video file is empty.')
+      return
+    }
+    if (file.size > 500 * 1024 * 1024) {
+      setTourVideoError('Video file exceeds the 500 MB limit. Please record a shorter clip.')
+      return
+    }
+    setIsUploadingTourVideo(true)
+    setTourVideoProgress(0)
+    setTourVideoName(file.name)
+    try {
+      await onUploadHomeTourVideo(thread.thread_id, file, {
+        zoneName: homeTourZone,
+        onProgress: (pct) => setTourVideoProgress(pct),
+      })
+    } catch (err) {
+      setTourVideoError(
+        err instanceof Error ? err.message : 'Failed to upload POV home tour video.'
+      )
+    } finally {
+      setIsUploadingTourVideo(false)
+    }
+  }
 
   const startVoiceRecording = async () => {
     setMicError(null)
@@ -400,12 +471,12 @@ export function ChatThread({
           </div>
           <div className="min-w-0">
             <h2 className="text-sm sm:text-base font-semibold leading-tight truncate">
-              {thread.title.replace(/^Site Check\s*[·-]\s*/i, '')}
+              {thread.title.replace(/^Site\s*Check\s*[·-]\s*/i, '')}
             </h2>
             <p className="text-xs text-emerald-100/90 truncate">
               {agentTyping.isTyping
                 ? agentTyping.statusHint || 'typing…'
-                : `${thread.installer_company} · Site Assistant online`}
+                : `${thread.installer_company} · SiteCheck Assistant online`}
             </p>
           </div>
         </div>
@@ -595,24 +666,34 @@ export function ChatThread({
                       {msg.quick_replies!.map((qr) => {
                         const isAccept = qr.id === 'qr_accept_scheduled_call'
                         const isReject = qr.id === 'qr_reject_scheduled_call'
+                        const isHomeTourUpload = qr.id === 'qr_home_tour_upload'
+                        const isHomeTourSkip = qr.id === 'qr_home_tour_skip'
                         return (
                           <button
                             key={qr.id}
                             type="button"
-                            onClick={() =>
+                            disabled={isHomeTourUpload && isUploadingTourVideo}
+                            onClick={() => {
+                              if (isHomeTourUpload) {
+                                videoInputRef.current?.click()
+                                return
+                              }
                               onSendMessage({
                                 threadId: thread.thread_id,
                                 text: qr.value || qr.label,
                               })
-                            }
-                            className={`rounded-full shadow-2xs text-xs font-semibold px-3.5 py-1.5 transition-colors cursor-pointer border ${
-                              isAccept
+                            }}
+                            className={`rounded-full shadow-2xs text-xs font-semibold px-3.5 py-1.5 transition-colors cursor-pointer border inline-flex items-center gap-1.5 disabled:opacity-60 ${
+                              isAccept || isHomeTourUpload
                                 ? 'bg-[#00a884] hover:bg-[#008f70] text-white border-[#00a884]'
                                 : isReject
                                   ? 'bg-white hover:bg-rose-50 text-rose-700 border-rose-300'
-                                  : 'bg-white hover:bg-emerald-50 text-[#008069] border-[#00a884]/40'
+                                  : isHomeTourSkip
+                                    ? 'bg-white hover:bg-slate-50 text-slate-600 border-slate-300'
+                                    : 'bg-white hover:bg-emerald-50 text-[#008069] border-[#00a884]/40'
                             }`}
                           >
+                            {isHomeTourUpload && <Video className="w-3.5 h-3.5" />}
                             {qr.label}
                           </button>
                         )
@@ -643,6 +724,162 @@ export function ChatThread({
 
         <div ref={bottomRef} />
       </div>
+
+      {/* Post-questionnaire optional POV Home Tour Video Task (ONLY shown once all questionnaires are completed) */}
+      <input
+        ref={videoInputRef}
+        type="file"
+        accept="video/*,.mp4,.mov,.webm,.m4v"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0]
+          if (picked) void handleHomeTourVideoSelected(picked)
+          e.target.value = ''
+        }}
+      />
+
+      {thread.home_tour_status === 'prompted' && (
+        <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border-t border-emerald-200/90 px-3 sm:px-4 py-3 shrink-0 space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-[#00a884]/15 text-[#008069] flex items-center justify-center shrink-0 mt-0.5">
+                <Video className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                    Optional Task: POV Home Tour Video
+                  </h3>
+                  <span className="rounded-full bg-emerald-100 border border-emerald-200 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                    If possible
+                  </span>
+                </div>
+                <p className="text-[11px] sm:text-xs text-slate-600 leading-relaxed mt-0.5">
+                  All questionnaires are complete! If possible, upload a short POV video of your
+                  house showing all views of the room where you want to install the solar component
+                  (walls, inverter / meter cabinet area, floor, and ceiling clearance).
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Room selector chips */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 mr-0.5">
+              Room:
+            </span>
+            {HOME_TOUR_ZONES.map((zone) => (
+              <button
+                key={zone}
+                type="button"
+                disabled={isUploadingTourVideo}
+                onClick={() => setHomeTourZone(zone)}
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors cursor-pointer ${
+                  homeTourZone === zone
+                    ? 'bg-[#075e54] text-white border-[#075e54]'
+                    : 'bg-white text-slate-600 border-slate-200 hover:border-emerald-300'
+                }`}
+              >
+                {zone}
+              </button>
+            ))}
+          </div>
+
+          {isUploadingTourVideo ? (
+            <div className="rounded-xl bg-white border border-emerald-200 px-3 py-2 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00a884] shrink-0" />
+                  <span className="truncate">
+                    Uploading {tourVideoName || 'POV home tour video'}…
+                  </span>
+                </span>
+                <span className="font-mono text-[11px] text-[#008069] shrink-0 ml-2">
+                  {tourVideoProgress}%
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-emerald-100 overflow-hidden">
+                <div
+                  className="h-full bg-[#00a884] transition-all duration-200"
+                  style={{ width: `${Math.max(5, tourVideoProgress)}%` }}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#00a884] hover:bg-[#008f70] text-white text-xs font-semibold px-3.5 py-1.5 shadow-2xs transition-colors cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Upload POV Video
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onSendMessage({
+                    threadId: thread.thread_id,
+                    text: 'Skip home tour video for now',
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 text-xs font-medium px-3 py-1.5 transition-colors cursor-pointer"
+              >
+                Skip for now
+              </button>
+            </div>
+          )}
+
+          {tourVideoError && (
+            <div className="rounded-lg bg-rose-50 border border-rose-200 px-2.5 py-1.5 text-[11px] text-rose-800 flex items-center justify-between gap-2">
+              <span>{tourVideoError}</span>
+              <button
+                type="button"
+                onClick={() => setTourVideoError(null)}
+                className="text-rose-600 hover:text-rose-900 p-0.5 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {thread.home_tour_status === 'uploaded' && (
+        <div className="bg-emerald-50 border-t border-emerald-200/80 px-3 sm:px-4 py-2 shrink-0 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-emerald-900 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-medium truncate">
+              POV home tour video uploaded — building 3D room view for your installer.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={isUploadingTourVideo}
+            onClick={() => videoInputRef.current?.click()}
+            className="text-[11px] font-semibold text-[#008069] hover:text-[#075e54] underline underline-offset-2 cursor-pointer disabled:opacity-50"
+          >
+            {isUploadingTourVideo ? `Uploading (${tourVideoProgress}%)…` : 'Add another angle'}
+          </button>
+        </div>
+      )}
+
+      {thread.home_tour_status === 'skipped' && (
+        <div className="bg-slate-50 border-t border-slate-200/80 px-3 sm:px-4 py-2 shrink-0 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-600">
+            Optional POV home tour video skipped. You can still upload one anytime.
+          </span>
+          <button
+            type="button"
+            disabled={isUploadingTourVideo}
+            onClick={() => videoInputRef.current?.click()}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#008069] hover:text-[#075e54] cursor-pointer disabled:opacity-50"
+          >
+            <Video className="w-3.5 h-3.5" />
+            {isUploadingTourVideo ? `Uploading (${tourVideoProgress}%)…` : 'Upload POV video'}
+          </button>
+        </div>
+      )}
 
       {/* Mic error bar */}
       {micError && (

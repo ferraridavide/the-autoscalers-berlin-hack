@@ -1,6 +1,6 @@
 # Public Demo Exposure (Nginx + HTTPS + GCP Cloud Endpoints DNS)
 
-This directory contains the Nginx reverse-proxy setup and GCP Cloud Endpoints managed DNS configuration exposing all three SiteCheck Copilot applications under a single public HTTPS domain.
+This directory contains the Nginx reverse-proxy setup and GCP Cloud Endpoints managed DNS configuration exposing all three SiteCheck applications under a single public HTTPS domain.
 
 ## Public Domain
 

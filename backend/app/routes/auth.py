@@ -16,6 +16,8 @@ from app.deps import (
     AppContainer,
     extract_bearer_token,
     get_container,
+    is_backoffice_user,
+    is_phone_allowlisted_for_backoffice,
     require_authenticated_session,
 )
 from app.models import (
@@ -141,6 +143,18 @@ async def start_otp_login(
         phone_e164 = normalize_e164_phone(req.phone_number)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not is_phone_allowlisted_for_backoffice(phone_e164, container.settings):
+        emit_security_event(
+            "auth.otp_start_unauthorized_phone",
+            outcome="denied",
+            actor=phone_e164,
+            detail="Phone number is not authorized for backoffice access",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This phone number is not authorized for backoffice access.",
+        )
 
     if container.verify_service is None:
         raise HTTPException(
@@ -287,6 +301,18 @@ async def verify_otp_login(
             detail="Verification code must be 4 to 10 numeric digits.",
         )
 
+    if not is_phone_allowlisted_for_backoffice(phone_e164, container.settings):
+        emit_security_event(
+            "auth.otp_verify_unauthorized_phone",
+            outcome="denied",
+            actor=phone_e164,
+            detail="Phone number is not authorized for backoffice access",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This phone number is not authorized for backoffice access.",
+        )
+
     if container.verify_service is None:
         raise HTTPException(
             status_code=503,
@@ -406,6 +432,17 @@ async def verify_otp_login(
     container.store.update_otp_challenge_status(
         challenge.challenge_id, status="verified", increment_attempts=True
     )
+    if not is_phone_allowlisted_for_backoffice(phone_e164, container.settings):
+        emit_security_event(
+            "auth.otp_verify_unauthorized_phone",
+            outcome="denied",
+            actor=phone_e164,
+            detail="Phone number is not authorized for backoffice access",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="This phone number is not authorized for backoffice access.",
+        )
     user, is_new_account = container.store.upsert_user_on_login(phone_e164)
     raw_token, session = container.store.create_user_session(
         user.user_id, ttl_hours=container.settings.auth_session_ttl_hours
@@ -481,9 +518,22 @@ def get_current_user(
     request: Request,
     response: Response,
     auth: tuple[UserRecord, UserSessionRecord] = Depends(require_authenticated_session),
+    container: AppContainer = Depends(get_container),
 ) -> AuthMeResponse:
-    """Return the authenticated phone-only user account and session expiry."""
+    """Return the authenticated authorized backoffice user account and session expiry."""
     user, session = auth
+    if container.settings.auth_required and not is_backoffice_user(user, container.settings):
+        emit_security_event(
+            "auth.me_backoffice_forbidden",
+            outcome="denied",
+            actor=user.phone_number,
+            detail="Authenticated non-backoffice user denied /auth/me access",
+            metadata={"user_id": user.user_id},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Backoffice authorization required.",
+        )
     # Upgrade existing Bearer-only sessions seamlessly so WS/asset requests avoid ?token= query strings.
     raw_token = extract_bearer_token(request, allow_query=False)
     if raw_token and request.cookies.get(AUTH_COOKIE_NAME) != raw_token:
@@ -493,22 +543,25 @@ def get_current_user(
 
 
 @router.post("/logout")
-def logout_current_session(
+async def logout_current_session(
     request: Request,
     response: Response,
     auth: tuple[UserRecord, UserSessionRecord] = Depends(require_authenticated_session),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, bool]:
-    """Revoke the current bearer session token."""
-    user, _session = auth
+    """Revoke the current bearer session token and disconnect active platform WebSockets."""
+    user, session = auth
     raw_token = extract_bearer_token(request, allow_query=False)
     if raw_token:
         container.store.revoke_user_session(raw_token)
+    disconnect_session = getattr(container.hub, "disconnect_session", None)
+    if disconnect_session is not None:
+        await disconnect_session(session.session_id)
     response.delete_cookie(key=AUTH_COOKIE_NAME, path="/", samesite="lax")
     emit_security_event(
         "auth.logout",
         outcome="ok",
         actor=user.phone_number,
-        metadata={"user_id": user.user_id},
+        metadata={"user_id": user.user_id, "session_id": session.session_id},
     )
     return {"ok": True}

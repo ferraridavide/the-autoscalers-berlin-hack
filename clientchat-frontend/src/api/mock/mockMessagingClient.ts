@@ -7,6 +7,7 @@ import type {
   AuditDetail,
   ChatAttachment,
   ChatMessage,
+  HomeTourVideoUploadResponse,
   MediaUploadResponse,
   MessageListResponse,
   MessagingClient,
@@ -200,6 +201,105 @@ export class MockMessagingClient implements MessagingClient {
     return response
   }
 
+  async uploadHomeTourVideo(
+    threadId: string,
+    file: File,
+    opts?: {
+      zoneName?: string
+      note?: string
+      onProgress?: (percent: number) => void
+    }
+  ): Promise<HomeTourVideoUploadResponse> {
+    const audit = this.findAuditByThread(threadId)
+    if (!audit) throw new Error(`Unknown thread ${threadId}`)
+    if (['pending_contact', 'in_progress', 'more_requested'].includes(audit.status)) {
+      throw new Error('Please complete all questionnaire steps before uploading a home tour video.')
+    }
+
+    opts?.onProgress?.(20)
+    await new Promise((r) => window.setTimeout(r, 220))
+    opts?.onProgress?.(70)
+    await new Promise((r) => window.setTimeout(r, 220))
+    opts?.onProgress?.(100)
+
+    const now = new Date().toISOString()
+    const zone = opts?.zoneName?.trim() || 'Solar Installation Room'
+    const sizeLabel =
+      file.size < 1024 * 1024
+        ? `${Math.max(1, Math.round(file.size / 1024))} KB`
+        : `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+    const homeownerMsg: ChatMessage = {
+      message_id: `msg_ht_${Math.random().toString(36).slice(2, 10)}`,
+      thread_id: threadId,
+      audit_id: audit.audit_id,
+      sender: { role: 'homeowner', name: audit.homeowner_name || this.currentName },
+      text:
+        `POV home tour video uploaded: ${file.name} (${sizeLabel}) — ${zone}.` +
+        (opts?.note?.trim() ? `\nNote: ${opts.note.trim()}` : ''),
+      attachments: [],
+      point_id: 'home_tour_video',
+      delivery_status: 'read',
+      created_at: now,
+    }
+    const assistantMsg: ChatMessage = {
+      message_id: `msg_ht_ack_${Math.random().toString(36).slice(2, 10)}`,
+      thread_id: threadId,
+      audit_id: audit.audit_id,
+      sender: { role: 'agent', name: 'SiteCheck Assistant' },
+      text: `Thank you! We received your POV home tour video (${file.name}) for ${zone}. We've attached it to your site check and started generating a 3D room view so your installer can inspect the installation space.`,
+      attachments: [],
+      point_id: 'home_tour_video',
+      delivery_status: 'delivered',
+      created_at: new Date().toISOString(),
+    }
+
+    mockStore.mutate((draft) => {
+      const a = draft.audits[audit.audit_id]
+      if (!a) return
+      a.messages.push(homeownerMsg, assistantMsg)
+      a.updated_at = assistantMsg.created_at
+      a.session.updated_at = assistantMsg.created_at
+      a.session.version += 1
+    })
+
+    const latest = mockStore.getSnapshot().audits[audit.audit_id]
+    this.emitLocal({ id: makeEventId(), type: 'message.received', ts: now, payload: { message: homeownerMsg } })
+    this.emitLocal({
+      id: makeEventId(),
+      type: 'message.received',
+      ts: assistantMsg.created_at,
+      payload: { message: assistantMsg },
+    })
+    if (latest) {
+      const summary = toThreadSummary(latest)
+      this.emitLocal({
+        id: makeEventId(),
+        type: 'thread.updated',
+        ts: assistantMsg.created_at,
+        payload: {
+          thread_id: threadId,
+          status: summary.status,
+          home_tour_status: summary.home_tour_status,
+          completed_points: latest.checklist.completed_points,
+          total_points: latest.checklist.total_points,
+        },
+      })
+    }
+
+    return {
+      thread_id: threadId,
+      audit_id: audit.audit_id,
+      home_tour_status: 'uploaded',
+      scene3d_job_id: `s3d_mock_${Math.random().toString(36).slice(2, 10)}`,
+      scene3d_status: 'queued',
+      zone_name: zone,
+      filename: file.name,
+      size_bytes: file.size,
+      homeowner_message: homeownerMsg,
+      assistant_message: assistantMsg,
+    }
+  }
+
   sendMessage(payload: SendMessagePayload): void {
     const audit = this.findAuditByThread(payload.thread_id)
     if (!audit) {
@@ -232,6 +332,15 @@ export class MockMessagingClient implements MessagingClient {
       }
     })
 
+    const normalizedText = (payload.text ?? '').trim().toLowerCase()
+    const isCompletedAudit = !['pending_contact', 'in_progress', 'more_requested'].includes(
+      audit.status
+    )
+    const isHomeTourSkip =
+      isCompletedAudit &&
+      attachments.length === 0 &&
+      (normalizedText.includes('skip home tour') || normalizedText === 'skip for now')
+
     const homeownerMsg: ChatMessage = {
       message_id: messageId,
       client_msg_id: payload.client_msg_id,
@@ -240,10 +349,66 @@ export class MockMessagingClient implements MessagingClient {
       sender: { role: 'homeowner', name: audit.homeowner_name || this.currentName },
       text: payload.text ?? null,
       attachments,
-      point_id: audit.session.agent.current_point_id ?? null,
+      point_id: isHomeTourSkip ? 'home_tour_video' : (audit.session.agent.current_point_id ?? null),
       reply_to_message_id: payload.reply_to_message_id ?? null,
       delivery_status: attachments.length > 0 ? 'processing' : 'sent',
       created_at: now,
+    }
+
+    if (isHomeTourSkip) {
+      const ackMsg: ChatMessage = {
+        message_id: `msg_ht_skip_${Math.random().toString(36).slice(2, 10)}`,
+        thread_id: payload.thread_id,
+        audit_id: audit.audit_id,
+        sender: { role: 'agent', name: 'SiteCheck Assistant' },
+        text: "No problem at all! Your completed site check is already with your installer for review. If you're able to record a quick POV video of the installation room later, you can upload it here anytime.",
+        attachments: [],
+        point_id: 'home_tour_video',
+        delivery_status: 'delivered',
+        created_at: new Date().toISOString(),
+      }
+      mockStore.mutate((draft) => {
+        const a = draft.audits[audit.audit_id]
+        if (!a) return
+        a.messages.push(homeownerMsg, ackMsg)
+        a.updated_at = ackMsg.created_at
+        a.session.updated_at = ackMsg.created_at
+        a.session.version += 1
+      })
+      this.emitLocal({
+        id: makeEventId(),
+        type: 'message.ack',
+        ts: now,
+        payload: {
+          client_msg_id: payload.client_msg_id,
+          message_id: messageId,
+          thread_id: payload.thread_id,
+          delivery_status: 'sent',
+        },
+      })
+      this.emitLocal({
+        id: makeEventId(),
+        type: 'message.received',
+        ts: ackMsg.created_at,
+        payload: { message: ackMsg },
+      })
+      const latest = mockStore.getSnapshot().audits[audit.audit_id]
+      if (latest) {
+        const summary = toThreadSummary(latest)
+        this.emitLocal({
+          id: makeEventId(),
+          type: 'thread.updated',
+          ts: ackMsg.created_at,
+          payload: {
+            thread_id: payload.thread_id,
+            status: summary.status,
+            home_tour_status: summary.home_tour_status,
+            completed_points: latest.checklist.completed_points,
+            total_points: latest.checklist.total_points,
+          },
+        })
+      }
+      return
     }
 
     mockStore.mutate((draft) => {
@@ -324,12 +489,12 @@ export class MockMessagingClient implements MessagingClient {
     const threadId = overrides?.thread_id ?? `thr_demo_${idSuffix}`
     const address = 'Sonnenallee 88, 12045 Berlin'
 
-    const openingText = `Hi ${this.currentName}! Sonne & Wärme Berlin started your remote site check for ${address}. First, please open the door of your meter cabinet without touching anything inside, and send one clear photo like the example below.`
+    const openingText = `Hi ${this.currentName}! Sonne & Wärme Berlin started your SiteCheck for ${address}. First, please open the door of your meter cabinet without touching anything inside, and send one clear photo like the example below.`
     const openingMsg: ChatMessage = {
       message_id: `msg_open_${idSuffix}`,
       thread_id: threadId,
       audit_id: auditId,
-      sender: { role: 'agent', name: 'Reonic Site Assistant' },
+      sender: { role: 'agent', name: 'SiteCheck Assistant' },
       text: openingText,
       attachments: [
         {
@@ -423,7 +588,7 @@ export class MockMessagingClient implements MessagingClient {
       ts: now,
       payload: {
         thread,
-        title: 'New Site Check Request',
+        title: 'New SiteCheck Request',
         body: `${thread.installer_company} wants to start your site check for ${address}.`,
       },
     })
@@ -532,7 +697,7 @@ export class MockMessagingClient implements MessagingClient {
         })
       } else {
         replyText =
-          'Awesome, all required photos are clear! I have submitted your completed site check to your installer for review.'
+          'Awesome, all required photos are clear! I have submitted your completed site check to your installer for review.\n\nOne last optional task (if possible): since all questionnaires are now complete, could you upload a short POV video of your house showing all views of the room where you want to install the solar component?'
         nextAgentState = 'ready_for_review'
         nextStatus = 'submitted'
         completedPoints = 3
@@ -555,7 +720,7 @@ export class MockMessagingClient implements MessagingClient {
         message_id: `msg_ag_${Math.random().toString(36).slice(2, 10)}`,
         thread_id: threadId,
         audit_id: auditId,
-        sender: { role: 'agent', name: 'Reonic Site Assistant' },
+        sender: { role: 'agent', name: 'SiteCheck Assistant' },
         text: replyText,
         attachments: [
           {
@@ -569,6 +734,21 @@ export class MockMessagingClient implements MessagingClient {
         ],
         point_id: nextPointId,
         delivery_status: 'delivered',
+        quick_replies:
+          nextStatus === 'submitted'
+            ? [
+                {
+                  id: 'qr_home_tour_upload',
+                  label: 'Upload POV home tour video',
+                  value: 'upload_home_tour_video',
+                },
+                {
+                  id: 'qr_home_tour_skip',
+                  label: 'Skip for now',
+                  value: 'Skip home tour video for now',
+                },
+              ]
+            : undefined,
         created_at: now,
       }
 
@@ -600,13 +780,15 @@ export class MockMessagingClient implements MessagingClient {
         payload: { message: agentMsg },
       })
       if (latest) {
+        const latestSummary = toThreadSummary(latest)
         this.emitLocal({
           id: makeEventId(),
           type: 'thread.updated',
           ts: now,
           payload: {
             thread_id: threadId,
-            status: toThreadSummary(latest).status,
+            status: latestSummary.status,
+            home_tour_status: latestSummary.home_tour_status,
             completed_points: latest.checklist.completed_points,
             total_points: latest.checklist.total_points,
           },

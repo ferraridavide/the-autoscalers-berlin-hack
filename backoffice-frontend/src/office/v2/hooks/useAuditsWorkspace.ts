@@ -42,7 +42,7 @@ import {
   downloadJsonFile,
 } from '../../contextJson'
 
-const DEFAULT_OPERATOR_NAME = 'Reonic Engineer'
+const DEFAULT_OPERATOR_NAME = 'SiteCheck Engineer'
 const FALLBACK_POLL_INTERVAL_MS = 15_000
 const MAX_VISIBLE_TOASTS = 5
 

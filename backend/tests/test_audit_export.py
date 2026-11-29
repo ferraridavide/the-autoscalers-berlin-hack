@@ -58,7 +58,7 @@ class _StubAgent:
     allow_live_tavily = False
 
     def __init__(self) -> None:
-        self._sender = MessageSender(role="agent", name="Reonic Site Assistant")
+        self._sender = MessageSender(role="agent", name="SiteCheck Assistant")
 
     def _msg(self, audit: AuditDetail, text: str, point_id: str | None = None) -> ChatMessage:
         return ChatMessage(
@@ -198,6 +198,7 @@ def _build_app(
         auto_enrich_property=False,
         auth_required=auth_required,
         auth_otp_cooldown_seconds=0,
+        backoffice_allowed_phones=("+4915123456789",),
         export_api_key=export_api_key,
     )
     return create_app(
@@ -369,7 +370,7 @@ def test_export_audit_self_guided_lifecycle_and_download(tmp_path: Path) -> None
         rm = client.post(
             f"/api/v1/audits/{audit_id}/request-more",
             headers=headers,
-            json={"by": "Reonic Engineer", "point_ids": ["pv_meter_cabinet"], "note": "Need closer angle"},
+            json={"by": "SiteCheck Engineer", "point_ids": ["pv_meter_cabinet"], "note": "Need closer angle"},
         )
         assert rm.status_code == 200
         reopened_export = client.get(f"/api/v1/audits/{audit_id}/export", headers=headers).json()

@@ -23,6 +23,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import cv2
@@ -1533,7 +1534,19 @@ class Scene3DService:
             return job
         if not job.gcs_scene_uri:
             return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
-        parsed = self._parse_gcs_uri(job.gcs_scene_uri)
+        try:
+            validated_uri = self._validate_job_gcs_uri(job.gcs_scene_uri, job)
+        except Scene3DValidationError as exc:
+            logger.warning("Refusing unvalidated GCS sync for %s: %s", job.job_id, exc)
+            emit_security_event(
+                "scene3d.gcs_uri_rejected",
+                outcome="denied",
+                audit_id=job.audit_id,
+                detail=f"Rejected stored gcs_scene_uri during GCS sync: {exc}",
+                metadata={"job_id": job.job_id, "operation": "sync_from_gcs"},
+            )
+            return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
+        parsed = self._parse_gcs_uri(validated_uri)
         if parsed is None:
             return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
 
@@ -1542,6 +1555,12 @@ class Scene3DService:
         meta_blob_name = f"{prefix}/metadata.json"
         err_blob_name = f"{prefix}/error.json"
         progress_blob_name = f"{prefix}/progress.json"
+        try:
+            for candidate_blob in (meta_blob_name, err_blob_name, progress_blob_name):
+                self._validate_job_gcs_uri(f"gs://{bucket_name}/{candidate_blob}", job)
+        except Scene3DValidationError as exc:
+            logger.warning("Refusing derived GCS sync path for %s: %s", job.job_id, exc)
+            return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
 
         try:
             client = self._get_gcs_client()
@@ -1643,7 +1662,17 @@ class Scene3DService:
             updates["gaussian_count"] = prog["gaussian_count"]
         thumb_uri = prog.get("thumbnail_uri")
         if isinstance(thumb_uri, str) and thumb_uri and not job.thumbnail_url:
-            updates["thumbnail_url"] = thumb_uri
+            try:
+                updates["thumbnail_url"] = self._validate_webhook_asset_url(thumb_uri, job)
+            except Scene3DValidationError as exc:
+                logger.warning("Ignoring invalid thumbnail_uri in GCS progress for %s: %s", job.job_id, exc)
+                emit_security_event(
+                    "scene3d.gcs_uri_rejected",
+                    outcome="denied",
+                    audit_id=job.audit_id,
+                    detail=f"Rejected thumbnail_uri in progress.json: {exc}",
+                    metadata={"job_id": job.job_id, "operation": "apply_gcs_progress"},
+                )
         if status_val == "failed":
             updates["error_message"] = str(prog.get("error") or prog.get("error_message") or "Worker failed")
 
@@ -1680,6 +1709,40 @@ class Scene3DService:
         raw_qm = meta.get("quality_metrics")
         metrics_dict = raw_qm if isinstance(raw_qm, dict) else {}
 
+        raw_scene_spz_uri = meta.get("scene_spz_uri")
+        if raw_scene_spz_uri is not None:
+            try:
+                validated_scene_uri = self._validate_job_gcs_uri(str(raw_scene_spz_uri), job)
+            except Scene3DValidationError as exc:
+                emit_security_event(
+                    "scene3d.gcs_uri_rejected",
+                    outcome="denied",
+                    audit_id=job.audit_id,
+                    detail=f"Rejected scene_spz_uri in metadata.json: {exc}",
+                    metadata={"job_id": job.job_id, "operation": "apply_gcs_metadata"},
+                )
+                raise
+        elif job.gcs_scene_uri is not None:
+            validated_scene_uri = self._validate_job_gcs_uri(job.gcs_scene_uri, job)
+        else:
+            validated_scene_uri = None
+
+        raw_thumb_uri = meta.get("thumbnail_uri")
+        if raw_thumb_uri is not None and str(raw_thumb_uri).strip():
+            try:
+                validated_thumb_url = self._validate_webhook_asset_url(str(raw_thumb_uri), job)
+            except Scene3DValidationError as exc:
+                emit_security_event(
+                    "scene3d.gcs_uri_rejected",
+                    outcome="denied",
+                    audit_id=job.audit_id,
+                    detail=f"Rejected thumbnail_uri in metadata.json: {exc}",
+                    metadata={"job_id": job.job_id, "operation": "apply_gcs_metadata"},
+                )
+                raise
+        else:
+            validated_thumb_url = f"/api/v1/scenes3d/jobs/{job.job_id}/asset/thumbnail.jpg"
+
         updates: dict[str, Any] = {
             "status": "ready",
             "progress_pct": 100,
@@ -1703,9 +1766,8 @@ class Scene3DService:
                 updated_at=str(meta.get("completed_at") or _utc_now_iso()),
             ),
             "scene_url": f"/api/v1/scenes3d/jobs/{job.job_id}/asset/scene.spz",
-            "thumbnail_url": meta.get("thumbnail_uri")
-            or f"/api/v1/scenes3d/jobs/{job.job_id}/asset/thumbnail.jpg",
-            "gcs_scene_uri": meta.get("scene_spz_uri") or job.gcs_scene_uri,
+            "thumbnail_url": validated_thumb_url,
+            "gcs_scene_uri": validated_scene_uri,
             "gaussian_count": meta.get("gaussian_count"),
             "file_size_bytes": meta.get("file_size_bytes"),
             "metric_scale_calibrated": bool(meta.get("metric_scale_calibrated", False)),
@@ -1716,33 +1778,113 @@ class Scene3DService:
         return self._update_job(job.job_id, **updates)
 
     def _hydrate_job_urls(self, job: Scene3DJob) -> Scene3DJob:
-        """Sign GCS GET URLs on read when `gcs_scene_uri` (or gs:// thumbnail) is set."""
+        """Validate stored URIs and sign GCS GET URLs on read when valid."""
         updated = job.model_copy(deep=True)
-        if updated.gcs_scene_uri and updated.gcs_scene_uri.startswith("gs://"):
-            parsed = self._parse_gcs_uri(updated.gcs_scene_uri)
+        signed_scene_url = False
+
+        if updated.gcs_scene_uri:
+            try:
+                validated_scene_uri = self._validate_job_gcs_uri(updated.gcs_scene_uri, updated)
+                parsed = self._parse_gcs_uri(validated_scene_uri)
+            except Scene3DValidationError as exc:
+                logger.warning("Refusing to sign unvalidated gcs_scene_uri for %s: %s", updated.job_id, exc)
+                emit_security_event(
+                    "scene3d.gcs_uri_rejected",
+                    outcome="denied",
+                    audit_id=updated.audit_id,
+                    detail=f"Refused signing invalid stored gcs_scene_uri: {exc}",
+                    metadata={"job_id": updated.job_id, "field": "gcs_scene_uri"},
+                )
+                updated.gcs_scene_uri = None
+                parsed = None
             if parsed is not None:
                 try:
                     updated.scene_url = self._sign_gcs_url(
                         parsed[0], parsed[1], method="GET", expiration_seconds=3600
                     )
+                    signed_scene_url = True
                 except Scene3DUnavailableError:
                     # Keep stored scene_url when running without live GCP signing credentials
                     logger.debug(
                         "Skipping GCS GET signing for %s (credentials/SDK unavailable)",
                         updated.job_id,
                     )
-        if updated.thumbnail_url and updated.thumbnail_url.startswith("gs://"):
-            parsed_thumb = self._parse_gcs_uri(updated.thumbnail_url)
-            if parsed_thumb is not None:
+
+        if not signed_scene_url and updated.scene_url:
+            if updated.scene_url.strip().lower().startswith("gs://"):
                 try:
-                    updated.thumbnail_url = self._sign_gcs_url(
-                        parsed_thumb[0], parsed_thumb[1], method="GET", expiration_seconds=3600
+                    validated_scene = self._validate_job_gcs_uri(updated.scene_url, updated)
+                    parsed_scene = self._parse_gcs_uri(validated_scene)
+                    if parsed_scene is not None:
+                        try:
+                            updated.scene_url = self._sign_gcs_url(
+                                parsed_scene[0], parsed_scene[1], method="GET", expiration_seconds=3600
+                            )
+                        except Scene3DUnavailableError:
+                            logger.debug("Skipping GCS scene_url signing for %s", updated.job_id)
+                except Scene3DValidationError as exc:
+                    logger.warning("Clearing invalid stored scene_url for %s: %s", updated.job_id, exc)
+                    emit_security_event(
+                        "scene3d.gcs_uri_rejected",
+                        outcome="denied",
+                        audit_id=updated.audit_id,
+                        detail=f"Cleared invalid stored scene_url: {exc}",
+                        metadata={"job_id": updated.job_id, "field": "scene_url"},
                     )
-                except Scene3DUnavailableError:
-                    logger.debug(
-                        "Skipping GCS thumbnail GET signing for %s",
-                        updated.job_id,
+                    updated.scene_url = None
+            else:
+                try:
+                    updated.scene_url = self._validate_webhook_asset_url(updated.scene_url, updated)
+                except Scene3DValidationError as exc:
+                    logger.warning("Clearing invalid stored scene_url for %s: %s", updated.job_id, exc)
+                    emit_security_event(
+                        "scene3d.gcs_uri_rejected",
+                        outcome="denied",
+                        audit_id=updated.audit_id,
+                        detail=f"Cleared invalid stored scene_url: {exc}",
+                        metadata={"job_id": updated.job_id, "field": "scene_url"},
                     )
+                    updated.scene_url = None
+
+        if updated.thumbnail_url:
+            if updated.thumbnail_url.strip().lower().startswith("gs://"):
+                try:
+                    validated_thumb = self._validate_job_gcs_uri(updated.thumbnail_url, updated)
+                    parsed_thumb = self._parse_gcs_uri(validated_thumb)
+                except Scene3DValidationError as exc:
+                    logger.warning("Refusing to sign unvalidated thumbnail_url for %s: %s", updated.job_id, exc)
+                    emit_security_event(
+                        "scene3d.gcs_uri_rejected",
+                        outcome="denied",
+                        audit_id=updated.audit_id,
+                        detail=f"Refused signing invalid stored thumbnail_url: {exc}",
+                        metadata={"job_id": updated.job_id, "field": "thumbnail_url"},
+                    )
+                    updated.thumbnail_url = None
+                    parsed_thumb = None
+                if parsed_thumb is not None:
+                    try:
+                        updated.thumbnail_url = self._sign_gcs_url(
+                            parsed_thumb[0], parsed_thumb[1], method="GET", expiration_seconds=3600
+                        )
+                    except Scene3DUnavailableError:
+                        logger.debug(
+                            "Skipping GCS thumbnail GET signing for %s",
+                            updated.job_id,
+                        )
+            else:
+                try:
+                    updated.thumbnail_url = self._validate_webhook_asset_url(updated.thumbnail_url, updated)
+                except Scene3DValidationError as exc:
+                    logger.warning("Clearing invalid stored thumbnail_url for %s: %s", updated.job_id, exc)
+                    emit_security_event(
+                        "scene3d.gcs_uri_rejected",
+                        outcome="denied",
+                        audit_id=updated.audit_id,
+                        detail=f"Cleared invalid stored thumbnail_url: {exc}",
+                        metadata={"job_id": updated.job_id, "field": "thumbnail_url"},
+                    )
+                    updated.thumbnail_url = None
         return updated
 
     # ------------------------------------------------------------------
@@ -2019,12 +2161,15 @@ class Scene3DService:
             raise
 
         if job.execution_mode == "gcp" and job.gcs_video_uri:
+            validated_video_uri = self._validate_job_gcs_uri(
+                job.gcs_video_uri, job, bucket_kind="raw"
+            )
             raw_ct = (content_type or "").split(";")[0].strip().lower()
             if raw_ct and raw_ct not in ("application/octet-stream", "multipart/form-data"):
                 resolved_ct = raw_ct
             else:
                 resolved_ct = ASSET_MEDIA_TYPES.get(Path(safe_name).suffix.lower(), "video/mp4")
-            self._upload_file_to_gcs(job.gcs_video_uri, video_path, resolved_ct)
+            self._upload_file_to_gcs(validated_video_uri, video_path, resolved_ct)
 
         return self._update_job(
             job_id,
@@ -2060,12 +2205,15 @@ class Scene3DService:
         tmp_path.replace(video_path)
 
         if job.execution_mode == "gcp" and job.gcs_video_uri:
+            validated_video_uri = self._validate_job_gcs_uri(
+                job.gcs_video_uri, job, bucket_kind="raw"
+            )
             raw_ct = (content_type or "").split(";")[0].strip().lower()
             if raw_ct and raw_ct not in ("application/octet-stream", "multipart/form-data"):
                 resolved_ct = raw_ct
             else:
                 resolved_ct = ASSET_MEDIA_TYPES.get(Path(safe_name).suffix.lower(), "video/mp4")
-            self._upload_bytes_to_gcs(job.gcs_video_uri, data, resolved_ct)
+            self._upload_bytes_to_gcs(validated_video_uri, data, resolved_ct)
 
         return self._update_job(
             job_id,
@@ -2149,6 +2297,11 @@ class Scene3DService:
         else:
             webhook_url = ""
 
+        validated_video_uri = (
+            self._validate_job_gcs_uri(job.gcs_video_uri, job, bucket_kind="raw")
+            if job.gcs_video_uri
+            else ""
+        )
         output_prefix = f"gs://{env['scenes_bucket']}/scenes/{job.audit_id}/{job.job_id}"
         run_url = (
             f"https://run.googleapis.com/v2/projects/{env['project_id']}"
@@ -2163,7 +2316,7 @@ class Scene3DService:
                             {"name": "AUDIT_ID", "value": job.audit_id},
                             {"name": "ZONE_NAME", "value": job.zone_name},
                             {"name": "PIPELINE_PRESET", "value": job.preset},
-                            {"name": "INPUT_VIDEO_GCS_URI", "value": job.gcs_video_uri or ""},
+                            {"name": "INPUT_VIDEO_GCS_URI", "value": validated_video_uri},
                             {"name": "OUTPUT_GCS_PREFIX", "value": output_prefix},
                             {"name": "WEBHOOK_URL", "value": webhook_url},
                             {"name": "WEBHOOK_SECRET", "value": env["webhook_secret"]},
@@ -2399,39 +2552,142 @@ class Scene3DService:
             except Exception:
                 pass
 
-    def _validate_job_gcs_uri(self, uri: str, job: Scene3DJob) -> str:
-        """Ensure a GCS URI belongs strictly to the configured scenes bucket & job prefix."""
-        parsed = self._parse_gcs_uri(uri)
+    def _validate_job_gcs_uri(
+        self,
+        uri: str,
+        job: Scene3DJob,
+        *,
+        bucket_kind: Literal["scenes", "raw"] = "scenes",
+    ) -> str:
+        """Ensure a GCS URI belongs strictly to the configured bucket & job-scoped prefix."""
+        if not isinstance(uri, str):
+            raise Scene3DValidationError("Invalid GCS URI.")
+        cleaned = uri.strip()
+        if not cleaned or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in cleaned):
+            raise Scene3DValidationError("Invalid GCS URI.")
+        if any(ch in cleaned for ch in ("?", "#", "\\", "%", "\x00")):
+            raise Scene3DValidationError("GCS URI contains forbidden characters.")
+
+        parsed = self._parse_gcs_uri(cleaned)
         if parsed is None:
-            raise Scene3DValidationError(f"Invalid GCS URI: {uri}")
+            raise Scene3DValidationError(f"Invalid GCS URI: {cleaned}")
         bucket_name, blob_name = parsed
-        expected_bucket = self._gcp_env()["scenes_bucket"]
+
+        env = self._gcp_env()
+        if bucket_kind == "raw":
+            expected_bucket = env["raw_bucket"]
+            expected_root = "uploads"
+            bucket_env_name = "GCP_3DGS_RAW_BUCKET"
+        else:
+            expected_bucket = env["scenes_bucket"]
+            expected_root = "scenes"
+            bucket_env_name = "GCP_3DGS_SCENES_BUCKET"
+
         if not expected_bucket or bucket_name != expected_bucket:
             raise Scene3DValidationError(
-                "GCS URI bucket does not match configured GCP_3DGS_SCENES_BUCKET."
+                f"GCS URI bucket does not match configured {bucket_env_name}."
             )
         if not SAFE_ID_RE.match(job.audit_id) or not SAFE_ID_RE.match(job.job_id):
             raise Scene3DValidationError("Invalid job or audit identifier.")
-        expected_prefix = f"scenes/{job.audit_id}/{job.job_id}/"
-        if (
-            ".." in blob_name.split("/")
-            or "\\" in blob_name
-            or "\x00" in blob_name
-            or not blob_name.startswith(expected_prefix)
-        ):
+
+        expected_prefix = f"{expected_root}/{job.audit_id}/{job.job_id}/"
+        if not blob_name.startswith(expected_prefix):
             raise Scene3DValidationError(
                 f"GCS URI path must stay within {expected_prefix}."
             )
-        return uri
+        relative = blob_name[len(expected_prefix) :]
+        if not relative:
+            raise Scene3DValidationError(
+                f"GCS URI must reference an object inside {expected_prefix}."
+            )
+        segments = relative.split("/")
+        if len(segments) > 4:
+            raise Scene3DValidationError("GCS URI path depth exceeds allowed limit.")
+        for seg in segments:
+            if not seg or seg in (".", "..") or ".." in seg or not SAFE_FILENAME_RE.match(seg):
+                raise Scene3DValidationError(
+                    f"GCS URI path must stay within {expected_prefix}."
+                )
+        return cleaned
 
     def _validate_webhook_asset_url(self, url: str, job: Scene3DJob) -> str:
+        """Validate a webhook or stored asset URL, enforcing bucket and job-prefix scoping."""
+        if not isinstance(url, str):
+            raise Scene3DValidationError("Invalid asset URL.")
         cleaned = url.strip()
-        if cleaned.startswith("gs://"):
+        if not cleaned or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in cleaned):
+            raise Scene3DValidationError("Invalid asset URL.")
+
+        lowered = cleaned.lower()
+        if lowered.startswith("gs://"):
             return self._validate_job_gcs_uri(cleaned, job)
-        if cleaned.startswith(f"/api/v1/scenes3d/jobs/{job.job_id}/asset/"):
+
+        if cleaned.startswith("/"):
+            if not SAFE_ID_RE.match(job.job_id):
+                raise Scene3DValidationError("Invalid job identifier.")
+            expected_api_prefix = f"/api/v1/scenes3d/jobs/{job.job_id}/asset/"
+            if not cleaned.startswith(expected_api_prefix):
+                raise Scene3DValidationError(
+                    "Relative asset URL must stay within the job's own asset path."
+                )
+            filename = cleaned[len(expected_api_prefix) :]
+            if (
+                not filename
+                or "/" in filename
+                or "\\" in filename
+                or ".." in filename
+                or "?" in filename
+                or "#" in filename
+                or "%" in filename
+                or "\x00" in filename
+                or not SAFE_FILENAME_RE.match(filename)
+            ):
+                raise Scene3DValidationError("Invalid asset filename in relative asset URL.")
             return cleaned
-        if cleaned.startswith("https://"):
-            return cleaned
+
+        if lowered.startswith("https://"):
+            if any(ch in cleaned for ch in ("?", "#", "\\", "%", "\x00")):
+                raise Scene3DValidationError(
+                    "HTTPS asset URL contains forbidden query, fragment, or encoding characters."
+                )
+            parts = urlsplit(cleaned)
+            if (
+                parts.scheme != "https"
+                or parts.username is not None
+                or parts.password is not None
+                or parts.port is not None
+                or parts.query
+                or parts.fragment
+            ):
+                raise Scene3DValidationError(
+                    "HTTPS asset URL must not include credentials, ports, queries, or fragments."
+                )
+            hostname = (parts.hostname or "").lower()
+            expected_bucket = self._gcp_env()["scenes_bucket"]
+            if not expected_bucket:
+                raise Scene3DValidationError(
+                    "HTTPS GCS asset URL rejected because GCP_3DGS_SCENES_BUCKET is not configured."
+                )
+            raw_path = parts.path or ""
+            if not raw_path.startswith("/") or raw_path.startswith("//"):
+                raise Scene3DValidationError("Invalid HTTPS GCS asset URL path.")
+
+            if hostname == "storage.googleapis.com":
+                path_rest = raw_path[1:]
+                if "/" not in path_rest:
+                    raise Scene3DValidationError("HTTPS GCS asset URL is missing bucket or object path.")
+                bucket_name, blob_name = path_rest.split("/", 1)
+                self._validate_job_gcs_uri(f"gs://{bucket_name}/{blob_name}", job)
+                return cleaned
+            if hostname == f"{expected_bucket.lower()}.storage.googleapis.com":
+                blob_name = raw_path[1:]
+                self._validate_job_gcs_uri(f"gs://{expected_bucket}/{blob_name}", job)
+                return cleaned
+
+            raise Scene3DValidationError(
+                "HTTPS asset URL must target the configured GCS scenes bucket and job prefix."
+            )
+
         raise Scene3DValidationError("Unsupported asset URL scheme in 3DGS webhook payload.")
 
     def handle_webhook(
@@ -2443,11 +2699,20 @@ class Scene3DService:
     ) -> Scene3DJob:
         expected_secret = self._gcp_env()["webhook_secret"]
         if not expected_secret:
+            emit_security_event(
+                "scene3d.webhook_disabled",
+                outcome="denied",
+                audit_id="system",
+                detail="3DGS webhook rejected because GCP_3DGS_WEBHOOK_SECRET is not configured",
+                metadata={"job_id": job_id},
+            )
             raise Scene3DUnavailableError(
                 "3DGS webhook is disabled because GCP_3DGS_WEBHOOK_SECRET is not configured."
             )
         provided = (secret_header or "").strip()
-        if not provided or not hmac.compare_digest(provided, expected_secret):
+        if not provided or not hmac.compare_digest(
+            provided.encode("utf-8"), expected_secret.encode("utf-8")
+        ):
             emit_security_event(
                 "scene3d.webhook_auth_failed",
                 outcome="denied",
@@ -2463,14 +2728,42 @@ class Scene3DService:
         updates: dict[str, Any] = {}
         meta = payload.metadata or {}
 
+        # Validate every supplied URI/URL field strictly before applying any state changes
+        validated_scene_uri: str | None = None
+        for raw_scene_uri in (
+            payload.gcs_scene_uri,
+            payload.scene_spz_uri,
+            meta.get("gcs_scene_uri"),
+            meta.get("scene_spz_uri"),
+        ):
+            if raw_scene_uri is not None:
+                candidate = self._validate_job_gcs_uri(str(raw_scene_uri), existing)
+                if validated_scene_uri is None:
+                    validated_scene_uri = candidate
+
+        validated_scene_url: str | None = None
+        if payload.scene_url is not None:
+            validated_scene_url = self._validate_webhook_asset_url(str(payload.scene_url), existing)
+
+        validated_thumb_url: str | None = None
+        for raw_thumb_uri in (
+            payload.thumbnail_url,
+            payload.gcs_thumbnail_uri,
+            payload.thumbnail_uri,
+            meta.get("thumbnail_url"),
+            meta.get("gcs_thumbnail_uri"),
+            meta.get("thumbnail_uri"),
+        ):
+            if raw_thumb_uri is not None:
+                candidate_thumb = self._validate_webhook_asset_url(str(raw_thumb_uri), existing)
+                if validated_thumb_url is None:
+                    validated_thumb_url = candidate_thumb
+
         for field_name in (
             "status",
             "progress_pct",
             "stage_message",
-            "scene_url",
             "scene_format",
-            "thumbnail_url",
-            "gcs_scene_uri",
             "gaussian_count",
             "file_size_bytes",
             "metric_scale_calibrated",
@@ -2552,22 +2845,12 @@ class Scene3DService:
                 updated_at=_utc_now_iso(),
             )
 
-        scene_uri = payload.gcs_scene_uri or payload.scene_spz_uri or meta.get("scene_spz_uri")
-        if scene_uri is not None:
-            updates["gcs_scene_uri"] = self._validate_job_gcs_uri(str(scene_uri), existing)
-
-        if "scene_url" in updates and updates["scene_url"] is not None:
-            updates["scene_url"] = self._validate_webhook_asset_url(
-                str(updates["scene_url"]), existing
-            )
-
-        thumb_uri = payload.gcs_thumbnail_uri or payload.thumbnail_uri or meta.get("thumbnail_uri")
-        if thumb_uri is not None and "thumbnail_url" not in updates:
-            updates["thumbnail_url"] = self._validate_webhook_asset_url(str(thumb_uri), existing)
-        elif "thumbnail_url" in updates and updates["thumbnail_url"] is not None:
-            updates["thumbnail_url"] = self._validate_webhook_asset_url(
-                str(updates["thumbnail_url"]), existing
-            )
+        if validated_scene_uri is not None:
+            updates["gcs_scene_uri"] = validated_scene_uri
+        if validated_scene_url is not None:
+            updates["scene_url"] = validated_scene_url
+        if validated_thumb_url is not None:
+            updates["thumbnail_url"] = validated_thumb_url
 
         if "gaussian_count" not in updates and isinstance(meta.get("gaussian_count"), int):
             updates["gaussian_count"] = meta["gaussian_count"]
@@ -2650,26 +2933,52 @@ class Scene3DService:
                     parsed = self._parse_gcs_uri(validated_uri)
                 except Scene3DValidationError as exc:
                     logger.warning("Refusing unvalidated GCS asset download for %s: %s", job_id, exc)
+                    emit_security_event(
+                        "scene3d.gcs_uri_rejected",
+                        outcome="denied",
+                        audit_id=job.audit_id,
+                        detail=f"Refused GCS asset download for unvalidated gcs_scene_uri: {exc}",
+                        metadata={"job_id": job_id, "filename": filename},
+                    )
                     parsed = None
                 if parsed is not None:
                     bucket_name, scene_blob = parsed
                     prefix = scene_blob.rsplit("/", 1)[0]
                     target_blob = f"{prefix}/{filename}"
                     try:
-                        client = self._get_gcs_client()
-                        blob = client.bucket(bucket_name).blob(target_blob)
-                        if blob.exists():
-                            job_dir.mkdir(parents=True, exist_ok=True)
-                            tmp = candidate.with_suffix(candidate.suffix + ".tmp")
-                            blob.download_to_filename(str(tmp))
-                            tmp.replace(candidate)
-                    except Exception as exc:
+                        self._validate_job_gcs_uri(f"gs://{bucket_name}/{target_blob}", job)
+                    except Scene3DValidationError as exc:
                         logger.warning(
-                            "Failed to download GCS asset gs://%s/%s: %s",
+                            "Refusing derived GCS asset download gs://%s/%s for %s: %s",
                             bucket_name,
                             target_blob,
+                            job_id,
                             exc,
                         )
+                        emit_security_event(
+                            "scene3d.gcs_uri_rejected",
+                            outcome="denied",
+                            audit_id=job.audit_id,
+                            detail=f"Refused derived GCS asset download: {exc}",
+                            metadata={"job_id": job_id, "filename": filename},
+                        )
+                        target_blob = ""
+                    if target_blob:
+                        try:
+                            client = self._get_gcs_client()
+                            blob = client.bucket(bucket_name).blob(target_blob)
+                            if blob.exists():
+                                job_dir.mkdir(parents=True, exist_ok=True)
+                                tmp = candidate.with_suffix(candidate.suffix + ".tmp")
+                                blob.download_to_filename(str(tmp))
+                                tmp.replace(candidate)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to download GCS asset gs://%s/%s: %s",
+                                bucket_name,
+                                target_blob,
+                                exc,
+                            )
 
         if not candidate.exists() or not candidate.is_file():
             raise Scene3DNotFoundError(f"Asset not found: {filename}")

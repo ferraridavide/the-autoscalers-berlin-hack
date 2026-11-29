@@ -898,7 +898,7 @@ def test_schedule_call_decision_automatically_messages_homeowner(tmp_path: Path)
 
             last_msg = decided["messages"][-1]
             assert last_msg["sender"]["role"] == "installer"
-            assert last_msg["sender"]["name"] == "Reonic Engineer"
+            assert last_msg["sender"]["name"] == "SiteCheck Engineer"
             assert "Anna Weber" in last_msg["text"]
             assert "tomorrow between 9:00 AM and 12:00 PM" in last_msg["text"]
             assert [qr["label"] for qr in last_msg["quick_replies"]] == [

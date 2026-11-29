@@ -7,6 +7,7 @@ import {
   setApiMode,
   type ApiMode,
   type ChatAttachment,
+  type HomeTourVideoUploadResponse,
   type MediaUploadResponse,
   type MessagingClient,
   type MessagingServerEvent,
@@ -295,11 +296,18 @@ export function useMessagingSession() {
         }
 
         case 'thread.updated': {
-          const { thread_id, status, completed_points, total_points } = event.payload
+          const { thread_id, status, home_tour_status, completed_points, total_points } =
+            event.payload
           setThreads((prev) =>
             prev.map((t) =>
               t.thread_id === thread_id
-                ? { ...t, status, completed_points, total_points }
+                ? {
+                    ...t,
+                    status,
+                    home_tour_status: home_tour_status ?? t.home_tour_status,
+                    completed_points,
+                    total_points,
+                  }
                 : t
             )
           )
@@ -433,6 +441,41 @@ export function useMessagingSession() {
       const client = clientRef.current
       if (!client) throw new Error('Not connected')
       return client.uploadMedia(file, threadId)
+    },
+    []
+  )
+
+  const uploadHomeTourVideo = useCallback(
+    async (
+      threadId: string,
+      file: File,
+      opts?: {
+        zoneName?: string
+        note?: string
+        onProgress?: (percent: number) => void
+      }
+    ): Promise<HomeTourVideoUploadResponse> => {
+      const client = clientRef.current
+      if (!client) throw new Error('Not connected')
+      const res = await client.uploadHomeTourVideo(threadId, file, opts)
+      setMessagesByThread((prev) => {
+        let next = appendOrUpdateLiveMessage(prev[threadId] ?? [], res.homeowner_message)
+        next = appendOrUpdateLiveMessage(next, res.assistant_message)
+        return { ...prev, [threadId]: next }
+      })
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.thread_id === threadId
+            ? {
+                ...t,
+                home_tour_status: res.home_tour_status,
+                last_message_preview: summarizeMessagePreview(res.assistant_message),
+                last_message_at: res.assistant_message.created_at,
+              }
+            : t
+        )
+      )
+      return res
     },
     []
   )
@@ -615,6 +658,7 @@ export function useMessagingSession() {
     logout,
     selectThread,
     uploadMedia,
+    uploadHomeTourVideo,
     sendMessage,
     setTyping,
     isStartingAudit,

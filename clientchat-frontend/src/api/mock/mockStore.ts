@@ -149,12 +149,33 @@ export function toThreadSummary(audit: AuditDetail): ThreadSummary {
   else if (audit.status === 'more_requested') status = 'more_requested'
   else if (['approved', 'call', 'visit'].includes(audit.status)) status = 'completed'
 
+  const questionnaireDone = !['pending_contact', 'in_progress', 'more_requested'].includes(
+    audit.status
+  )
+  let homeTourStatus: ThreadSummary['home_tour_status'] = 'locked'
+  if (questionnaireDone) {
+    const hasUpload = audit.messages.some(
+      (m) =>
+        m.sender.role === 'homeowner' &&
+        m.point_id === 'home_tour_video' &&
+        (m.text ?? '').toLowerCase().includes('pov home tour video uploaded')
+    )
+    const hasSkip = audit.messages.some(
+      (m) =>
+        m.sender.role === 'homeowner' &&
+        m.point_id === 'home_tour_video' &&
+        (m.text ?? '').toLowerCase().includes('skip')
+    )
+    homeTourStatus = hasUpload ? 'uploaded' : hasSkip ? 'skipped' : 'prompted'
+  }
+
   return {
     thread_id: audit.thread_id,
     audit_id: audit.audit_id,
-    title: `Site Check · ${audit.address}`,
+    title: `SiteCheck · ${audit.address}`,
     installer_company: 'Sonne & Wärme Berlin GmbH',
     status,
+    home_tour_status: homeTourStatus,
     unread_count: audit.session.connection.unread_by_homeowner_count,
     completed_points: audit.checklist.completed_points,
     total_points: audit.checklist.total_points,
@@ -206,7 +227,7 @@ function buildAuditFromFixture(
       audit_id: opts.auditId,
       sender:
         t.speaker === 'bot'
-          ? { role: 'agent', name: 'Reonic Site Assistant' }
+          ? { role: 'agent', name: 'SiteCheck Assistant' }
           : { role: 'homeowner', name: check.homeowner_name ?? 'Homeowner' },
       text: t.text,
       attachments,
@@ -346,15 +367,15 @@ function createInitialSnapshot(): MockStoreSnapshot {
         message_id: 'msg_hoff_001',
         thread_id: 'thr_hoffmann_003',
         audit_id: 'aud_hoffmann_003',
-        sender: { role: 'agent', name: 'Reonic Site Assistant' },
-        text: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8.',
+        sender: { role: 'agent', name: 'SiteCheck Assistant' },
+        text: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute SiteCheck for Lindenstraße 8.',
         attachments: [
           {
             media_id: 'med_tts_hoff_001',
             kind: 'audio',
-            url: `mock-tts://${encodeURIComponent('Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8. First, please send a photo of your open meter cabinet.')}`,
+            url: `mock-tts://${encodeURIComponent('Hello Herr Hoffmann! Please open this chat to complete your 5-minute SiteCheck for Lindenstraße 8. First, please send a photo of your open meter cabinet.')}`,
             mime_type: 'audio/wav',
-            caption: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute remote site check for Lindenstraße 8. First, please send a photo of your open meter cabinet.',
+            caption: 'Hello Herr Hoffmann! Please open this chat to complete your 5-minute SiteCheck for Lindenstraße 8. First, please send a photo of your open meter cabinet.',
           },
           {
             media_id: 'med_ref_meter_cabinet',

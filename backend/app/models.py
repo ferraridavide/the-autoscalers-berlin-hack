@@ -1,4 +1,4 @@
-"""Frozen shared data contracts for Remote Site Check (Phase 0).
+"""Frozen shared data contracts for SiteCheck (Phase 0).
 
 All 4 tracks (A: checklist/API/eval, B: photos/flags, C: voice/engine, D: frontend)
 build against these models. Keep frontend/src/types.ts in sync with any updates.
@@ -343,6 +343,7 @@ MessageDeliveryStatus = Literal[
     "failed",
 ]
 ThreadStatus = Literal["active", "waiting_review", "more_requested", "completed"]
+HomeTourStatus = Literal["locked", "prompted", "uploaded", "skipped"]
 
 
 class ChatAttachment(BaseModel):
@@ -396,13 +397,27 @@ class ThreadSummary(BaseModel):
     thread_id: str
     audit_id: str
     title: str
-    installer_company: str = "Reonic Partner Installer"
+    installer_company: str = "SiteCheck Partner Installer"
     status: ThreadStatus = "active"
+    home_tour_status: HomeTourStatus = "locked"
     unread_count: int = 0
     completed_points: int = 0
     total_points: int = 0
     last_message_preview: str | None = None
     last_message_at: datetime | None = None
+
+
+class HomeTourVideoUploadResponse(BaseModel):
+    thread_id: str
+    audit_id: str
+    home_tour_status: HomeTourStatus = "uploaded"
+    scene3d_job_id: str
+    scene3d_status: str
+    zone_name: str
+    filename: str
+    size_bytes: int
+    homeowner_message: ChatMessage
+    assistant_message: ChatMessage
 
 
 # -- Interface 1 REST payloads (Homeowner Messaging App <-> Backend) --------
@@ -509,6 +524,7 @@ class WsAgentTypingPayload(BaseModel):
 class WsThreadUpdatedPayload(BaseModel):
     thread_id: str
     status: ThreadStatus
+    home_tour_status: HomeTourStatus = "locked"
     completed_points: int
     total_points: int
 

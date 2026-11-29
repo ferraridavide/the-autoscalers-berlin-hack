@@ -70,6 +70,7 @@ export type MessageDeliveryStatus =
   | 'processing'
   | 'failed'
 export type ThreadStatus = 'active' | 'waiting_review' | 'more_requested' | 'completed'
+export type HomeTourStatus = 'locked' | 'prompted' | 'uploaded' | 'skipped'
 
 export interface ChatAttachment {
   media_id: string
@@ -124,6 +125,7 @@ export interface ThreadSummary {
   title: string
   installer_company: string
   status: ThreadStatus
+  home_tour_status?: HomeTourStatus
   unread_count: number
   completed_points: number
   total_points: number

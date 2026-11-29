@@ -28,8 +28,8 @@ function formatPostDate(isoDate: string): string {
 
 export function DevBlogIndexPage() {
   usePageMeta(
-    'Dev Blog · Remote Site Check',
-    'Engineering notes, architecture flowcharts, and implementation deep dives for Remote Site Check (Solar, Heat Pump & 3DGS Site Visit Copilot).'
+    'Dev Blog · SiteCheck',
+    'Engineering notes, architecture flowcharts, and implementation deep dives for SiteCheck (Solar, Heat Pump & 3DGS Site Visit Copilot).'
   )
 
   const [selectedTag, setSelectedTag] = useState<string | null>(null)
@@ -90,7 +90,7 @@ export function DevBlogIndexPage() {
           Developer Blog
         </h1>
         <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600 sm:text-[15px]">
-          Implementation notes covering the real subsystems behind Remote Site Check — from the
+          Implementation notes covering the real subsystems behind SiteCheck — from the
           deterministic voice checklist agent and sub-100ms OpenCV photo gate to free German LoD2
           roof geometry, browser 3D Gaussian Splatting, and PII-masked OpenTelemetry.
         </p>

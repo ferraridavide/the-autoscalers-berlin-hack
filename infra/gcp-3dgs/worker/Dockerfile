@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Remote Site Check 3D Gaussian Splatting Worker (Cloud Run Jobs + NVIDIA L4 24GB)
+# SiteCheck 3D Gaussian Splatting Worker (Cloud Run Jobs + NVIDIA L4 24GB)
 # Build with INSTALL_ML_BACKENDS=0 (default) for fast smoke-test images,
 # or INSTALL_ML_BACKENDS=1 for full CUDA AnySplat + Depth Anything 3 + gsplat.
 

@@ -407,7 +407,7 @@ $RECYCLE.BIN/
 
 .env
 
-### Remote Site Check (project-specific) ###
+### SiteCheck (project-specific) ###
 !frontend/src/lib/
 !frontend/src/lib/**
 !backoffice-frontend/src/lib/

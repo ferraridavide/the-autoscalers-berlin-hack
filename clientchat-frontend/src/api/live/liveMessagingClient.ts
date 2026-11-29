@@ -4,6 +4,7 @@
  */
 
 import type {
+  HomeTourVideoUploadResponse,
   MediaUploadResponse,
   MessageListResponse,
   MessagingClient,
@@ -197,6 +198,65 @@ export class LiveMessagingClient implements MessagingClient {
     })
     if (!res.ok) throw new Error(`Upload failed (${res.status}): ${await res.text()}`)
     return (await res.json()) as MediaUploadResponse
+  }
+
+  uploadHomeTourVideo(
+    threadId: string,
+    file: File,
+    opts?: {
+      zoneName?: string
+      note?: string
+      onProgress?: (percent: number) => void
+    }
+  ): Promise<HomeTourVideoUploadResponse> {
+    const url = `${this.apiBase}/api/v1/messaging/threads/${encodeURIComponent(threadId)}/home-tour-video`
+    const form = new FormData()
+    form.append('file', file)
+    form.append('zone_name', opts?.zoneName?.trim() || 'Solar Installation Room')
+    if (opts?.note?.trim()) {
+      form.append('note', opts.note.trim())
+    }
+
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', url, true)
+      xhr.withCredentials = true
+      if (this.sessionToken) {
+        xhr.setRequestHeader('X-Homeowner-Token', this.sessionToken)
+      }
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          opts?.onProgress?.(Math.min(100, Math.round((ev.loaded / ev.total) * 100)))
+        }
+      }
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          opts?.onProgress?.(100)
+          try {
+            resolve(JSON.parse(xhr.responseText) as HomeTourVideoUploadResponse)
+          } catch {
+            reject(new Error('Invalid response from home tour video upload'))
+          }
+          return
+        }
+        let detail = xhr.responseText || `Upload failed (${xhr.status})`
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { detail?: string }
+          if (parsed.detail) detail = parsed.detail
+        } catch {
+          // Keep raw error text
+        }
+        reject(new Error(detail))
+      }
+
+      xhr.onerror = () => {
+        reject(new Error('Network error while uploading home tour video'))
+      }
+
+      xhr.send(form)
+    })
   }
 
   sendMessage(payload: SendMessagePayload): void {

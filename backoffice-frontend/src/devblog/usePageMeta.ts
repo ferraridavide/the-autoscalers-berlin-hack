@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 
-const DEFAULT_TITLE = 'Dev Blog · Remote Site Check'
+const DEFAULT_TITLE = 'Dev Blog · SiteCheck'
 
 export function usePageMeta(title: string, description: string): void {
   useEffect(() => {

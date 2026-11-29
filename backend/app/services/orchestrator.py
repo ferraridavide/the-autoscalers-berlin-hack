@@ -37,6 +37,16 @@ from app.models import (
     utc_now,
 )
 from app.services.bulk_visit import apply_item_photo_correction, process_bulk_after_visit
+from app.services.home_tour import (
+    HOME_TOUR_POINT_ID,
+    HOME_TOUR_SKIP_ACK_TEXT,
+    build_home_tour_prompt_text,
+    has_home_tour_prompt,
+    has_home_tour_upload,
+    home_tour_quick_replies,
+    is_home_tour_skip_reply,
+    is_questionnaire_completed,
+)
 from app.services.property_intel import (
     PropertyEnrichmentResult,
     PropertyIntelProvider,
@@ -501,7 +511,7 @@ class AgentOrchestrator:
                 "notification.incoming_audit",
                 WsIncomingAuditNotificationPayload(
                     thread=thread,
-                    title="New Site Check Request",
+                    title="New SiteCheck Request",
                     body=f"{thread.installer_company} started a site check for {audit.address}.",
                 ),
             )
@@ -511,10 +521,114 @@ class AgentOrchestrator:
                     "message.received",
                     WsMessageReceivedPayload(message=msg),
                 )
+        elif is_questionnaire_completed(audit):
+            prompted = await self.maybe_prompt_home_tour_video(
+                audit.audit_id, send_incoming_notification=True
+            )
+            if prompted is not None:
+                audit = prompted
 
         await self._hub.broadcast_platform(
             "audit.created",
             {"audit": to_audit_summary(audit).model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        return audit
+
+    async def maybe_prompt_home_tour_video(
+        self,
+        audit_id: str,
+        *,
+        send_incoming_notification: bool = False,
+    ) -> AuditDetail | None:
+        """Ask the homeowner for an optional POV home tour video once all questionnaires are completed."""
+        prompt_msg: ChatMessage | None = None
+        async with self._lock_for(audit_id):
+            audit = self._store.get_installation(
+                audit_id, online_phones=self._hub.online_phones()
+            )
+            if audit is None:
+                return None
+            if not is_questionnaire_completed(audit):
+                return None
+            if has_home_tour_prompt(audit) or has_home_tour_upload(audit):
+                return None
+
+            prompt_text = build_home_tour_prompt_text(audit.homeowner_name, audit.address)
+            attachments: list[ChatAttachment] = []
+            if self._voice_processor is not None:
+                try:
+                    voice_att = await self._voice_processor.synthesize_agent_voice(
+                        prompt_text,
+                        audit_id=audit.audit_id,
+                        thread_id=audit.thread_id,
+                    )
+                    if voice_att is not None:
+                        attachments.append(voice_att)
+                except Exception as exc:
+                    logger.warning("TTS skipped for home tour prompt on %s: %s", audit_id, exc)
+
+            is_online = self._hub.is_online(audit.homeowner_phone)
+            prompt_msg = ChatMessage(
+                message_id=f"msg_{uuid4().hex[:12]}",
+                thread_id=audit.thread_id,
+                audit_id=audit.audit_id,
+                sender=MessageSender(role="agent", name="SiteCheck Assistant"),
+                text=prompt_text,
+                attachments=attachments,
+                point_id=HOME_TOUR_POINT_ID,
+                delivery_status="delivered" if is_online else "sent",
+                quick_replies=home_tour_quick_replies(),
+                created_at=utc_now(),
+            )
+            self._store.add_message(prompt_msg)
+            audit = self._store.save_installation_state(
+                audit_id=audit.audit_id,
+                unread_delta=1,
+                bump_version=False,
+                online_phones=self._hub.online_phones(),
+            )
+
+        assert prompt_msg is not None
+        installer_company = self._store.get_installer_name(audit.audit_id)
+        thread = to_thread_summary(audit, installer_company=installer_company)
+        if send_incoming_notification:
+            await self._hub.send_to_phone(
+                audit.homeowner_phone,
+                "notification.incoming_audit",
+                WsIncomingAuditNotificationPayload(
+                    thread=thread,
+                    title="Optional POV Home Tour Video",
+                    body=(
+                        f"All site-check questionnaires for {audit.address} are complete. "
+                        "If possible, please upload a POV video of your installation room."
+                    ),
+                ),
+            )
+        await self._hub.send_to_phone(
+            audit.homeowner_phone,
+            "message.received",
+            WsMessageReceivedPayload(message=prompt_msg),
+        )
+        await self._hub.send_to_phone(
+            audit.homeowner_phone,
+            "thread.updated",
+            WsThreadUpdatedPayload(
+                thread_id=audit.thread_id,
+                status=thread.status,
+                home_tour_status=thread.home_tour_status,
+                completed_points=audit.checklist.completed_points,
+                total_points=audit.checklist.total_points,
+            ),
+        )
+        await self._hub.broadcast_platform(
+            "audit.message_added",
+            {"audit_id": audit.audit_id, "message": prompt_msg.model_dump(mode="json")},
+            audit_id=audit.audit_id,
+        )
+        await self._hub.broadcast_platform(
+            "audit.state_changed",
+            {"state": audit.session.model_dump(mode="json")},
             audit_id=audit.audit_id,
         )
         return audit
@@ -596,6 +710,15 @@ class AgentOrchestrator:
                 or (homeowner.display_name if homeowner and homeowner.display_name else None)
                 or f"Homeowner {normalized_phone[-4:]}"
             )
+            was_paused = audit.session.agent.state == "paused"
+            is_home_tour_skip = (
+                is_questionnaire_completed(audit)
+                and is_home_tour_skip_reply(payload.text)
+                and not attachments
+                and not has_home_tour_upload(audit)
+                and not was_paused
+            )
+
             homeowner_msg = ChatMessage(
                 message_id=f"msg_{uuid4().hex[:12]}",
                 client_msg_id=payload.client_msg_id,
@@ -604,14 +727,90 @@ class AgentOrchestrator:
                 sender=MessageSender(role="homeowner", name=sender_name),
                 text=payload.text,
                 attachments=attachments,
-                point_id=audit.session.agent.current_point_id,
+                point_id=(
+                    HOME_TOUR_POINT_ID
+                    if is_home_tour_skip
+                    else audit.session.agent.current_point_id
+                ),
                 reply_to_message_id=payload.reply_to_message_id,
                 delivery_status=delivery_status,
                 created_at=now,
             )
             self._store.add_message(homeowner_msg)
 
-            was_paused = audit.session.agent.state == "paused"
+            # Intercept optional home tour video skip once all questionnaires are complete.
+            if is_home_tour_skip:
+                ack_msg = ChatMessage(
+                    message_id=f"msg_{uuid4().hex[:12]}",
+                    thread_id=audit.thread_id,
+                    audit_id=audit.audit_id,
+                    sender=MessageSender(role="agent", name="SiteCheck Assistant"),
+                    text=HOME_TOUR_SKIP_ACK_TEXT,
+                    attachments=[],
+                    point_id=HOME_TOUR_POINT_ID,
+                    delivery_status="delivered" if self._hub.is_online(audit.homeowner_phone) else "sent",
+                    created_at=utc_now(),
+                )
+                self._store.update_message_status(homeowner_msg.message_id, "read")
+                self._store.add_message(ack_msg)
+                audit = self._store.save_installation_state(
+                    audit_id=audit.audit_id,
+                    online_phones=self._hub.online_phones(),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.ack",
+                    WsMessageAckPayload(
+                        client_msg_id=payload.client_msg_id,
+                        message_id=homeowner_msg.message_id,
+                        thread_id=audit.thread_id,
+                        delivery_status="sent",
+                    ),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.status",
+                    WsMessageStatusPayload(
+                        thread_id=audit.thread_id,
+                        message_id=homeowner_msg.message_id,
+                        delivery_status="read",
+                    ),
+                )
+                await self._hub.broadcast_platform(
+                    "audit.message_added",
+                    {"audit_id": audit.audit_id, "message": homeowner_msg.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.received",
+                    WsMessageReceivedPayload(message=ack_msg),
+                )
+                await self._hub.broadcast_platform(
+                    "audit.message_added",
+                    {"audit_id": audit.audit_id, "message": ack_msg.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+                await self._hub.broadcast_platform(
+                    "audit.state_changed",
+                    {"state": audit.session.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+                thread = to_thread_summary(
+                    audit, installer_company=self._store.get_installer_name(audit.audit_id)
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "thread.updated",
+                    WsThreadUpdatedPayload(
+                        thread_id=audit.thread_id,
+                        status=thread.status,
+                        home_tour_status=thread.home_tour_status,
+                        completed_points=audit.checklist.completed_points,
+                        total_points=audit.checklist.total_points,
+                    ),
+                )
+                return homeowner_msg
 
             # Intercept homeowner Accept / Reject replies to a scheduled call before running the checklist AI agent
             # (unless the installer explicitly paused automation to handle the thread manually).
@@ -655,7 +854,7 @@ class AgentOrchestrator:
                     message_id=f"msg_{uuid4().hex[:12]}",
                     thread_id=audit.thread_id,
                     audit_id=audit.audit_id,
-                    sender=MessageSender(role="installer", name="Reonic Engineer"),
+                    sender=MessageSender(role="installer", name="SiteCheck Engineer"),
                     text=reply_text,
                     attachments=[],
                     delivery_status="delivered" if self._hub.is_online(audit.homeowner_phone) else "sent",
@@ -717,6 +916,7 @@ class AgentOrchestrator:
                     WsThreadUpdatedPayload(
                         thread_id=audit.thread_id,
                         status=thread.status,
+                        home_tour_status=thread.home_tour_status,
                         completed_points=audit.checklist.completed_points,
                         total_points=audit.checklist.total_points,
                     ),
@@ -938,6 +1138,7 @@ class AgentOrchestrator:
                     WsThreadUpdatedPayload(
                         thread_id=audit.thread_id,
                         status=thread_summary.status,
+                        home_tour_status=thread_summary.home_tour_status,
                         completed_points=audit.checklist.completed_points,
                         total_points=audit.checklist.total_points,
                     ),
@@ -1086,7 +1287,7 @@ class AgentOrchestrator:
                     message_id=f"msg_{uuid4().hex[:12]}",
                     thread_id=audit.thread_id,
                     audit_id=audit.audit_id,
-                    sender=MessageSender(role="installer", name="Reonic Engineer"),
+                    sender=MessageSender(role="installer", name="SiteCheck Engineer"),
                     text=f"Uploaded installer photo for {item_title} ({point_title}).",
                     attachments=[photo_att],
                     point_id=target_point_id,
@@ -1260,7 +1461,16 @@ class AgentOrchestrator:
                 {"state": updated.session.model_dump(mode="json")},
                 audit_id=audit_id,
             )
-            return updated
+            should_prompt_after_photo = (
+                updated.mode == "bulk_upload" and is_questionnaire_completed(updated)
+            )
+        if should_prompt_after_photo:
+            prompted = await self.maybe_prompt_home_tour_video(
+                audit_id, send_incoming_notification=True
+            )
+            if prompted is not None:
+                updated = prompted
+        return updated
 
     async def handle_request_more(
         self, audit_id: str, req: RequestMoreRequest
@@ -1308,6 +1518,7 @@ class AgentOrchestrator:
             WsThreadUpdatedPayload(
                 thread_id=audit.thread_id,
                 status=thread_summary.status,
+                home_tour_status=thread_summary.home_tour_status,
                 completed_points=audit.checklist.completed_points,
                 total_points=audit.checklist.total_points,
             ),

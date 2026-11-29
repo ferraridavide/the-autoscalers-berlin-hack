@@ -103,7 +103,7 @@ class VoiceCapturingAgent:
     def __init__(self) -> None:
         self.received_messages: list[ChatMessage] = []
         self.received_media_paths: list[list[Path]] = []
-        self._sender = MessageSender(role="agent", name="Reonic Site Assistant")
+        self._sender = MessageSender(role="agent", name="SiteCheck Assistant")
 
     def _msg(self, audit: AuditDetail, text: str) -> ChatMessage:
         return ChatMessage(

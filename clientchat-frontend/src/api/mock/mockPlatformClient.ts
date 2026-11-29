@@ -84,8 +84,8 @@ export class MockPlatformClient implements PlatformClient {
       message_id: `msg_init_${idSuffix}`,
       thread_id: threadId,
       audit_id: auditId,
-      sender: { role: 'agent', name: 'Reonic Site Assistant' },
-      text: `Hi ${req.homeowner_name || 'there'}! ${req.installer_name || 'Your installer'} started a remote site check for ${req.address}. Please open the door of your meter cabinet (don't touch anything inside) and send a clear photo like the example below.`,
+      sender: { role: 'agent', name: 'SiteCheck Assistant' },
+      text: `Hi ${req.homeowner_name || 'there'}! ${req.installer_name || 'Your installer'} started a SiteCheck for ${req.address}. Please open the door of your meter cabinet (don't touch anything inside) and send a clear photo like the example below.`,
       attachments: [
         {
           media_id: 'med_ref_meter_cabinet',
@@ -173,7 +173,7 @@ export class MockPlatformClient implements PlatformClient {
       ts: now,
       payload: {
         thread,
-        title: 'New Site Check Request',
+        title: 'New SiteCheck Request',
         body: `Your installer started a site check for ${req.address}.`,
       },
     })
@@ -289,7 +289,7 @@ export class MockPlatformClient implements PlatformClient {
         message_id: msgId,
         thread_id: a.thread_id,
         audit_id: a.audit_id,
-        sender: { role: 'agent', name: 'Reonic Site Assistant' },
+        sender: { role: 'agent', name: 'SiteCheck Assistant' },
         text: `${req.by} asked for one quick follow-up (${req.point_ids.join(', ')})${
           req.note ? `: ${req.note}` : '.'
         }`,

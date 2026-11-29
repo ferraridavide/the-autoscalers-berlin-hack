@@ -1,4 +1,4 @@
-# Conversation points for Remote Site Check (Reonic PV + Heat Pump + Grid Registration)
+# Conversation points for SiteCheck (Reonic PV + Heat Pump + Grid Registration)
 # Deterministic state machine walks visible homeowner/guided points in this order.
 # Installer points are auto-marked installer_todo in homeowner mode, unlocked in consultant mode.
 

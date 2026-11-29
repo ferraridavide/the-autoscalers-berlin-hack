@@ -33,7 +33,7 @@ export function DevBlogPostPage() {
     post ? `${post.title} · Dev Blog` : 'Post Not Found · Dev Blog',
     post
       ? post.summary
-      : 'The requested developer blog post could not be found in Remote Site Check.'
+      : 'The requested developer blog post could not be found in SiteCheck.'
   )
 
   useEffect(() => {

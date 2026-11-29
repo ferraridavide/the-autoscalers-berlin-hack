@@ -20,7 +20,7 @@ export function HomeCheckPage() {
       <header className="bg-white border-b border-slate-200 px-4 py-3">
         <div className="flex items-center justify-between text-xs text-slate-500">
           <span className="font-medium text-slate-700">
-            Step {stepNumber} of {check.total_points} · {currentPoint?.title ?? 'Site Check'}
+            Step {stepNumber} of {check.total_points} · {currentPoint?.title ?? 'SiteCheck'}
           </span>
           <Link to="/office" className="text-emerald-700 hover:underline">
             Back office →

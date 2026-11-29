@@ -29,6 +29,7 @@ export function MessagingPage() {
     logout,
     selectThread,
     uploadMedia,
+    uploadHomeTourVideo,
     sendMessage,
     setTyping,
     isStartingAudit,
@@ -123,6 +124,7 @@ export function MessagingPage() {
               autoPlayVoice={autoPlayVoice}
               onBack={() => selectThread(null)}
               onUploadMedia={uploadMedia}
+              onUploadHomeTourVideo={uploadHomeTourVideo}
               onSendMessage={sendMessage}
               onTypingChange={setTyping}
               onOpenLightbox={(attachment, senderName) => setLightbox({ attachment, senderName })}
@@ -134,7 +136,7 @@ export function MessagingPage() {
                   <MessageCircle className="w-10 h-10" />
                 </div>
                 <div className="space-y-1.5">
-                  <h2 className="text-xl font-bold text-slate-800">Homeowner SiteChat</h2>
+                  <h2 className="text-xl font-bold text-slate-800">SiteCheck Messenger</h2>
                   <p className="text-sm text-slate-600 leading-relaxed">
                     Connected as{' '}
                     <span className="font-mono font-semibold text-slate-800">

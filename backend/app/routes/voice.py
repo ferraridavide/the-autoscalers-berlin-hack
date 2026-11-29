@@ -18,6 +18,7 @@ from app.deps import (
 from app.routes.upload_limits import read_upload_file_bounded
 from app.models import (
     AttachmentRef,
+    AuditDetail,
     ChatMessage,
     SenderRole,
     TranscribeVoiceMemoRequest,
@@ -29,9 +30,15 @@ from app.models import (
     normalize_phone_number,
 )
 from app.store import UserRecord
+from app.store.object_store import SAFE_INLINE_AUDIO_MIMES, validate_upload_content
 from app.telemetry import record_media_upload_metrics
 
 router = APIRouter(tags=["voice"])
+
+
+def _clean_optional_str(value: str | None) -> str | None:
+    cleaned = (value or "").strip()
+    return cleaned or None
 
 
 def _authorize_homeowner_voice_scope(
@@ -44,6 +51,8 @@ def _authorize_homeowner_voice_scope(
 ) -> None:
     if actor is None or actor.is_backoffice:
         return
+    if actor.homeowner is None:
+        raise HTTPException(status_code=403, detail="Homeowner authentication context is missing.")
     if thread_id:
         audit = container.store.get_installation_by_thread(thread_id)
         if audit is None:
@@ -67,6 +76,77 @@ def _authorize_homeowner_voice_scope(
         )
 
 
+def _resolve_and_authorize_upload_target(
+    actor: ActorContext | None,
+    container: AppContainer,
+    *,
+    audit_id: str | None,
+    thread_id: str | None,
+    uploaded_by: SenderRole,
+    send_message: bool,
+    phone_number: str | None,
+) -> tuple[str | None, str | None, AuditDetail | None, SenderRole]:
+    """Validate actor permissions, sender identity, and audit/thread binding before storing audio."""
+    is_homeowner = actor is not None and not actor.is_backoffice
+    if is_homeowner:
+        assert actor is not None
+        if actor.homeowner is None:
+            raise HTTPException(
+                status_code=403, detail="Homeowner authentication context is missing."
+            )
+        if uploaded_by != "homeowner":
+            raise HTTPException(
+                status_code=403,
+                detail="Homeowners cannot spoof uploaded_by role.",
+            )
+        if phone_number:
+            if normalize_phone_number(phone_number) != actor.homeowner.phone_number:
+                raise HTTPException(
+                    status_code=403,
+                    detail="phone_number does not match the authenticated homeowner.",
+                )
+
+    if send_message and not thread_id:
+        raise HTTPException(
+            status_code=422,
+            detail="thread_id is required when send_message=true.",
+        )
+
+    audit: AuditDetail | None = None
+    if thread_id:
+        audit = container.store.get_installation_by_thread(thread_id)
+        if audit is None:
+            raise HTTPException(status_code=404, detail=f"Thread not found: {thread_id}")
+        assert_actor_can_access_installation(actor, homeowner_phone=audit.homeowner_phone)
+        if audit_id and audit_id != audit.audit_id:
+            raise HTTPException(
+                status_code=403 if is_homeowner else 422,
+                detail="audit_id does not match the specified thread_id.",
+            )
+    elif audit_id:
+        audit = container.store.get_installation(audit_id)
+        if audit is None:
+            raise HTTPException(status_code=404, detail=f"Audit not found: {audit_id}")
+        assert_actor_can_access_installation(actor, homeowner_phone=audit.homeowner_phone)
+    elif is_homeowner:
+        raise HTTPException(
+            status_code=403,
+            detail="Homeowner voice uploads must specify an owned thread_id or audit_id.",
+        )
+
+    if send_message and audit is not None and phone_number:
+        if normalize_phone_number(phone_number) != audit.homeowner_phone:
+            raise HTTPException(
+                status_code=403,
+                detail="phone_number does not match the thread homeowner.",
+            )
+
+    resolved_audit_id = audit.audit_id if audit is not None else None
+    resolved_thread_id = audit.thread_id if audit is not None else None
+    resolved_uploaded_by: SenderRole = "homeowner" if is_homeowner else uploaded_by
+    return resolved_audit_id, resolved_thread_id, audit, resolved_uploaded_by
+
+
 @router.post("/api/v1/voice/memos", response_model=VoiceMemoUploadResponse)
 async def upload_voice_memo(
     file: UploadFile = File(...),
@@ -87,17 +167,21 @@ async def upload_voice_memo(
     When `send_message=true` and `thread_id` is provided, the voice memo is also dispatched
     through the homeowner chat orchestrator (mirroring the WhatsApp WebSocket flow over REST).
     """
-    _authorize_homeowner_voice_scope(
-        actor, container, audit_id=audit_id, thread_id=thread_id, require_binding=False
+    clean_thread_id = _clean_optional_str(thread_id)
+    clean_audit_id = _clean_optional_str(audit_id)
+    clean_phone = _clean_optional_str(phone_number)
+
+    resolved_audit_id, resolved_thread_id, target_audit, resolved_uploaded_by = (
+        _resolve_and_authorize_upload_target(
+            actor,
+            container,
+            audit_id=clean_audit_id,
+            thread_id=clean_thread_id,
+            uploaded_by=uploaded_by,
+            send_message=send_message,
+            phone_number=clean_phone,
+        )
     )
-    if actor is not None and not actor.is_backoffice:
-        uploaded_by = "homeowner"
-        if phone_number and actor.homeowner is not None:
-            if normalize_phone_number(phone_number) != actor.homeowner.phone_number:
-                raise HTTPException(
-                    status_code=403,
-                    detail="phone_number does not match the authenticated homeowner.",
-                )
 
     data = await read_upload_file_bounded(
         file,
@@ -106,14 +190,28 @@ async def upload_voice_memo(
     )
 
     try:
-        record, transcription = await asyncio.to_thread(
-            container.voice_processor.store_voice_memo,
+        validated_mime = validate_upload_content(
             data,
             mime_type=file.content_type,
             original_filename=file.filename,
-            thread_id=thread_id,
-            audit_id=audit_id,
-            uploaded_by=uploaded_by,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if validated_mime not in SAFE_INLINE_AUDIO_MIMES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Expected an audio file for voice memo upload, got '{validated_mime}'.",
+        )
+
+    try:
+        record, transcription = await asyncio.to_thread(
+            container.voice_processor.store_voice_memo,
+            data,
+            mime_type=validated_mime,
+            original_filename=file.filename,
+            thread_id=resolved_thread_id,
+            audit_id=resolved_audit_id,
+            uploaded_by=resolved_uploaded_by,
             language=language,
         )
     except ValueError as exc:
@@ -140,25 +238,17 @@ async def upload_voice_memo(
 
     sent_message: ChatMessage | None = None
     if send_message:
-        if not thread_id:
-            raise HTTPException(
-                status_code=422,
-                detail="thread_id is required when send_message=true.",
-            )
-        audit = container.store.get_installation_by_thread(thread_id)
-        if audit is None:
-            raise HTTPException(status_code=404, detail=f"Thread not found: {thread_id}")
-        assert_actor_can_access_installation(actor, homeowner_phone=audit.homeowner_phone)
+        assert clean_thread_id is not None and target_audit is not None
         if actor is not None and not actor.is_backoffice and actor.homeowner is not None:
             resolved_phone = actor.homeowner.phone_number
         else:
-            resolved_phone = phone_number or audit.homeowner_phone
+            resolved_phone = clean_phone or target_audit.homeowner_phone
         try:
             sent_message = await container.orchestrator.handle_homeowner_message(
                 phone_number=resolved_phone,
                 payload=WsSendMessagePayload(
                     client_msg_id=client_msg_id or f"voice_{uuid4().hex[:10]}",
-                    thread_id=thread_id,
+                    thread_id=clean_thread_id,
                     attachments=[AttachmentRef(media_id=record.media_id, caption=caption)],
                 ),
             )
@@ -235,6 +325,15 @@ def get_media_transcription(
         thread_id=trn.thread_id,
         require_binding=True,
     )
+    record = container.store.get_media_record(media_id)
+    if record is not None:
+        _authorize_homeowner_voice_scope(
+            actor,
+            container,
+            audit_id=record.installation_id,
+            thread_id=record.thread_id,
+            require_binding=True,
+        )
     return trn
 
 
@@ -259,6 +358,15 @@ async def transcribe_voice_memo(
         thread_id=record.thread_id,
         require_binding=True,
     )
+    existing_trn = container.store.get_voice_transcription_by_media(media_id)
+    if existing_trn is not None:
+        _authorize_homeowner_voice_scope(
+            actor,
+            container,
+            audit_id=existing_trn.audit_id,
+            thread_id=existing_trn.thread_id,
+            require_binding=True,
+        )
     opts = req or TranscribeVoiceMemoRequest()
     try:
         return await container.voice_processor.transcribe_media(
@@ -303,5 +411,7 @@ def list_thread_transcriptions(
     if audit is None:
         raise HTTPException(status_code=404, detail=f"Thread not found: {thread_id}")
     assert_actor_can_access_installation(actor, homeowner_phone=audit.homeowner_phone)
-    items = container.store.list_voice_transcriptions(thread_id=thread_id)
+    items = container.store.list_voice_transcriptions(
+        installation_id=audit.audit_id, thread_id=thread_id
+    )
     return VoiceTranscriptionListResponse(items=items, total=len(items))

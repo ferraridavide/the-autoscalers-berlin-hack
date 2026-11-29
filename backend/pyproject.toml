@@ -1,7 +1,7 @@
 [project]
 name = "remote-site-check-backend"
 version = "0.1.0"
-description = "Remote Site Check FastAPI backend (Reonic Track, Big Berlin Hack 2026)"
+description = "SiteCheck FastAPI backend (Reonic Track, Big Berlin Hack 2026)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "fastapi>=0.115.0",

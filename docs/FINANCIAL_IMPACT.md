@@ -1,6 +1,6 @@
 # Financial & Efficiency Impact
 
-This document compares the time, cost, and operational efficiency of a traditional manual site visit against **Remote Site Check** (our voice-guided homeowner copilot with back-office triage).
+This document compares the time, cost, and operational efficiency of a traditional manual site visit against **SiteCheck** (our voice-guided homeowner copilot with back-office triage).
 
 All numbers are audited from Reonic's public data, Reonic's hackathon dataset, German solar and heat-pump industry benchmarks (2025–2026), and our own evaluation runs. Every table includes a **Conservative–High error margin** so the claims hold up even under pessimistic assumptions.
 
@@ -8,7 +8,7 @@ All numbers are audited from Reonic's public data, Reonic's hackathon dataset, G
 
 ## Summary (Base Case)
 
-| Metric | Today (Manual Visit) | Remote Site Check (Ours) | Change | Conservative–High Range |
+| Metric | Today (Manual Visit) | SiteCheck (Ours) | Change | Conservative–High Range |
 |---|---:|---:|---:|---|
 | **Installer time per home** | 164.0 min (2.73 h) | **40.2 min (0.67 h)** | **−123.8 min (−75.5%)** | −56.9% to −86.2% |
 | **Direct cost per home** | €190.40 | **€47.45** | **−€142.95 (−75.1%)** | −56.3% to −85.7% |
@@ -68,7 +68,7 @@ Even when a physical visit is needed, it is shorter than today because the homeo
 
 We also show **Consultant Fallback (Mode 1)** — what happens if an installer still chooses to visit 100% of homes and only uses our copilot on-site for voice capture, photo quality checks, and auto-filling.
 
-| Time Component (Installer Min / Home) | Today (Manual) | Consultant Fallback (100% Visits) | **Remote Site Check (Ours)** | **Ours Saved vs. Today** |
+| Time Component (Installer Min / Home) | Today (Manual) | Consultant Fallback (100% Visits) | **SiteCheck (Ours)** | **Ours Saved vs. Today** |
 |---|---:|---:|---:|---:|
 | **Travel (to home + back)** *(incl. revisits)* | 60.0 min | 52.0 min | **15.5 min** | **−44.6 min (−74.3%)** |
 | **On-site at homeowner's house** *(incl. revisits)* | 66.0 min | 51.2 min | **12.3 min** | **−53.7 min (−81.4%)** |
@@ -90,7 +90,7 @@ We also show **Consultant Fallback (Mode 1)** — what happens if an installer s
   - Labor = `(164 / 60) × €60 = €164.00`
   - Fleet = `1.20 visits × 40 km × €0.55/km = €26.40`
   - Direct cost = **`€190.40`** · Install-day risk (`8% × €650`) = `€52.00` · Total = **`€242.40`**
-- **Remote Site Check (Ours):**
+- **SiteCheck (Ours):**
   - Overall visits per home = `0.30 × 1.03 = 0.309` (a **74.3% reduction** in truck rolls)
   - Time = `15.45m travel + 12.27m site + 12.435m office/call = 40.16 min` (`40.2 min`)
   - Labor = `(40.155 / 60) × €60 = €40.16`
@@ -100,7 +100,7 @@ We also show **Consultant Fallback (Mode 1)** — what happens if an installer s
 
 ### Cost Comparison Table
 
-| Cost Component (€ per Home) | Today (Manual) | Consultant Fallback (100% Visits) | **Remote Site Check (Ours)** | **Ours: Clean Remote Home** *(Approve / Call)* | **Ours Portfolio Savings** |
+| Cost Component (€ per Home) | Today (Manual) | Consultant Fallback (100% Visits) | **SiteCheck (Ours)** | **Ours: Clean Remote Home** *(Approve / Call)* | **Ours Portfolio Savings** |
 |---|---:|---:|---:|---:|---:|
 | **Installer Labor (€60/hr)** | €164.00 | €108.80 | **€40.16** | €12.00 – €24.00 | −€123.84 |
 | **Vehicle / Fleet (€0.55/km)** | €26.40 | €22.88 | **€6.80** | €0.00 | −€19.60 |
@@ -145,7 +145,7 @@ Cost per Verified Home = Total_Cost / (Quality_Score × First-Pass Yield)
 
 ### Efficiency Scoreboard
 
-| Efficiency Metric | Today (Manual) | Consultant Fallback | **Remote Site Check (Ours)** | **Improvement (Base)** | **Error Margin Band (Low – High)** |
+| Efficiency Metric | Today (Manual) | Consultant Fallback | **SiteCheck (Ours)** | **Improvement (Base)** | **Error Margin Band (Low – High)** |
 |---|---:|---:|---:|---:|---|
 | **ISCE Score** | 16.0% | 37.7% | **50.3%** | **3.14×** | **2.58× – 3.75×** *(Ours: 48.0% – 51.5%)* |
 | **Verified Homes / Installer-Hr** | 0.24 | 0.50 | **1.41** | **5.88×** | **2.89× – 11.80×** *(Ours: 1.10 – 1.77 / hr)* |
@@ -155,7 +155,7 @@ Cost per Verified Home = Total_Cost / (Quality_Score × First-Pass Yield)
 
 ## Annual Company & Ecosystem Savings
 
-### Per Installer Company (Remote Site Check, 1 FTE = 1,760 Productive Hours/Year)
+### Per Installer Company (SiteCheck, 1 FTE = 1,760 Productive Hours/Year)
 
 | Installer Size | Volume | Hours Freed / Yr *(Base [Low – High])* | FTEs Freed | Direct Savings / Yr *(Base [Low – High])* | Total Savings / Yr *(Base [Low – High])* |
 |---|---|---:|---:|---:|---:|
@@ -175,7 +175,7 @@ Cost per Verified Home = Total_Cost / (Quality_Score × First-Pass Yield)
 ## Handling Tough Questions
 
 1. **"What if baseline visits are shorter, wages are lower, and 45% of homes still need a physical visit?"**
-   That is our exact **Conservative (Low)** scenario (45m on-site, 35m drive, €55/hr, €0.45/km, 45% physical visits, €1.00 AI cost). Even then, Remote Site Check cuts time by **56.9%**, cuts total cost by **57.0% (€83.39/home)**, delivers **83× ROI** on AI cost, and saves a mid-size installer **€60,044/year**.
+   That is our exact **Conservative (Low)** scenario (45m on-site, 35m drive, €55/hr, €0.45/km, 45% physical visits, €1.00 AI cost). Even then, SiteCheck cuts time by **56.9%**, cuts total cost by **57.0% (€83.39/home)**, delivers **83× ROI** on AI cost, and saves a mid-size installer **€60,044/year**.
 2. **"Installers will not skip visits on older or risky houses."**
    They do not have to. Our model sends a human out on **30% of homes** (up to 45% in the Conservative bound) whenever the copilot flags possible asbestos, an unclear old meter cabinet, or conflicting evidence. Installers skip visits only on clean, verified homes.
 3. **"What if an installer insists on visiting 100% of homes anyway?"**

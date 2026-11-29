@@ -295,9 +295,15 @@ def scene3d_job_webhook(
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
     """Receive status/progress/output callbacks from the Cloud Run 3DGS GPU worker."""
-    secret = x_webhook_secret or x_scene3d_webhook_secret or x_scene3d_secret
+    secret: str | None = None
+    for candidate in (x_webhook_secret, x_scene3d_webhook_secret, x_scene3d_secret):
+        if candidate is not None and candidate.strip():
+            secret = candidate.strip()
+            break
     if not secret and authorization and authorization.lower().startswith("bearer "):
-        secret = authorization[7:].strip()
+        bearer_token = authorization[7:].strip()
+        if bearer_token:
+            secret = bearer_token
     try:
         return service.handle_webhook(job_id, payload, secret_header=secret)
     except Exception as exc:

@@ -44,7 +44,7 @@ from app.telemetry import get_tracer, record_property_intel_metrics
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "ReonicRemoteSiteCheck/0.2 (+https://github.com/the-autoscalers-berlin-hack)"
+USER_AGENT = "SiteCheck/0.2 (+https://github.com/the-autoscalers-berlin-hack)"
 EARTH_RADIUS_M = 6_371_000.0
 DEFAULT_ASSUMED_PITCH_DEG = 35.0
 USABLE_ROOF_FRACTION_PITCHED = 0.65

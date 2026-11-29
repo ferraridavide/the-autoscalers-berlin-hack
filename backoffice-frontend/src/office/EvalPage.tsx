@@ -38,7 +38,7 @@ export function EvalPage() {
       <header className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
         <div className="flex items-center gap-3">
           <Link to="/office" className="text-lg font-bold tracking-tight text-slate-900 hover:text-slate-700">
-            Site Visit Dashboard
+            SiteCheck
           </Link>
           <span className="text-xs font-medium text-slate-400">/</span>
           <span className="text-sm font-semibold text-slate-700">Evaluation</span>
@@ -143,7 +143,7 @@ export function EvalPage() {
       </main>
 
       <footer className="flex items-center justify-between border-t border-slate-200 bg-white px-6 py-2.5 text-xs text-slate-500">
-        <span>Site Visit Dashboard</span>
+        <span>SiteCheck</span>
         <div className="flex items-center gap-4">
           <Link to="/office" className="font-medium text-slate-600 hover:text-slate-900">
             Dashboard

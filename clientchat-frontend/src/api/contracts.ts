@@ -70,6 +70,7 @@ export type MessageDeliveryStatus =
   | 'processing'
   | 'failed'
 export type ThreadStatus = 'active' | 'waiting_review' | 'more_requested' | 'completed'
+export type HomeTourStatus = 'locked' | 'prompted' | 'uploaded' | 'skipped'
 
 export interface ChatAttachment {
   media_id: string
@@ -124,11 +125,25 @@ export interface ThreadSummary {
   title: string
   installer_company: string
   status: ThreadStatus
+  home_tour_status?: HomeTourStatus
   unread_count: number
   completed_points: number
   total_points: number
   last_message_preview?: string | null
   last_message_at?: string | null
+}
+
+export interface HomeTourVideoUploadResponse {
+  thread_id: string
+  audit_id: string
+  home_tour_status: HomeTourStatus
+  scene3d_job_id: string
+  scene3d_status: string
+  zone_name: string
+  filename: string
+  size_bytes: number
+  homeowner_message: ChatMessage
+  assistant_message: ChatMessage
 }
 
 // -- Interface 1 REST payloads ----------------------------------------------
@@ -248,6 +263,7 @@ export type MessagingServerEvent =
       {
         thread_id: string
         status: ThreadStatus
+        home_tour_status?: HomeTourStatus
         completed_points: number
         total_points: number
       }
@@ -490,6 +506,15 @@ export interface MessagingClient {
     opts?: { before?: string; limit?: number }
   ): Promise<MessageListResponse>
   uploadMedia(file: File, threadId?: string): Promise<MediaUploadResponse>
+  uploadHomeTourVideo(
+    threadId: string,
+    file: File,
+    opts?: {
+      zoneName?: string
+      note?: string
+      onProgress?: (percent: number) => void
+    }
+  ): Promise<HomeTourVideoUploadResponse>
   sendMessage(payload: SendMessagePayload): void
   markRead(threadId: string, lastReadMessageId: string): void
   setTyping(threadId: string, isTyping: boolean): void

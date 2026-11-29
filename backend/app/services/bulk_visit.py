@@ -795,7 +795,7 @@ async def process_bulk_after_visit(
             message_id=f"msg_{uuid4().hex[:12]}",
             thread_id=audit.thread_id,
             audit_id=audit.audit_id,
-            sender=MessageSender(role="installer", name="Reonic Engineer"),
+            sender=MessageSender(role="installer", name="SiteCheck Engineer"),
             text=(
                 f"Uploaded after-visit conversation recording ({audio_rec.original_filename or 'audio'})."
                 + (f"\n\nTranscript:\n{transcript_text}" if transcript_text else "")
@@ -873,7 +873,7 @@ async def process_bulk_after_visit(
             message_id=f"msg_{uuid4().hex[:12]}",
             thread_id=audit.thread_id,
             audit_id=audit.audit_id,
-            sender=MessageSender(role="installer", name="Reonic Engineer"),
+            sender=MessageSender(role="installer", name="SiteCheck Engineer"),
             text=f"Uploaded site visit photos ({len(photo_attachments)}).",
             attachments=photo_attachments,
             delivery_status="read",
@@ -1115,7 +1115,7 @@ async def process_bulk_after_visit(
         message_id=f"msg_{uuid4().hex[:12]}",
         thread_id=audit.thread_id,
         audit_id=audit.audit_id,
-        sender=MessageSender(role="agent", name="Reonic Site Assistant"),
+        sender=MessageSender(role="agent", name="SiteCheck Assistant"),
         text=" ".join(summary_parts),
         attachments=[],
         delivery_status="read",

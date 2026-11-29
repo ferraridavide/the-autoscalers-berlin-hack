@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from fastapi import Depends, HTTPException, Request, WebSocket
 
 from app.agent import DummySessionAgent, SessionAgent, create_session_agent
-from app.config import Settings
+from app.config import DEMO_BACKOFFICE_PHONE, Settings
+from app.models import normalize_e164_phone
 from app.services import (
     AgentOrchestrator,
     GradiumVoiceService,
@@ -27,6 +28,7 @@ from app.store import (
     UserRecord,
     UserSessionRecord,
 )
+from app.telemetry import emit_security_event
 from app.ws import WsHub
 
 
@@ -140,6 +142,60 @@ def get_ws_container(websocket: WebSocket) -> AppContainer:
 
 AUTH_COOKIE_NAME = "rsc_session"
 HOMEOWNER_COOKIE_NAME = "rsc_homeowner_session"
+BACKOFFICE_ROLES: frozenset[str] = frozenset({"backoffice", "admin"})
+
+
+def is_phone_allowlisted_for_backoffice(phone_number: str, settings: Settings) -> bool:
+    """Return True iff `phone_number` matches an explicitly allowlisted backoffice E.164 phone."""
+    if not settings.backoffice_allowed_phones:
+        return False
+    try:
+        normalized_phone = normalize_e164_phone(phone_number)
+    except ValueError:
+        return False
+    return normalized_phone in settings.backoffice_allowed_phones
+
+
+def is_backoffice_user(user: UserRecord, settings: Settings) -> bool:
+    """Fail-closed authorization gate verifying that an authenticated user has backoffice authority.
+
+    Holding an OTP-verified `UserSessionRecord` is NOT sufficient on its own: the user's phone
+    must be explicitly allowlisted in `settings.backoffice_allowed_phones` (or match the dedicated
+    `DEMO_BACKOFFICE_PHONE` when `settings.demo_auth_skip_enabled` is enabled), and if a `role`
+    attribute is present on `user`, it must be in `BACKOFFICE_ROLES`.
+    """
+    is_demo_allowed = False
+    if settings.demo_auth_skip_enabled:
+        try:
+            is_demo_allowed = normalize_e164_phone(user.phone_number) == DEMO_BACKOFFICE_PHONE
+        except ValueError:
+            is_demo_allowed = False
+    if not is_demo_allowed and not is_phone_allowlisted_for_backoffice(
+        user.phone_number, settings
+    ):
+        return False
+    role = getattr(user, "role", None)
+    if role is not None and role not in BACKOFFICE_ROLES:
+        return False
+    return True
+
+
+def validate_backoffice_session(
+    request: Request,
+    container: AppContainer,
+    *,
+    allow_query: bool = False,
+) -> tuple[UserRecord, UserSessionRecord] | None:
+    """Validate a request's bearer/cookie session AND confirm backoffice authorization."""
+    raw_token = extract_bearer_token(request, allow_query=allow_query)
+    if not raw_token:
+        return None
+    validated = container.store.validate_user_session(raw_token)
+    if validated is None:
+        return None
+    if not is_backoffice_user(validated[0], container.settings):
+        return None
+    return validated
 
 
 @dataclass(frozen=True)
@@ -165,19 +221,35 @@ def require_backoffice_or_homeowner(
     request: Request,
     container: AppContainer = Depends(get_container),
 ) -> ActorContext | None:
-    """Require either a valid backoffice session or a valid homeowner session when auth is enabled."""
+    """Require either an authorized backoffice session or a valid homeowner session when auth is enabled."""
     if not container.settings.auth_required:
         return None
+    saw_unauthorized_user_session = False
     raw_token = extract_bearer_token(request, allow_query=False)
     if raw_token:
         validated = container.store.validate_user_session(raw_token)
         if validated is not None:
-            return ActorContext(is_backoffice=True, user=validated[0])
+            user = validated[0]
+            if is_backoffice_user(user, container.settings):
+                return ActorContext(is_backoffice=True, user=user)
+            saw_unauthorized_user_session = True
+            emit_security_event(
+                "auth.backoffice_forbidden",
+                outcome="denied",
+                actor=user.phone_number,
+                detail="Authenticated non-backoffice user denied backoffice authority",
+                metadata={"user_id": user.user_id, "path": request.url.path},
+            )
     ho_token = extract_homeowner_token(request)
     if ho_token:
         homeowner = container.store.get_homeowner_by_token(ho_token)
         if homeowner is not None:
             return ActorContext(is_backoffice=False, homeowner=homeowner)
+    if saw_unauthorized_user_session:
+        raise HTTPException(
+            status_code=403,
+            detail="Backoffice authorization required.",
+        )
     raise HTTPException(
         status_code=401,
         detail="Authentication required.",
@@ -246,7 +318,7 @@ def require_backoffice_user(
     request: Request,
     container: AppContainer = Depends(get_container),
 ) -> UserRecord | None:
-    """Require an authenticated backoffice user when `settings.auth_required` is enabled."""
+    """Require an authenticated and authorized backoffice user when `settings.auth_required` is enabled."""
     if not container.settings.auth_required:
         return None
     raw_token = extract_bearer_token(request, allow_query=False)
@@ -263,7 +335,20 @@ def require_backoffice_user(
             detail="Session expired or invalid. Please sign in again.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return validated[0]
+    user = validated[0]
+    if not is_backoffice_user(user, container.settings):
+        emit_security_event(
+            "auth.backoffice_forbidden",
+            outcome="denied",
+            actor=user.phone_number,
+            detail="Authenticated non-backoffice user denied backoffice route access",
+            metadata={"user_id": user.user_id, "path": request.url.path},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Backoffice authorization required.",
+        )
+    return user
 
 
 def require_backoffice_user_or_query_token(
@@ -287,7 +372,20 @@ def require_backoffice_user_or_query_token(
             detail="Session expired or invalid. Please sign in again.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return validated[0]
+    user = validated[0]
+    if not is_backoffice_user(user, container.settings):
+        emit_security_event(
+            "auth.backoffice_forbidden",
+            outcome="denied",
+            actor=user.phone_number,
+            detail="Authenticated non-backoffice user denied backoffice route access",
+            metadata={"user_id": user.user_id, "path": request.url.path},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Backoffice authorization required.",
+        )
+    return user
 
 
 def validate_backoffice_ws_user(
@@ -311,4 +409,14 @@ def validate_backoffice_ws_user(
     validated = container.store.validate_user_session(raw_token)
     if validated is None:
         return False, None
-    return True, validated[0]
+    user = validated[0]
+    if not is_backoffice_user(user, container.settings):
+        emit_security_event(
+            "auth.ws_backoffice_forbidden",
+            outcome="denied",
+            actor=user.phone_number,
+            detail="Authenticated non-backoffice user denied /ws/platform access",
+            metadata={"user_id": user.user_id},
+        )
+        return False, None
+    return True, user

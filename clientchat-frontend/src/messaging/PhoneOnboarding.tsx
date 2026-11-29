@@ -71,7 +71,7 @@ export function PhoneOnboarding({
               <MessageCircle className="w-5 h-5" />
             </div>
             <div>
-              <p className="font-bold tracking-tight leading-tight">SiteChat Messenger</p>
+              <p className="font-bold tracking-tight leading-tight">SiteCheck Messenger</p>
               <p className="text-[11px] text-emerald-100">Homeowner WhatsApp Demo</p>
             </div>
           </div>

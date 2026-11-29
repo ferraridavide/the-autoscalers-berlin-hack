@@ -62,7 +62,7 @@ class SiteCheckSessionAgent:
     def __init__(
         self,
         *,
-        agent_name: str = "Reonic Site Assistant",
+        agent_name: str = "SiteCheck Assistant",
         use_llm: bool = True,
         use_vision_cache: bool = True,
         allow_live_tavily: bool = True,
@@ -712,16 +712,15 @@ class SiteCheckSessionAgent:
         next_point, next_idx, total_steps = self._find_next_point(
             audit, all_points, current_pid, na_blocks=na_blocks
         )
-        reply_text = build_advance_reply(
-            point,
-            point_check,
-            next_point,
-            mode=audit.mode,
-            na_blocks=extraction.not_applicable_blocks or None,
-        )
-        point_check.reply_text = reply_text
-
         if next_point is not None:
+            reply_text = build_advance_reply(
+                point,
+                point_check,
+                next_point,
+                mode=audit.mode,
+                na_blocks=extraction.not_applicable_blocks or None,
+            )
+            point_check.reply_text = reply_text
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             log_analytics_event(
                 "turn_advanced",
@@ -764,6 +763,37 @@ class SiteCheckSessionAgent:
             )
             fin_span.set_attribute("flags.count", len(flags))
 
+        from app.services.home_tour import (
+            has_home_tour_prompt,
+            has_home_tour_upload,
+            home_tour_quick_replies,
+        )
+
+        questionnaire_points = [
+            pc for pid, pc in checked_points.items() if not pid.endswith("_installer")
+        ]
+        all_questionnaires_done = bool(questionnaire_points) and all(
+            pc.verdict != "needs_more"
+            and all(it.status != "needs_more" for it in pc.items.values())
+            for pc in questionnaire_points
+        )
+        should_prompt_home_tour = (
+            all_questionnaires_done
+            and not has_home_tour_upload(audit)
+            and not has_home_tour_prompt(audit)
+        )
+        reply_text = build_advance_reply(
+            point,
+            point_check,
+            None,
+            mode=audit.mode,
+            na_blocks=extraction.not_applicable_blocks or None,
+            include_home_tour_prompt=should_prompt_home_tour,
+        )
+        point_check.reply_text = reply_text
+        if current_pid in checked_points:
+            checked_points[current_pid].reply_text = reply_text
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         log_analytics_event(
             "audit_submitted",
@@ -780,6 +810,7 @@ class SiteCheckSessionAgent:
                     audit,
                     reply_text,
                     point_id=current_pid,
+                    quick_replies=home_tour_quick_replies() if should_prompt_home_tour else None,
                 )
             ],
             updated_points=checked_points,

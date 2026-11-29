@@ -197,7 +197,7 @@ export function PhoneLoginPage() {
               className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
             >
               {demoBusy && <Loader2 className="h-4 w-4 animate-spin" />}
-              <span>Enter demo mode</span>
+              <span>Skip 2FA code (only demo mode)</span>
             </button>
           </form>
         ) : (

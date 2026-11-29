@@ -19,7 +19,7 @@ def build_greeting(
     initial_note: str | None = None,
 ) -> str:
     who = homeowner_name or "there"
-    intro = f"Hi {who}! I'm your Reonic site check assistant for {address}."
+    intro = f"Hi {who}! I'm your SiteCheck assistant for {address}."
     note_part = f" Note from your installer: {initial_note}" if initial_note else ""
     return f"{intro}{note_part}\n\n{script_for_point(first_point, mode)}"
 
@@ -102,6 +102,7 @@ def build_advance_reply(
     *,
     mode: CheckMode = "homeowner",
     na_blocks: list[str] | None = None,
+    include_home_tour_prompt: bool = False,
 ) -> str:
     # Brief, warm acknowledgement without arguing on conflicts
     if point_check.verdict == "conflict":
@@ -121,11 +122,16 @@ def build_advance_reply(
         ack += f" I've also skipped the {', '.join(na_blocks)} section as not applicable."
 
     if next_point is None:
-        return (
+        closing = (
             f"{ack}\n\n"
             "That's everything! I've compiled your checklist, photos, and notes and sent "
             "them to your installer for review. They'll follow up shortly."
         )
+        if include_home_tour_prompt:
+            from app.services.home_tour import HOME_TOUR_REQUEST_PARAGRAPH
+
+            return f"{closing}\n\n{HOME_TOUR_REQUEST_PARAGRAPH}"
+        return closing
 
     return f"{ack}\n\nNext up — {next_point.title}: {script_for_point(next_point, mode)}"
 

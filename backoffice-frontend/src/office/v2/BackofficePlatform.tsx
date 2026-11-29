@@ -85,7 +85,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
 
   const workspace = useAuditsWorkspace({
     modeOverride: apiMode,
-    operatorName: 'Reonic Engineer',
+    operatorName: 'SiteCheck Engineer',
     initialAuditId: routeAuditId,
   })
 
