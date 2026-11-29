@@ -32,7 +32,7 @@ const DEMO_PRESETS = [
   },
   {
     label: 'Herr Hoffmann',
-    tag: 'Overdue invite',
+    tag: 'Pending invite',
     phone: '+49 151 0000 3003',
     name: 'Herr Hoffmann',
   },

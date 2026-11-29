@@ -2,7 +2,6 @@ import { useState } from 'react'
 import {
   BellPlus,
   Check,
-  Clock,
   Copy,
   ExternalLink,
   LogOut,
@@ -13,7 +12,7 @@ import {
   WifiOff,
 } from 'lucide-react'
 import type { ApiMode, ThreadSummary } from '../api'
-import { formatDeadlineBadge, formatThreadTimestamp, getInitials } from './formatters'
+import { formatThreadTimestamp, getInitials } from './formatters'
 import type { ConnectionStatus } from './types'
 
 const BACKOFFICE_URL =
@@ -207,7 +206,6 @@ export function ThreadList({
           filtered.map((thread) => {
             const isSelected = thread.thread_id === activeThreadId
             const statusPill = THREAD_STATUS_PILL[thread.status]
-            const deadline = formatDeadlineBadge(thread.deadline_at)
             return (
               <button
                 key={thread.thread_id}
@@ -249,20 +247,6 @@ export function ThreadList({
                     {thread.total_points > 0 && (
                       <span className="text-[10px] font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md">
                         {thread.completed_points}/{thread.total_points} steps
-                      </span>
-                    )}
-                    {deadline.label && thread.status !== 'completed' && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded-md ${
-                          deadline.overdue
-                            ? 'bg-rose-100 text-rose-700'
-                            : deadline.urgent
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-slate-100 text-slate-500'
-                        }`}
-                      >
-                        <Clock className="w-2.5 h-2.5" />
-                        {deadline.label}
                       </span>
                     )}
                   </div>

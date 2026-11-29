@@ -119,8 +119,8 @@ function upsertThread(list: ThreadSummary[], thread: ThreadSummary): ThreadSumma
   const idx = list.findIndex((t) => t.thread_id === thread.thread_id)
   const next = idx >= 0 ? list.map((t, i) => (i === idx ? { ...t, ...thread } : t)) : [thread, ...list]
   return next.sort((a, b) => {
-    const aTime = Date.parse(a.last_message_at ?? a.deadline_at) || 0
-    const bTime = Date.parse(b.last_message_at ?? b.deadline_at) || 0
+    const aTime = Date.parse(a.last_message_at ?? '') || 0
+    const bTime = Date.parse(b.last_message_at ?? '') || 0
     return bTime - aTime
   })
 }
@@ -194,8 +194,8 @@ export function useMessagingSession() {
           setTypingByThread({})
           setErrorBanner(null)
           const sorted = [...event.payload.threads].sort((a, b) => {
-            const aTime = Date.parse(a.last_message_at ?? a.deadline_at) || 0
-            const bTime = Date.parse(b.last_message_at ?? b.deadline_at) || 0
+            const aTime = Date.parse(a.last_message_at ?? '') || 0
+            const bTime = Date.parse(b.last_message_at ?? '') || 0
             return bTime - aTime
           })
           setThreads(sorted)
@@ -295,11 +295,11 @@ export function useMessagingSession() {
         }
 
         case 'thread.updated': {
-          const { thread_id, status, completed_points, total_points, deadline_at } = event.payload
+          const { thread_id, status, completed_points, total_points } = event.payload
           setThreads((prev) =>
             prev.map((t) =>
               t.thread_id === thread_id
-                ? { ...t, status, completed_points, total_points, deadline_at }
+                ? { ...t, status, completed_points, total_points }
                 : t
             )
           )

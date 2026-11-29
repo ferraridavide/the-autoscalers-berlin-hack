@@ -3,8 +3,8 @@
  */
 
 export type Audience = 'homeowner' | 'guided' | 'installer'
-export type CheckMode = 'homeowner' | 'consultant'
-export type Speaker = 'bot' | 'homeowner' | 'consultant'
+export type CheckMode = 'homeowner' | 'bulk_upload'
+export type Speaker = 'bot' | 'homeowner' | 'installer'
 export type EvidenceType = 'voice' | 'photo' | 'installer' | 'mirrored' | 'derived'
 export type ItemStatus =
   | 'complete'
