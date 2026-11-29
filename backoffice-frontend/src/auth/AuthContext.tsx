@@ -12,6 +12,7 @@ import { Loader2 } from 'lucide-react'
 import {
   AUTH_EXPIRED_EVENT,
   clearAuthSession,
+  demoLogin as demoLoginRequest,
   fetchCurrentUser,
   getApiMode,
   getStoredAuthSession,
@@ -41,6 +42,7 @@ export interface BackofficeAuthContextValue {
     phoneNumber: string,
     code: string
   ) => Promise<AuthSessionResponse>
+  demoLogin: () => Promise<AuthSessionResponse>
   logout: () => Promise<void>
 }
 
@@ -131,12 +133,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [apiMode]
   )
 
-  const verifyOtp = useCallback(
-    async (challengeId: string, phoneNumber: string, code: string) => {
-      const res = await verifyOtpLogin(
-        { challenge_id: challengeId, phone_number: phoneNumber, code },
-        apiMode
-      )
+  const applyAuthSession = useCallback(
+    (res: AuthSessionResponse) => {
       saveAuthSession({
         accessToken: res.access_token,
         expiresAt: res.expires_at,
@@ -147,10 +145,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setToken(res.access_token)
       setExpiresAt(res.expires_at)
       setStatus('authenticated')
-      return res
     },
     [apiMode]
   )
+
+  const verifyOtp = useCallback(
+    async (challengeId: string, phoneNumber: string, code: string) => {
+      const res = await verifyOtpLogin(
+        { challenge_id: challengeId, phone_number: phoneNumber, code },
+        apiMode
+      )
+      applyAuthSession(res)
+      return res
+    },
+    [apiMode, applyAuthSession]
+  )
+
+  const demoLogin = useCallback(async () => {
+    const res = await demoLoginRequest(apiMode)
+    applyAuthSession(res)
+    return res
+  }, [apiMode, applyAuthSession])
 
   const logout = useCallback(async () => {
     const activeToken = token
@@ -171,9 +186,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       switchApiMode,
       startOtp,
       verifyOtp,
+      demoLogin,
       logout,
     }),
-    [status, user, token, expiresAt, apiMode, switchApiMode, startOtp, verifyOtp, logout]
+    [
+      status,
+      user,
+      token,
+      expiresAt,
+      apiMode,
+      switchApiMode,
+      startOtp,
+      verifyOtp,
+      demoLogin,
+      logout,
+    ]
   )
 
   return <BackofficeAuthContext.Provider value={value}>{children}</BackofficeAuthContext.Provider>

@@ -19,6 +19,7 @@ import { normalizePhoneNumber } from './contracts'
 export const AUTH_STORAGE_KEY = 'rsc_backoffice_auth_v1'
 export const AUTH_EXPIRED_EVENT = 'rsc:auth-expired'
 export const MOCK_OTP_CODE = '123456'
+export const DEMO_BACKOFFICE_PHONE = '+490000000000'
 
 const MOCK_USERS_STORAGE_KEY = 'rsc_backoffice_mock_users_v1'
 const E164_RE = /^\+[1-9]\d{7,14}$/
@@ -236,6 +237,43 @@ export async function verifyOtpLogin(
   })
   if (!res.ok) {
     throw new Error(await parseErrorDetail(res, 'Verification failed'))
+  }
+  return (await res.json()) as AuthSessionResponse
+}
+
+export async function demoLogin(mode: ApiMode): Promise<AuthSessionResponse> {
+  if (mode === 'mock') {
+    const nowIso = new Date().toISOString()
+    const expiresAt = new Date(Date.now() + 7 * 24 * 3600_000).toISOString()
+    const users = loadMockUsers()
+    const existing = users[DEMO_BACKOFFICE_PHONE]
+    const isNewAccount = !existing
+    const user: AuthUser = existing
+      ? { ...existing, last_login_at: nowIso }
+      : {
+          user_id: `usr_mock_demo`,
+          phone_number: DEMO_BACKOFFICE_PHONE,
+          created_at: nowIso,
+          last_login_at: nowIso,
+        }
+    users[DEMO_BACKOFFICE_PHONE] = user
+    saveMockUsers(users)
+
+    return {
+      access_token: `mock_usr_${Math.random().toString(36).slice(2, 18)}`,
+      token_type: 'bearer',
+      expires_at: expiresAt,
+      is_new_account: isNewAccount,
+      user,
+    }
+  }
+
+  const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/demo-login`, {
+    method: 'POST',
+    credentials: 'include',
+  })
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, 'Demo sign-in failed'))
   }
   return (await res.json()) as AuthSessionResponse
 }

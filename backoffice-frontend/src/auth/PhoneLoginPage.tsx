@@ -9,7 +9,7 @@ interface LocationState {
 }
 
 export function PhoneLoginPage() {
-  const { status, apiMode, switchApiMode, startOtp, verifyOtp } = useBackofficeAuth()
+  const { status, apiMode, switchApiMode, startOtp, verifyOtp, demoLogin } = useBackofficeAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const state = location.state as LocationState | null
@@ -22,6 +22,7 @@ export function PhoneLoginPage() {
   const [challenge, setChallenge] = useState<AuthOtpStartResponse | null>(null)
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
+  const [demoBusy, setDemoBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [resendSeconds, setResendSeconds] = useState(0)
 
@@ -47,7 +48,7 @@ export function PhoneLoginPage() {
 
   const handleStartOtp = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (busy) return
+    if (busy || demoBusy) return
     setError(null)
     setBusy(true)
     try {
@@ -64,9 +65,23 @@ export function PhoneLoginPage() {
     }
   }
 
+  const handleDemoLogin = async () => {
+    if (busy || demoBusy) return
+    setError(null)
+    setDemoBusy(true)
+    try {
+      await demoLogin()
+      navigate(redirectTo, { replace: true })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Demo sign-in failed.')
+    } finally {
+      setDemoBusy(false)
+    }
+  }
+
   const handleVerifyOtp = async (e: FormEvent) => {
     e.preventDefault()
-    if (busy || !challenge) return
+    if (busy || demoBusy || !challenge) return
     setError(null)
     setBusy(true)
     try {
@@ -97,7 +112,7 @@ export function PhoneLoginPage() {
               className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-base font-bold leading-none text-white"
               style={{ fontFamily: 'ui-rounded, "SF Pro Rounded", system-ui, sans-serif' }}
             >
-              R
+              S
             </span>
             <span className="text-sm font-semibold tracking-tight">SiteCheck</span>
           </div>
@@ -168,11 +183,21 @@ export function PhoneLoginPage() {
 
             <button
               type="submit"
-              disabled={busy || !phone.trim()}
+              disabled={busy || demoBusy || !phone.trim()}
               className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <span>Send code</span>}
               {!busy && <ArrowRight className="h-4 w-4" />}
+            </button>
+
+            <button
+              type="button"
+              disabled={busy || demoBusy}
+              onClick={() => void handleDemoLogin()}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-900 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+            >
+              {demoBusy && <Loader2 className="h-4 w-4 animate-spin" />}
+              <span>Enter demo mode</span>
             </button>
           </form>
         ) : (
