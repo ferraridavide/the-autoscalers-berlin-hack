@@ -1,0 +1,18 @@
+{
+  "remote.autoForwardPorts": true,
+  "remote.autoForwardPortsSource": "hybrid",
+  "remote.portsAttributes": {
+    "5173": {
+      "label": "Backoffice Frontend",
+      "onAutoForward": "notify"
+    },
+    "5174": {
+      "label": "Client Chat Frontend",
+      "onAutoForward": "notify"
+    },
+    "8000": {
+      "label": "FastAPI Backend",
+      "onAutoForward": "silent"
+    }
+  }
+}
