@@ -35,14 +35,25 @@ export class LiveMessagingClient implements MessagingClient {
   private apiBase: string
   private ws: WebSocket | null = null
   private handlers = new Set<MessagingEventHandler>()
+  private statusHandlers = new Set<(status: 'connecting' | 'connected' | 'disconnected') => void>()
   private pingInterval: number | null = null
   private reconnectTimer: number | null = null
+  private reconnectAttempt = 0
   private shouldReconnect = false
   private lastConn: { phone: string; token: string } | null = null
   private outboxQueue: MessagingClientEvent[] = []
 
   constructor(apiBase = '') {
     this.apiBase = apiBase.replace(/\/$/, '')
+  }
+
+  private emitStatus(status: 'connecting' | 'connected' | 'disconnected'): void {
+    for (const h of this.statusHandlers) h(status)
+  }
+
+  onStatusChange(handler: (status: 'connecting' | 'connected' | 'disconnected') => void): () => void {
+    this.statusHandlers.add(handler)
+    return () => this.statusHandlers.delete(handler)
   }
 
   async register(phoneNumber: string, displayName?: string): Promise<RegisterMessagingResponse> {
@@ -58,22 +69,27 @@ export class LiveMessagingClient implements MessagingClient {
   connect(phoneNumber: string, sessionToken: string): void {
     this.disconnect()
     this.shouldReconnect = true
+    this.reconnectAttempt = 0
     this.lastConn = { phone: phoneNumber, token: sessionToken }
     this.openSocket(phoneNumber, sessionToken)
   }
 
   private openSocket(phoneNumber: string, sessionToken: string): void {
+    this.emitStatus('connecting')
     const wsBase = resolveWsBaseUrl(this.apiBase)
     const params = new URLSearchParams({ phone: phoneNumber, token: sessionToken })
     const ws = new WebSocket(`${wsBase}/ws/messaging?${params.toString()}`)
     this.ws = ws
 
     ws.onopen = () => {
+      if (this.ws !== ws) return
+      this.reconnectAttempt = 0
       // Flush any frames queued while reconnecting (e.g. during backend reload)
       while (this.outboxQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
         const queued = this.outboxQueue.shift()
         if (queued) ws.send(JSON.stringify(queued))
       }
+      if (this.pingInterval !== null) window.clearInterval(this.pingInterval)
       this.pingInterval = window.setInterval(() => {
         this.sendFrame({
           id: makeEventId(),
@@ -85,28 +101,45 @@ export class LiveMessagingClient implements MessagingClient {
     }
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return
       try {
         const parsed = JSON.parse(String(ev.data)) as MessagingServerEvent
+        if (parsed.type === 'error' && parsed.payload.code === 'UNAUTHORIZED') {
+          this.shouldReconnect = false
+        }
         for (const h of this.handlers) h(parsed)
       } catch {
         // Ignore malformed frame
       }
     }
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (this.ws !== ws) return
       if (this.pingInterval !== null) {
         window.clearInterval(this.pingInterval)
         this.pingInterval = null
       }
+      if (ev.code === 4401) {
+        this.shouldReconnect = false
+        this.emitStatus('disconnected')
+        return
+      }
       if (this.shouldReconnect && this.lastConn) {
+        this.emitStatus('connecting')
         const { phone, token } = this.lastConn
-        this.reconnectTimer = window.setTimeout(() => this.openSocket(phone, token), 2000)
+        const baseDelay = Math.min(30_000, 1000 * Math.pow(2, this.reconnectAttempt))
+        this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 6)
+        const jitter = Math.round(Math.random() * 400)
+        this.reconnectTimer = window.setTimeout(() => this.openSocket(phone, token), baseDelay + jitter)
+      } else {
+        this.emitStatus('disconnected')
       }
     }
   }
 
   disconnect(): void {
     this.shouldReconnect = false
+    this.reconnectAttempt = 0
     this.outboxQueue = []
     if (this.pingInterval !== null) {
       window.clearInterval(this.pingInterval)
@@ -117,9 +150,11 @@ export class LiveMessagingClient implements MessagingClient {
       this.reconnectTimer = null
     }
     if (this.ws) {
-      this.ws.close()
+      const socket = this.ws
       this.ws = null
+      socket.close()
     }
+    this.emitStatus('disconnected')
   }
 
   async getMessages(

@@ -329,6 +329,9 @@ export function useMessagingSession() {
     clientRef.current = client
     setConnectionStatus('connecting')
     const unsub = client.onEvent(handleServerEvent)
+    const unsubStatus = client.onStatusChange?.((status) => {
+      setConnectionStatus(status)
+    })
 
     let cancelled = false
     void (async () => {
@@ -352,6 +355,7 @@ export function useMessagingSession() {
     return () => {
       cancelled = true
       unsub()
+      unsubStatus?.()
       client.disconnect()
       if (clientRef.current === client) {
         clientRef.current = null

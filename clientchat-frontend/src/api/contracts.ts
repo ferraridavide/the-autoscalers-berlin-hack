@@ -494,6 +494,7 @@ export interface MessagingClient {
   markRead(threadId: string, lastReadMessageId: string): void
   setTyping(threadId: string, isTyping: boolean): void
   onEvent(handler: MessagingEventHandler): () => void
+  onStatusChange?: (handler: (status: 'connecting' | 'connected' | 'disconnected') => void) => () => void
   /** Mock-only helper to trigger an incoming audit during standalone frontend dev */
   simulateIncomingAudit?: (overrides?: Partial<ThreadSummary>) => void
 }
