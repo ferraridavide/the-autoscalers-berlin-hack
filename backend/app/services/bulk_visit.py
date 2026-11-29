@@ -50,12 +50,11 @@ from app.models import (
 )
 from app.services.voice_memo import VoiceMemoProcessor
 from app.store import MediaRecord, SQLiteStore
+from app.vision.inspector import DEFAULT_VISION_MODEL
 from app.vision.quality import SPOKEN_REASON_MAP, check_photo_quality, is_severely_unreadable
 from app.vision.vocab import vocab_prompt_block
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "gemini-2.5-flash")
 
 # Keyword routing hints for splitting long visit transcripts & filename fallback matching
 _POINT_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -146,6 +145,7 @@ _POINT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "meter number",
         "1esy",
         "1ebz",
+        "1emh",
         "1itr",
         "1.8.0",
         "2.8.0",
@@ -154,6 +154,10 @@ _POINT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "hausanschluss",
         "grid",
         "reading",
+        "hallway",
+        "cupboard",
+        "cellar",
+        "utility",
     ),
     "pv_building_scaffolding": (
         "listed",
@@ -170,15 +174,25 @@ _POINT_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "pv_project_basics": (
         "kwp",
+        "kilowatt",
         "battery",
         "wallbox",
+        "wall box",
         "month",
         "balcony",
         "existing pv",
+        "existing solar",
+        "solar",
         "energy manager",
+        "energy management",
         "single-family",
         "timeline",
         "install",
+        "competing",
+        "quote",
+        "offer",
+        "backup",
+        "tariff",
         "speicher",
     ),
     "pv_roof_pitch_installer": (
@@ -484,15 +498,18 @@ def _route_transcript_to_points(
     transcript_text: str,
     point_ids: list[str],
 ) -> dict[str, str]:
-    """Split a bulk visit transcript into sentences/segments and route relevant lines per point.
+    """Route relevant transcript text to each checklist point without splitting Q&A pairs.
 
-    If a transcript is short (< 1800 chars), pass the full transcript to each point as fallback
-    so no context is lost; for longer recordings, route keyword-matching sentences plus a concise
-    context slice.
+    For normal site-visit transcripts (<= 15,000 chars), pass the full transcript to every
+    point so no question/answer context is dropped. For very long recordings, match sentences
+    by topic keywords and include a [-1, +2] sentence context window around each match.
     """
     cleaned = transcript_text.strip()
     if not cleaned:
         return {pid: "" for pid in point_ids}
+
+    if len(cleaned) <= 15_000:
+        return {pid: cleaned for pid in point_ids}
 
     sentences = [
         s.strip()
@@ -503,13 +520,18 @@ def _route_transcript_to_points(
         sentences = [cleaned]
 
     routed: dict[str, str] = {}
+    n = len(sentences)
     for pid in point_ids:
         kws = _POINT_KEYWORDS.get(pid, ())
-        matched = [s for s in sentences if any(kw in s.lower() for kw in kws)]
-        if matched:
-            routed[pid] = "\n".join(matched[-30:])
-        elif len(cleaned) <= 2000:
-            routed[pid] = cleaned
+        keep_indices: set[int] = set()
+        for idx, sent in enumerate(sentences):
+            low = sent.lower()
+            if any(kw in low for kw in kws):
+                for win in range(max(0, idx - 1), min(n, idx + 3)):
+                    keep_indices.add(win)
+        if keep_indices:
+            ordered = [sentences[i] for i in sorted(keep_indices)]
+            routed[pid] = "\n".join(ordered[-45:])
         else:
             routed[pid] = ""
     return routed
@@ -646,7 +668,7 @@ async def process_bulk_after_visit(
         transcript_text, [p.point_id for p in points]
     )
 
-    async def _evaluate_point(pt: Point) -> tuple[str, PointCheck]:
+    async def _evaluate_point(pt: Point) -> tuple[str, PointCheck, list[str]]:
         pt_items = [items_by_id[iid] for iid in pt.item_ids if iid in items_by_id]
         pt_photos = photos_by_point.get(pt.point_id, [])
         pt_text = routed_text.get(pt.point_id, "")
@@ -663,6 +685,7 @@ async def process_bulk_after_visit(
                     photo_checks=[],
                     attempts=0,
                 ),
+                [],
             )
 
         extraction = await extract_point_answers(
@@ -681,10 +704,60 @@ async def process_bulk_after_visit(
             combined_text=pt_text,
             turn_id=f"bulk_{pt.point_id}",
         )
-        return pt.point_id, judged
+        # Prevent optional-only points with zero extracted values and zero accepted photos
+        # from being marked `complete`.
+        has_any_value = any(it.value not in (None, "", []) for it in judged.items.values())
+        has_accepted_photo = any(pc.clear and pc.on_target for pc in judged.photo_checks)
+        if judged.verdict == "complete" and not has_any_value and not has_accepted_photo:
+            judged = judged.model_copy(
+                update={
+                    "verdict": "needs_more",
+                    "missing": [f"No evidence found in visit upload for {pt.title.lower()}"],
+                }
+            )
+        return pt.point_id, judged, list(extraction.not_applicable_blocks)
 
-    evaluated_pairs = await asyncio.gather(*[_evaluate_point(pt) for pt in points])
-    all_points: dict[str, PointCheck] = dict(evaluated_pairs)
+    evaluated_triples = await asyncio.gather(*[_evaluate_point(pt) for pt in points])
+    all_points: dict[str, PointCheck] = {}
+    declined_blocks: set[str] = set()
+    for pid, pcheck, na_blocks in evaluated_triples:
+        all_points[pid] = pcheck
+        for blk in na_blocks:
+            norm = blk.strip().lower()
+            if norm in ("hp", "heat pump", "heat_pump"):
+                declined_blocks.add("heat pump")
+            elif norm in ("pv", "solar", "solar pv"):
+                declined_blocks.add("pv")
+            elif norm:
+                declined_blocks.add(norm)
+
+    # Mark points belonging to explicitly declined blocks as skipped / not_applicable
+    # while keeping any attached photo_checks so photo-quality checks still run.
+    if declined_blocks:
+        points_by_id = {pt.point_id: pt for pt in points}
+        for pid, pcheck in list(all_points.items()):
+            pt = points_by_id.get(pid)
+            if not pt or pt.block.strip().lower() not in declined_blocks:
+                continue
+            updated_items = {}
+            for iid, it in pcheck.items.items():
+                meta = items_by_id.get(iid)
+                empty_val: Any = [] if (meta and meta.type == "Image") else None
+                updated_items[iid] = it.model_copy(
+                    update={
+                        "value": empty_val,
+                        "display_value": None,
+                        "status": "not_applicable",
+                        "note": f"Not applicable ({pt.block} declined during visit).",
+                    }
+                )
+            all_points[pid] = pcheck.model_copy(
+                update={
+                    "verdict": "skipped",
+                    "missing": [],
+                    "items": updated_items,
+                }
+            )
 
     # 4. Run cross-checks, mirroring, derived photo quality, and risk flags
     checked_points = run_cross_checks(all_points, property_metadata=audit.property_metadata)

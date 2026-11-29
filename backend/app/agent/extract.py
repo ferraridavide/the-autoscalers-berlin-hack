@@ -597,7 +597,18 @@ def _heuristic_extract(
 
         elif iid == "grid_existing_pv":
             if any(k in low for k in ("balcony solar", "balcony kit", "balkonkraftwerk", "existing pv", "already have solar", "panels on the roof")):
-                if "no existing pv" in low or "no balcony" in low or "nothing at home" in low:
+                if any(
+                    neg in low
+                    for neg in (
+                        "no existing pv",
+                        "no existing solar",
+                        "no solar at all",
+                        "no balcony",
+                        "nothing at home",
+                        "don't have any solar",
+                        "do not have any solar",
+                    )
+                ):
                     val, disp = "no", "No"
                 else:
                     val, disp = "yes", "Yes"

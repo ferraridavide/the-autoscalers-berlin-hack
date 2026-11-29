@@ -132,9 +132,17 @@ def derive_meter_cabinet_replacement(
 
 
 def derive_photo_quality_checkbox(all_photo_checks: list[PhotoCheck]) -> FilledItem:
-    """Derive the 4-part photo quality checklist item across all accepted photos."""
+    """Derive the 4-part photo quality checklist item across accepted and unresolved rejected photos."""
     accepted = [pc for pc in all_photo_checks if pc.clear and pc.on_target]
-    if not accepted:
+    accepted_slots = {pc.slot_part_id for pc in accepted if pc.slot_part_id}
+    unresolved_rejected = [
+        pc
+        for pc in all_photo_checks
+        if not (pc.clear and pc.on_target)
+        and (not pc.slot_part_id or pc.slot_part_id not in accepted_slots)
+    ]
+
+    if not accepted and not unresolved_rejected:
         return FilledItem(
             item_id="grid_pv_photo_quality",
             title="Photo quality check",
@@ -146,7 +154,8 @@ def derive_photo_quality_checkbox(all_photo_checks: list[PhotoCheck]) -> FilledI
             source="ai",
         )
 
-    all_issues = {issue for pc in accepted for issue in pc.quality.issues}
+    evaluated = accepted + unresolved_rejected
+    all_issues = {issue.strip().lower() for pc in evaluated for issue in pc.quality.issues}
     checked: list[str] = []
     labels: list[str] = []
 
@@ -159,24 +168,34 @@ def derive_photo_quality_checkbox(all_photo_checks: list[PhotoCheck]) -> FilledI
     if "finger_in_frame" not in all_issues and "obstructed" not in all_issues:
         checked.append("unobstructed")
         labels.append("No fingers or obstructions")
-    if all(pc.on_target for pc in accepted):
+    if (
+        all(pc.on_target for pc in evaluated)
+        and "wrong_subject" not in all_issues
+        and "door_closed" not in all_issues
+    ):
         checked.append("complete_subject")
         labels.append("Full subject visible")
 
+    quote = (
+        f"Evaluated across {len(accepted)} verified photo(s) and "
+        f"{len(unresolved_rejected)} photo(s) with unresolved quality issues."
+        if unresolved_rejected
+        else f"Evaluated across {len(accepted)} verified photo(s)."
+    )
     return FilledItem(
         item_id="grid_pv_photo_quality",
         title="Photo quality check",
         value=checked,
         display_value=", ".join(labels) if labels else "Needs review",
         confidence=0.9,
-        evidence=[
-            Evidence(
-                type="derived",
-                quote=f"Evaluated across {len(accepted)} verified photo(s).",
-            )
-        ],
-        status="complete" if len(checked) == 4 else "installer_todo",
+        evidence=[Evidence(type="derived", quote=quote)],
+        status="complete" if len(checked) == 4 and not unresolved_rejected else "installer_todo",
         source="ai",
+        note=(
+            f"Unresolved photo issue(s): {', '.join(sorted(all_issues))}."
+            if unresolved_rejected and all_issues
+            else None
+        ),
     )
 
 

@@ -110,6 +110,8 @@ def judge_point(
     for iid, d_item in derived.items():
         if iid in items and items[iid].source == "installer":
             continue
+        if d_item.value in (None, "", []) and iid in items and items[iid].value not in (None, "", []):
+            continue
         items[iid] = d_item
 
     # 3. Check image items & photo retakes
@@ -126,17 +128,43 @@ def judge_point(
         )
         retakes.append(RetakeRequest(file=pc.file, reason=reason))
 
-    # Populate image items with accepted photos (and record rejected photos in superseded)
-    for img_meta in [m for m in items_meta if m.type == "Image"]:
-        if accepted_photos:
-            files = [pc.file for pc in accepted_photos]
-            rejected_all = [pc for pc in all_photos if not (pc.clear and pc.on_target)]
+    # Populate image items with accepted photos matched by slot_part_id when multiple
+    # image items exist on the same point (and record rejected photos in superseded).
+    image_items = [m for m in items_meta if m.type == "Image"]
+    for img_meta in image_items:
+        slot_ids = {p.id for p in img_meta.parts}
+        if len(image_items) > 1 and slot_ids:
+            matched_accepted = [pc for pc in accepted_photos if pc.slot_part_id in slot_ids]
+            matched_rejected_new = [pc for pc in rejected_new_photos if pc.slot_part_id in slot_ids]
+            matched_rejected_all = [
+                pc for pc in all_photos
+                if not (pc.clear and pc.on_target) and pc.slot_part_id in slot_ids
+            ]
+            # Fallback for unassigned/unclassified photos on required primary image items
+            if not matched_accepted and img_meta.required:
+                other_slots = {
+                    p.id
+                    for other in image_items
+                    if other.id != img_meta.id
+                    for p in other.parts
+                }
+                matched_accepted = [
+                    pc for pc in accepted_photos
+                    if not pc.slot_part_id or pc.slot_part_id not in other_slots
+                ]
+        else:
+            matched_accepted = accepted_photos
+            matched_rejected_new = rejected_new_photos
+            matched_rejected_all = [pc for pc in all_photos if not (pc.clear and pc.on_target)]
+
+        if matched_accepted:
+            files = [pc.file for pc in matched_accepted]
             items[img_meta.id] = FilledItem(
                 item_id=img_meta.id,
                 title=img_meta.title,
                 value=files,
                 display_value=", ".join(files),
-                confidence=round(max(pc.slot_confidence for pc in accepted_photos), 2),
+                confidence=round(max(pc.slot_confidence for pc in matched_accepted), 2),
                 evidence=[Evidence(type="photo", turn_id=turn_id, file=f) for f in files],
                 superseded=[
                     Evidence(
@@ -144,13 +172,13 @@ def judge_point(
                         file=r.file,
                         quote=f"Rejected: {r.what_is_wrong or 'quality check failed'}",
                     )
-                    for r in rejected_all
+                    for r in matched_rejected_all
                 ],
                 status="complete",
                 source="ai",
             )
-        elif rejected_new_photos:
-            bad = rejected_new_photos[-1]
+        elif matched_rejected_new:
+            bad = matched_rejected_new[-1]
             items[img_meta.id] = FilledItem(
                 item_id=img_meta.id,
                 title=img_meta.title,

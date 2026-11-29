@@ -871,15 +871,23 @@ class SiteCheckSessionAgent:
             "pv_project_basics": ("kwp", "battery", "wallbox", "month", "balcony", "existing pv", "energy manager", "single-family"),
         }
 
-        routed: dict[str, list[str]] = {pid: [] for pid in topic_keywords}
-        for seg in segments:
-            text = str(seg.get("text") or "").strip()
+        cleaned_segments = [str(seg.get("text") or "").strip() for seg in segments]
+        routed_indices: dict[str, set[int]] = {pid: set() for pid in topic_keywords}
+        n_segs = len(cleaned_segments)
+        for idx, text in enumerate(cleaned_segments):
             if not text:
                 continue
             low = text.lower()
             for pid, kws in topic_keywords.items():
                 if any(kw in low for kw in kws):
-                    routed[pid].append(text)
+                    for win in range(max(0, idx - 1), min(n_segs, idx + 3)):
+                        if cleaned_segments[win]:
+                            routed_indices[pid].add(win)
+
+        routed: dict[str, list[str]] = {
+            pid: [cleaned_segments[i] for i in sorted(idxs)]
+            for pid, idxs in routed_indices.items()
+        }
 
         all_points: dict[str, PointCheck] = {}
         for pid, lines in routed.items():
