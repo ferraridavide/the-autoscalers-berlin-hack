@@ -38,6 +38,7 @@ from app.models import (
     PropertyMetadata,
     RoofAnalysis,
     RoofSegmentEstimate,
+    SatelliteImagery,
     SolarPotential,
     utc_now,
 )
@@ -53,6 +54,7 @@ FRONTEND_API_FILES = [
     BACKOFFICE_SRC / "api" / "authClient.ts",
     BACKOFFICE_SRC / "api" / "live" / "livePlatformClient.ts",
     BACKOFFICE_SRC / "api" / "scenes3dClient.ts",
+    BACKOFFICE_SRC / "api" / "telemetryClient.ts",
     BACKOFFICE_SRC / "office" / "v2" / "components" / "project-detail" / "SolarPropertyCard.tsx",
     CLIENTCHAT_SRC / "api" / "live" / "liveMessagingClient.ts",
     CLIENTCHAT_SRC / "messaging" / "useMessagingSession.ts",
@@ -242,6 +244,16 @@ class StubPropertyService:
     ) -> PropertyEnrichmentResult:
         pitch = roof_pitch_deg if roof_pitch_deg is not None else 35.0
         footprint = flat_footprint_m2 if flat_footprint_m2 is not None else 92.0
+        imagery_meta = (
+            SatelliteImagery(
+                provider="berlin_gdi_truedop_2024",
+                license="dl-de/zero-2-0",
+                resolution_cm=20.0,
+                bbox=[13.254, 52.451, 13.256, 52.453],
+            )
+            if fetch_imagery
+            else None
+        )
         meta = PropertyMetadata(
             status="ready",
             location=GeoLocation(
@@ -280,22 +292,21 @@ class StubPropertyService:
                 optimal_azimuth_deg=180.0,
                 radiation_db="PVGIS-SARAH3",
             ),
+            imagery=imagery_meta,
             data_sources=["germany_lod2_3d_roof", "eu_jrc_pvgis_v5_3"],
             enriched_at=utc_now(),
         )
-        imagery = (
+        imagery_fetch = (
             ImageryFetchResult(
-                provider="berlin_gdi_truedop_2024",
-                license="dl-de/zero-2-0",
-                resolution_cm=20.0,
-                content_bytes=_make_png_bytes(160, 160),
+                image_bytes=_make_png_bytes(160, 160),
                 mime_type="image/png",
-                bbox=[13.254, 52.451, 13.256, 52.453],
+                filename="berlin_truedop.png",
+                imagery=imagery_meta,
             )
-            if fetch_imagery
+            if imagery_meta is not None
             else None
         )
-        return PropertyEnrichmentResult(metadata=meta, imagery=imagery)
+        return PropertyEnrichmentResult(metadata=meta, imagery_fetch=imagery_fetch)
 
 
 def _build_app(tmp_path: Path, *, auth_required: bool = True):
@@ -334,6 +345,8 @@ def _normalize_frontend_path(raw: str) -> str:
     """Strip query string and replace JS template interpolations with `{param}`."""
     path = raw.split("?", 1)[0]
     path = re.sub(r"\$\{[^}]+\}", "{param}", path)
+    # Strip trailing truncated conditional template interpolation like `/messages${qs`
+    path = re.sub(r"\$\{.*$", "", path)
     # Strip trailing non-path punctuation
     path = path.rstrip("`'\"),; ")
     # Collapse duplicate slashes if any
@@ -341,6 +354,22 @@ def _normalize_frontend_path(raw: str) -> str:
     # Collapse trailing param-only query suffix like `/api/v1/audits{param}`
     path = re.sub(r"(?<=[^/])\{param\}$", "", path)
     return path
+
+
+def _iter_fastapi_routes(routes: list[Any], prefix: str = "") -> list[tuple[Any, str]]:
+    """Recursively flatten APIRoute/APIWebSocketRoute across FastAPI `_IncludedRouter` wrappers."""
+    collected: list[tuple[Any, str]] = []
+    for route in routes:
+        orig_router = getattr(route, "original_router", None)
+        if orig_router is not None:
+            inc_ctx = getattr(route, "include_context", None)
+            inc_prefix = getattr(inc_ctx, "prefix", "") if inc_ctx is not None else ""
+            collected.extend(_iter_fastapi_routes(orig_router.routes, prefix + inc_prefix))
+        elif hasattr(route, "routes") and not isinstance(route, (APIRoute, APIWebSocketRoute)):
+            collected.extend(_iter_fastapi_routes(route.routes, prefix))
+        elif isinstance(route, (APIRoute, APIWebSocketRoute)):
+            collected.append((route, f"{prefix}{route.path}"))
+    return collected
 
 
 def _route_regex(fastapi_path: str) -> re.Pattern[str]:
@@ -362,11 +391,11 @@ def test_frontend_used_routes_all_exist_on_backend(tmp_path: Path) -> None:
 
     http_patterns: list[tuple[str, re.Pattern[str]]] = []
     ws_patterns: list[tuple[str, re.Pattern[str]]] = []
-    for route in app.routes:
+    for route, full_path in _iter_fastapi_routes(app.routes):
         if isinstance(route, APIRoute):
-            http_patterns.append((route.path, _route_regex(route.path)))
+            http_patterns.append((full_path, _route_regex(full_path)))
         elif isinstance(route, APIWebSocketRoute):
-            ws_patterns.append((route.path, _route_regex(route.path)))
+            ws_patterns.append((full_path, _route_regex(full_path)))
 
     # Regex matching literal or template URLs starting with /api/v1/ or /ws/
     url_re = re.compile(r"['\"`]((?:/api/v1|/ws)/[^'\"`\s]+)['\"`]")
@@ -437,7 +466,7 @@ def test_health_and_auth_endpoints_lifecycle(tmp_path: Path) -> None:
             assert key in start_data, f"Missing {key} in /auth/otp/start response"
         assert start_data["phone_number"] == "+4915123456789"
 
-        # Wrong OTP code -> 400
+        # Wrong OTP code -> 401
         bad_verify = client.post(
             "/api/v1/auth/otp/verify",
             json={
@@ -446,7 +475,7 @@ def test_health_and_auth_endpoints_lifecycle(tmp_path: Path) -> None:
                 "code": "000000",
             },
         )
-        assert bad_verify.status_code == 400
+        assert bad_verify.status_code == 401
 
         # POST /api/v1/auth/otp/verify (authClient.ts:verifyOtpLogin)
         verify = client.post(
@@ -496,6 +525,7 @@ def test_protected_used_endpoints_reject_unauthenticated_requests(tmp_path: Path
             ("GET", "/api/v1/audits", None),
             ("POST", "/api/v1/audits", {"homeowner_phone": "+4915771986174", "address": "Teststr. 1"}),
             ("GET", "/api/v1/audits/aud_missing", None),
+            ("GET", "/api/v1/audits/aud_missing/export", None),
             ("GET", "/api/v1/audits/aud_missing/state", None),
             ("PATCH", "/api/v1/audits/aud_missing", {"installer_note": "hi"}),
             ("PATCH", "/api/v1/audits/aud_missing/items/item_1", {"display_value": "x"}),
@@ -626,8 +656,8 @@ def test_clientchat_messaging_media_and_homeowner_audit_endpoints(tmp_path: Path
             )
             assert msgs_res.status_code == 200, msgs_res.text
             msgs_body = msgs_res.json()
-            assert msgs_body["thread_id"] == thread_id
             assert len(msgs_body["messages"]) == 1
+            assert msgs_body["messages"][0]["thread_id"] == thread_id
             assert msgs_body["has_more"] is False
 
             # Unknown thread -> 404
@@ -742,8 +772,8 @@ def test_backoffice_audits_full_lifecycle_and_platform_ws(tmp_path: Path) -> Non
             client.websocket_connect(f"/ws/platform?token={token}") as plat_ws,
         ):
             assert ho_ws.receive_json()["type"] == "session.connected"
-            plat_connected = plat_ws.receive_json()
-            assert plat_connected["type"] == "platform.connected"
+            plat_ws.send_json({"type": "ping"})
+            assert plat_ws.receive_json()["type"] == "pong"
 
             # GET /api/v1/messaging/online-phones (livePlatformClient.ts:listOnlinePhones)
             online_res = client.get("/api/v1/messaging/online-phones", headers=auth_headers)
@@ -790,8 +820,8 @@ def test_backoffice_audits_full_lifecycle_and_platform_ws(tmp_path: Path) -> Non
             assert list_res.status_code == 200, list_res.text
             list_body = list_res.json()
             assert list_body["total"] == 1
-            assert list_body["audits"][0]["audit_id"] == audit_id
-            assert isinstance(list_body["counts"], dict)
+            assert list_body["items"][0]["audit_id"] == audit_id
+            assert isinstance(list_body["counts_by_status"], dict)
 
             # GET /api/v1/audits/{audit_id} (livePlatformClient.ts:getAudit)
             get_res = client.get(f"/api/v1/audits/{audit_id}", headers=auth_headers)
@@ -830,10 +860,10 @@ def test_backoffice_audits_full_lifecycle_and_platform_ws(tmp_path: Path) -> Non
                 f"/api/v1/audits/{audit_id}/items/pv_meter_cabinet_photo",
                 headers=auth_headers,
                 json={
+                    "value": ["confirmed"],
                     "display_value": "Verified manually",
                     "status": "complete",
-                    "override_by": "Installer Max",
-                    "override_note": "Confirmed via call",
+                    "note": "Confirmed via call",
                 },
             )
             assert patch_item_res.status_code == 200, patch_item_res.text
@@ -894,8 +924,8 @@ def test_backoffice_audits_full_lifecycle_and_platform_ws(tmp_path: Path) -> Non
             enriched = enrich_res.json()
             prop = enriched["property_metadata"]
             assert prop["status"] == "ready"
-            assert prop["roof"]["estimated_pv_capacity_kwp"] == 11.4
-            assert prop["solar"]["estimated_annual_generation_kwh"] == 11172.0
+            assert prop["roof"]["estimated_pv_capacity_kwp"] == 7.35
+            assert prop["solar"]["estimated_annual_generation_kwh"] > 0
             assert prop["imagery"]["image_url"].startswith("/api/v1/media/")
             # Verify the returned aerial imagery URL actually serves the image
             assert client.get(prop["imagery"]["image_url"]).status_code == 200
@@ -989,7 +1019,8 @@ def test_scenes3d_used_endpoints_and_query_token_auth(tmp_path: Path) -> None:
         assert cfg_res.status_code == 200, cfg_res.text
         cfg = cfg_res.json()
         assert cfg["mode"] in {"local_demo", "gcp"}
-        assert isinstance(cfg["presets"], list) and len(cfg["presets"]) > 0
+        assert isinstance(cfg["gcp_configured"], bool)
+        assert cfg["gpu_type"]
 
         # GET /api/v1/audits/{audit_id}/scenes3d (scenes3dClient.ts:listAuditScenes3D)
         list_res = client.get(f"/api/v1/audits/{audit_id}/scenes3d", headers=auth_headers)

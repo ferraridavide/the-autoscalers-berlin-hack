@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from app.deps import (
+    AUTH_COOKIE_NAME,
     AppContainer,
     extract_bearer_token,
     get_container,
@@ -32,6 +33,7 @@ from app.services import (
     VerifyUpstreamError,
 )
 from app.store import UserRecord, UserSessionRecord
+from app.telemetry import emit_security_event, get_tracer
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
@@ -79,6 +81,13 @@ async def start_otp_login(
     window_start = now - timedelta(minutes=15)
     recent_count = container.store.count_recent_otp_challenges(phone_e164, window_start)
     if recent_count >= container.settings.auth_otp_max_per_window:
+        emit_security_event(
+            "auth.otp_rate_limited",
+            outcome="rate_limited",
+            actor=phone_e164,
+            detail="Exceeded 15-minute OTP request window",
+            metadata={"recent_count": recent_count},
+        )
         raise HTTPException(
             status_code=429,
             detail="Too many verification code requests for this number. Please try again in 15 minutes.",
@@ -91,22 +100,44 @@ async def start_otp_login(
         await container.verify_service.cancel_verification(prev_pending.vonage_request_id)
         container.store.update_otp_challenge_status(prev_pending.challenge_id, status="cancelled")
 
-    try:
-        vonage_request_id = await container.verify_service.start_verification(phone_e164)
-    except VerifyConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except VerifyInvalidPhoneError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except VerifyRateLimitError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except VerifyUpstreamError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    tracer = get_tracer("app.routes.auth")
+    with tracer.start_as_current_span("auth.vonage_otp_start") as span:
+        span.set_attribute("auth.provider", "vonage_verify_v2")
+        span.set_attribute("auth.channel", "sms")
+        try:
+            vonage_request_id = await container.verify_service.start_verification(phone_e164)
+        except VerifyConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except VerifyInvalidPhoneError as exc:
+            emit_security_event(
+                "auth.otp_start_invalid_phone",
+                outcome="denied",
+                actor=phone_e164,
+                detail=str(exc),
+            )
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except VerifyRateLimitError as exc:
+            emit_security_event(
+                "auth.otp_rate_limited",
+                outcome="rate_limited",
+                actor=phone_e164,
+                detail=str(exc),
+            )
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except VerifyUpstreamError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     ttl_seconds = container.settings.vonage_channel_timeout
     challenge = container.store.create_otp_challenge(
         phone_number=phone_e164,
         vonage_request_id=vonage_request_id,
         expires_at=now + timedelta(seconds=ttl_seconds),
+    )
+    emit_security_event(
+        "auth.otp_started",
+        outcome="ok",
+        actor=phone_e164,
+        metadata={"challenge_id": challenge.challenge_id, "channel": "sms"},
     )
 
     return AuthOtpStartResponse(
@@ -119,9 +150,32 @@ async def start_otp_login(
     )
 
 
+def _set_session_cookie(
+    response: Response,
+    request: Request,
+    raw_token: str,
+    max_age_seconds: int,
+) -> None:
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=raw_token,
+        max_age=max(60, max_age_seconds),
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+
+
 @router.post("/otp/verify", response_model=AuthSessionResponse)
 async def verify_otp_login(
     req: AuthOtpVerifyRequest,
+    request: Request,
+    response: Response,
     container: AppContainer = Depends(get_container),
 ) -> AuthSessionResponse:
     """Verify a Vonage SMS OTP code and issue a revocable bearer session (auto-creating user on first login)."""
@@ -163,30 +217,60 @@ async def verify_otp_login(
             detail="Verification code expired. Please request a new code.",
         )
 
-    try:
-        verified = await container.verify_service.check_verification(
-            challenge.vonage_request_id, code
-        )
-    except VerifyInvalidCodeError as exc:
-        container.store.update_otp_challenge_status(
-            challenge.challenge_id, increment_attempts=True
-        )
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
-    except VerifyExpiredError as exc:
-        container.store.update_otp_challenge_status(
-            challenge.challenge_id, status="expired", increment_attempts=True
-        )
-        raise HTTPException(status_code=410, detail=str(exc)) from exc
-    except VerifyConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except VerifyRateLimitError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
-    except VerifyUpstreamError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    tracer = get_tracer("app.routes.auth")
+    with tracer.start_as_current_span("auth.vonage_otp_verify") as span:
+        span.set_attribute("auth.provider", "vonage_verify_v2")
+        try:
+            verified = await container.verify_service.check_verification(
+                challenge.vonage_request_id, code
+            )
+        except VerifyInvalidCodeError as exc:
+            container.store.update_otp_challenge_status(
+                challenge.challenge_id, increment_attempts=True
+            )
+            emit_security_event(
+                "auth.otp_verify_failed",
+                outcome="denied",
+                actor=phone_e164,
+                detail="Incorrect OTP code",
+                metadata={"challenge_id": challenge.challenge_id},
+            )
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except VerifyExpiredError as exc:
+            container.store.update_otp_challenge_status(
+                challenge.challenge_id, status="expired", increment_attempts=True
+            )
+            emit_security_event(
+                "auth.otp_expired",
+                outcome="denied",
+                actor=phone_e164,
+                detail="OTP challenge expired",
+                metadata={"challenge_id": challenge.challenge_id},
+            )
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except VerifyConfigError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except VerifyRateLimitError as exc:
+            emit_security_event(
+                "auth.otp_rate_limited",
+                outcome="rate_limited",
+                actor=phone_e164,
+                detail=str(exc),
+            )
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except VerifyUpstreamError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     if not verified:
         container.store.update_otp_challenge_status(
             challenge.challenge_id, increment_attempts=True
+        )
+        emit_security_event(
+            "auth.otp_verify_failed",
+            outcome="denied",
+            actor=phone_e164,
+            detail="Verification returned false",
+            metadata={"challenge_id": challenge.challenge_id},
         )
         raise HTTPException(status_code=401, detail="Incorrect verification code.")
 
@@ -196,6 +280,18 @@ async def verify_otp_login(
     user, is_new_account = container.store.upsert_user_on_login(phone_e164)
     raw_token, session = container.store.create_user_session(
         user.user_id, ttl_hours=container.settings.auth_session_ttl_hours
+    )
+    _set_session_cookie(
+        response,
+        request,
+        raw_token,
+        max_age_seconds=container.settings.auth_session_ttl_hours * 3600,
+    )
+    emit_security_event(
+        "auth.otp_verify_success",
+        outcome="ok",
+        actor=phone_e164,
+        metadata={"user_id": user.user_id, "is_new_account": is_new_account},
     )
 
     return AuthSessionResponse(
@@ -209,21 +305,37 @@ async def verify_otp_login(
 
 @router.get("/me", response_model=AuthMeResponse)
 def get_current_user(
+    request: Request,
+    response: Response,
     auth: tuple[UserRecord, UserSessionRecord] = Depends(require_authenticated_session),
 ) -> AuthMeResponse:
     """Return the authenticated phone-only user account and session expiry."""
     user, session = auth
+    # Upgrade existing Bearer-only sessions seamlessly so WS/asset requests avoid ?token= query strings.
+    raw_token = extract_bearer_token(request, allow_query=False)
+    if raw_token and request.cookies.get(AUTH_COOKIE_NAME) != raw_token:
+        remaining_seconds = int(max(60, (session.expires_at - utc_now()).total_seconds()))
+        _set_session_cookie(response, request, raw_token, max_age_seconds=remaining_seconds)
     return AuthMeResponse(user=_to_auth_user(user), expires_at=session.expires_at)
 
 
 @router.post("/logout")
 def logout_current_session(
     request: Request,
-    _auth: tuple[UserRecord, UserSessionRecord] = Depends(require_authenticated_session),
+    response: Response,
+    auth: tuple[UserRecord, UserSessionRecord] = Depends(require_authenticated_session),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, bool]:
     """Revoke the current bearer session token."""
+    user, _session = auth
     raw_token = extract_bearer_token(request, allow_query=False)
     if raw_token:
         container.store.revoke_user_session(raw_token)
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/", samesite="lax")
+    emit_security_event(
+        "auth.logout",
+        outcome="ok",
+        actor=user.phone_number,
+        metadata={"user_id": user.user_id},
+    )
     return {"ok": True}

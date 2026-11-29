@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,7 @@ from app.models import (
     VoiceTranscription,
 )
 from app.store import LocalObjectStore, MediaRecord, SQLiteStore
+from app.telemetry import get_tracer, record_span_exception, record_voice_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -207,41 +209,72 @@ class GradiumVoiceService:
     ) -> TranscriptionResult:
         """Normalize a stored voice memo and transcribe it using Gradium STT."""
         del mime_type  # Normalization handles all browser/phone audio containers uniformly.
-        client = self._build_client()
-        wav_bytes, duration_seconds = await asyncio.to_thread(
-            normalize_audio_to_wav_bytes, audio_path
-        )
-
+        tracer = get_tracer("app.services.voice_memo")
+        t0 = time.perf_counter()
         resolved_language = (language or self._default_language).strip() or "en,de"
-        setup = {
-            "model_name": self._model_name,
-            "input_format": "wav",
-            "json_config": {"language": resolved_language},
-        }
-        try:
-            result = await client.stt(setup=setup, audio=wav_bytes)
-        except Exception as exc:
-            raise VoiceTranscriptionError(f"Gradium STT request failed: {exc}") from exc
+        with tracer.start_as_current_span("voice.gradium_stt") as span:
+            span.set_attribute("voice.provider", "gradium")
+            span.set_attribute("voice.operation", "stt")
+            span.set_attribute("voice.language", resolved_language)
+            span.set_attribute("voice.model", self._model_name)
+            span.set_attribute("voice.file", audio_path.name)
+            try:
+                client = self._build_client()
+                wav_bytes, duration_seconds = await asyncio.to_thread(
+                    normalize_audio_to_wav_bytes, audio_path
+                )
+                span.set_attribute("voice.wav_bytes", len(wav_bytes))
+                if duration_seconds is not None:
+                    span.set_attribute("voice.duration_seconds", float(duration_seconds))
 
-        segments = [
-            TranscriptSegment(
-                text=seg.text,
-                start_s=round(float(seg.start_s), 3),
-                stop_s=round(float(seg.stop_s), 3),
-            )
-            for seg in (result.text_with_timestamps or [])
-            if seg.text
-        ]
-        cleaned_text = " ".join((result.text or "").split())
-        return TranscriptionResult(
-            text=cleaned_text,
-            segments=segments,
-            language=resolved_language,
-            provider="gradium",
-            model_name=self._model_name,
-            request_id=result.request_id,
-            duration_seconds=duration_seconds,
-        )
+                setup = {
+                    "model_name": self._model_name,
+                    "input_format": "wav",
+                    "json_config": {"language": resolved_language},
+                }
+                try:
+                    result = await client.stt(setup=setup, audio=wav_bytes)
+                except Exception as exc:
+                    raise VoiceTranscriptionError(f"Gradium STT request failed: {exc}") from exc
+
+                segments = [
+                    TranscriptSegment(
+                        text=seg.text,
+                        start_s=round(float(seg.start_s), 3),
+                        stop_s=round(float(seg.stop_s), 3),
+                    )
+                    for seg in (result.text_with_timestamps or [])
+                    if seg.text
+                ]
+                cleaned_text = " ".join((result.text or "").split())
+                span.set_attribute("voice.transcript_chars", len(cleaned_text))
+                span.set_attribute("voice.segments_count", len(segments))
+                span.set_attribute("voice.ok", True)
+                record_voice_metrics(
+                    operation="stt",
+                    provider="gradium",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="ok",
+                )
+                return TranscriptionResult(
+                    text=cleaned_text,
+                    segments=segments,
+                    language=resolved_language,
+                    provider="gradium",
+                    model_name=self._model_name,
+                    request_id=result.request_id,
+                    duration_seconds=duration_seconds,
+                )
+            except Exception as exc:
+                record_span_exception(span, exc)
+                span.set_attribute("voice.ok", False)
+                record_voice_metrics(
+                    operation="stt",
+                    provider="gradium",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="error",
+                )
+                raise
 
     async def synthesize_speech(
         self,
@@ -254,17 +287,43 @@ class GradiumVoiceService:
         cleaned = text.strip()
         if not cleaned:
             raise VoiceTranscriptionError("Cannot synthesize empty text.")
-        client = self._build_client()
-        setup = {
-            "model_name": self._model_name,
-            "output_format": output_format,
-            "voice_id": voice_id or self._tts_voice_id,
-        }
-        try:
-            result = await client.tts(setup=setup, text=cleaned[:1400])
-            return result.raw_data
-        except Exception as exc:
-            raise VoiceTranscriptionError(f"Gradium TTS request failed: {exc}") from exc
+        tracer = get_tracer("app.services.voice_memo")
+        t0 = time.perf_counter()
+        resolved_voice = voice_id or self._tts_voice_id
+        with tracer.start_as_current_span("voice.gradium_tts") as span:
+            span.set_attribute("voice.provider", "gradium")
+            span.set_attribute("voice.operation", "tts")
+            span.set_attribute("voice.id", resolved_voice)
+            span.set_attribute("voice.text_chars", len(cleaned))
+            try:
+                client = self._build_client()
+                setup = {
+                    "model_name": self._model_name,
+                    "output_format": output_format,
+                    "voice_id": resolved_voice,
+                }
+                result = await client.tts(setup=setup, text=cleaned[:1400])
+                span.set_attribute("voice.audio_bytes", len(result.raw_data))
+                span.set_attribute("voice.ok", True)
+                record_voice_metrics(
+                    operation="tts",
+                    provider="gradium",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="ok",
+                    cached=False,
+                )
+                return result.raw_data
+            except Exception as exc:
+                record_span_exception(span, exc)
+                span.set_attribute("voice.ok", False)
+                record_voice_metrics(
+                    operation="tts",
+                    provider="gradium",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="error",
+                    cached=False,
+                )
+                raise VoiceTranscriptionError(f"Gradium TTS request failed: {exc}") from exc
 
 
 class VoiceMemoProcessor:
@@ -366,6 +425,14 @@ class VoiceMemoProcessor:
 
         cache_key = f"{voice_id or ''}::{cleaned}"
         wav_bytes = self._tts_cache.get(cache_key)
+        if wav_bytes is not None:
+            record_voice_metrics(
+                operation="tts",
+                provider="gradium",
+                duration_ms=0.2,
+                status="ok",
+                cached=True,
+            )
         if wav_bytes is None:
             try:
                 wav_bytes = await provider.synthesize_speech(cleaned, voice_id=voice_id)

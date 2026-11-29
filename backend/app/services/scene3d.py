@@ -1968,6 +1968,7 @@ class Scene3DService:
         data: bytes,
         *,
         filename: str | None = None,
+        content_type: str | None = None,
     ) -> Scene3DJob:
         if not data:
             raise Scene3DValidationError("Uploaded walkthrough video payload is empty.")
@@ -1986,7 +1987,12 @@ class Scene3DService:
         tmp_path.replace(video_path)
 
         if job.execution_mode == "gcp" and job.gcs_video_uri:
-            self._upload_bytes_to_gcs(job.gcs_video_uri, data, "video/mp4")
+            raw_ct = (content_type or "").split(";")[0].strip().lower()
+            if raw_ct and raw_ct not in ("application/octet-stream", "multipart/form-data"):
+                resolved_ct = raw_ct
+            else:
+                resolved_ct = ASSET_MEDIA_TYPES.get(Path(safe_name).suffix.lower(), "video/mp4")
+            self._upload_bytes_to_gcs(job.gcs_video_uri, data, resolved_ct)
 
         return self._update_job(
             job_id,

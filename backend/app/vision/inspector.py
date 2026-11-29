@@ -179,13 +179,17 @@ def _call_gemini_vision_sync(
                 ),
             )
             usage = getattr(resp, "usage_metadata", None)
+            in_tokens: int | None = None
+            out_tokens: int | None = None
             if usage is not None:
-                in_tokens = getattr(usage, "prompt_token_count", None)
-                out_tokens = getattr(usage, "candidates_token_count", None)
-                if in_tokens is not None:
-                    span.set_attribute("gen_ai.usage.input_tokens", int(in_tokens))
-                if out_tokens is not None:
-                    span.set_attribute("gen_ai.usage.output_tokens", int(out_tokens))
+                raw_in = getattr(usage, "prompt_token_count", None)
+                raw_out = getattr(usage, "candidates_token_count", None)
+                if raw_in is not None:
+                    in_tokens = int(raw_in)
+                    span.set_attribute("gen_ai.usage.input_tokens", in_tokens)
+                if raw_out is not None:
+                    out_tokens = int(raw_out)
+                    span.set_attribute("gen_ai.usage.output_tokens", out_tokens)
 
             if not resp.text:
                 raise RuntimeError("Empty Gemini vision response")
@@ -195,6 +199,8 @@ def _call_gemini_vision_sync(
                 operation="gemini_vision",
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 status="ok",
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
             )
             return out
         except Exception as exc:

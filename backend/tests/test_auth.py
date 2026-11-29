@@ -255,6 +255,15 @@ def test_phone_only_vonage_2fa_full_flow_and_route_protection(tmp_path: Path) ->
             pong = ws_auth.receive_json()
             assert pong["type"] == "pong"
 
+        # HttpOnly session cookie set by /otp/verify authenticates REST & WS without ?token= in URL
+        assert "rsc_session=" in verify_res.headers.get("set-cookie", "")
+        assert "httponly" in verify_res.headers.get("set-cookie", "").lower()
+        assert client.get("/api/v1/scenes3d/config").status_code == 200
+        with client.websocket_connect("/ws/platform") as ws_cookie_auth:
+            ws_cookie_auth.send_json({"type": "ping"})
+            pong_cookie = ws_cookie_auth.receive_json()
+            assert pong_cookie["type"] == "pong"
+
         # 7. Returning login reuses same user_id with is_new_account=False
         start_2 = client.post(
             "/api/v1/auth/otp/start", json={"phone_number": "+4915123456789"}

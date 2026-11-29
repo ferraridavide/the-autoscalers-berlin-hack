@@ -107,7 +107,11 @@ async def upload_scene3d_video_raw(
     """Accept raw video bytes via HTTP PUT (matches GCS V4 Signed URL PUT upload semantics)."""
     data = await request.body()
     try:
-        return service.save_uploaded_video(job_id, data)
+        return service.save_uploaded_video(
+            job_id,
+            data,
+            content_type=request.headers.get("content-type"),
+        )
     except Exception as exc:
         _raise_http(exc)
         raise  # pragma: no cover
@@ -123,7 +127,12 @@ async def upload_scene3d_video_multipart(
     """Multipart/form-data fallback for uploading a walkthrough video in local_demo mode."""
     data = await file.read()
     try:
-        return service.save_uploaded_video(job_id, data, filename=file.filename)
+        return service.save_uploaded_video(
+            job_id,
+            data,
+            filename=file.filename,
+            content_type=file.content_type,
+        )
     except Exception as exc:
         _raise_http(exc)
         raise  # pragma: no cover

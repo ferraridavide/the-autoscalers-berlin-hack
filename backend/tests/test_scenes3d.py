@@ -632,3 +632,43 @@ def test_webhook_worker_header_and_progress_alias(
         assert body["progress_detail"]["source"] == "webhook"
         assert body["progress_detail"]["current_step"] == 200
         assert body["progress_detail"]["metrics"]["l1_loss"] == 0.048
+
+
+def test_save_uploaded_video_preserves_content_type_for_gcs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_gcp_env(monkeypatch)
+    monkeypatch.setenv("GCP_PROJECT_ID", "demo-proj")
+    monkeypatch.setenv("GCP_3DGS_RAW_BUCKET", "demo-raw")
+    monkeypatch.setenv("GCP_3DGS_SCENES_BUCKET", "demo-scenes")
+
+    service = Scene3DService(state_dir=tmp_path, demo_step_delay=0.01)
+    uploaded_calls: list[tuple[str, str]] = []
+
+    def _fake_upload(gcs_uri: str, data: bytes, content_type: str) -> None:
+        uploaded_calls.append((gcs_uri, content_type))
+
+    monkeypatch.setattr(service, "_upload_bytes_to_gcs", _fake_upload)
+    session = service.create_upload_session(
+        audit_id="audit-ct-1",
+        zone_name="Utility",
+        filename="walkthrough.mov",
+        content_type="video/quicktime",
+    )
+
+    # Explicit header content_type preserved
+    service.save_uploaded_video(
+        session.job_id,
+        b"fake-mov-bytes",
+        content_type="video/quicktime; charset=binary",
+    )
+    assert uploaded_calls[-1][1] == "video/quicktime"
+
+    # Generic octet-stream falls back to extension-derived media type (.webm -> video/webm)
+    service.save_uploaded_video(
+        session.job_id,
+        b"fake-webm-bytes",
+        filename="clip.webm",
+        content_type="application/octet-stream",
+    )
+    assert uploaded_calls[-1][1] == "video/webm"

@@ -315,3 +315,31 @@ def test_agent_prefills_measured_roof_pitch_and_runs_property_crosschecks() -> N
     flag_ids = {f.flag_id for f in flags}
     assert "flag_pv_size_exceeds_roof" in flag_ids
     assert "flag_neighbour_distance_mismatch" in flag_ids
+
+
+def test_coordinate_validation_rejects_out_of_range_and_nan() -> None:
+    from pydantic import ValidationError
+
+    from app.models import CreateAuditRequest, PatchPropertyRequest, PropertyLookupRequest
+    from app.routes.audits import EnrichPropertyRequest
+
+    # Valid Berlin coordinates succeed
+    req = PropertyLookupRequest(address="Berlin", latitude=52.52, longitude=13.405)
+    assert req.latitude == 52.52 and req.longitude == 13.405
+
+    for model_cls, base in (
+        (PropertyLookupRequest, {"address": "Berlin"}),
+        (PatchPropertyRequest, {}),
+        (EnrichPropertyRequest, {}),
+        (CreateAuditRequest, {"homeowner_phone": "+4915100001111", "address": "Berlin"}),
+    ):
+        for bad_kwargs in (
+            {"latitude": 91.0},
+            {"latitude": -91.0},
+            {"longitude": 181.0},
+            {"longitude": -181.0},
+            {"latitude": float("nan")},
+            {"longitude": float("inf")},
+        ):
+            with pytest.raises(ValidationError):
+                model_cls(**base, **bad_kwargs)

@@ -7,12 +7,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.interface import SessionAgent
 from app.config import Settings
-from app.deps import AppContainer
+from app.deps import AppContainer, require_backoffice_user
 from app.models import Check
 from app.routes import (
     audits_router,
@@ -20,6 +20,7 @@ from app.routes import (
     media_router,
     messaging_router,
     scenes3d_router,
+    telemetry_router,
     voice_router,
 )
 from app.services import PropertyIntelProvider, VerifyProvider, VoiceTranscriptionProvider
@@ -77,6 +78,13 @@ def create_app(
         return {
             "ok": True,
             "service": "remote-site-check",
+        }
+
+    @application.get("/api/v1/health/details")
+    def health_details(_user: Any = Depends(require_backoffice_user)) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "remote-site-check",
             "phase": 1,
             "db_path": str(container.settings.db_path),
             "media_dir": str(container.settings.media_dir),
@@ -103,6 +111,7 @@ def create_app(
     application.include_router(audits_router)
     application.include_router(scenes3d_router)
     application.include_router(voice_router)
+    application.include_router(telemetry_router)
 
     init_telemetry(application)
 

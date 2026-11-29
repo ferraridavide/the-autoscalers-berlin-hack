@@ -1015,7 +1015,7 @@ def test_bulk_after_visit_upload_processes_audio_and_photos(tmp_path: Path) -> N
         assert audit["status"] == "submitted"
         assert audit["session"]["agent"]["state"] == "ready_for_review"
         assert audit["checklist"]["total_points"] >= 9
-        # Audio message + homeowner photo batch message + summary message
+        # Audio message + uploaded site photo batch message + summary message
         assert len(audit["messages"]) == 3
         assert any(
             att["media_id"] == audio_media_id
@@ -1023,12 +1023,206 @@ def test_bulk_after_visit_upload_processes_audio_and_photos(tmp_path: Path) -> N
             for att in msg["attachments"]
         )
         photo_msg = next(
-            msg for msg in audit["messages"] if msg["sender"]["role"] == "homeowner"
+            msg
+            for msg in audit["messages"]
+            if any(att["kind"] == "image" for att in msg["attachments"])
         )
         assert len(photo_msg["attachments"]) == 2
         # Attached media records are linked to this audit
         media_list = client.get(f"/api/v1/audits/{audit['audit_id']}/media").json()
         assert len(media_list) == 3
+
+        # Every checklist point must have self-assessment-style item slots populated (never empty `{}`)
+        points = audit["checklist"]["points"]
+        assert len(points) >= 9
+        for pid, pt in points.items():
+            assert len(pt["items"]) > 0, f"Point {pid} had empty items after bulk upload"
+            for iid, it in pt["items"].items():
+                if it["status"] == "needs_more":
+                    assert it["note"], f"Missing item {iid} should include an on-site action note"
+
+        # Upload a sharp correction photo for a missing image item (grid_connection_box_photo)
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+
+        sharp_img = Image.new("RGB", (640, 480), color=(180, 185, 190))
+        draw = ImageDraw.Draw(sharp_img)
+        for x in range(20, 620, 40):
+            draw.rectangle([x, 40, x + 20, 440], fill=(30, 35, 45))
+        sharp_buf = BytesIO()
+        sharp_img.save(sharp_buf, format="PNG")
+        sharp_bytes = sharp_buf.getvalue()
+
+        fix_media = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("hak_box_closed.png", sharp_bytes, "image/png")},
+            data={"role": "homeowner_photo", "uploaded_by": "installer"},
+        )
+        assert fix_media.status_code == 200, fix_media.text
+        fix_media_id = fix_media.json()["media_id"]
+
+        corr_res = client.post(
+            f"/api/v1/audits/{audit['audit_id']}/items/grid_connection_box_photo/photo",
+            json={"media_id": fix_media_id},
+        )
+        assert corr_res.status_code == 200, corr_res.text
+        updated = corr_res.json()
+        grid_pt = updated["checklist"]["points"]["grid_connection_box"]
+        hak_item = grid_pt["items"]["grid_connection_box_photo"]
+        assert hak_item["status"] == "complete"
+        assert "hak_box_closed.png" in hak_item["value"]
+        assert any(
+            att["media_id"] == fix_media_id
+            for msg in updated["messages"]
+            for att in msg["attachments"]
+        )
+
+        # Uploading a pitch-black unreadable photo keeps the item flagged for retake with a clear reason
+        dark_img = Image.new("RGB", (640, 480), color=(2, 2, 2))
+        dark_buf = BytesIO()
+        dark_img.save(dark_buf, format="PNG")
+        dark_media = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("too_dark_meter.png", dark_buf.getvalue(), "image/png")},
+            data={"role": "homeowner_photo", "uploaded_by": "installer"},
+        )
+        assert dark_media.status_code == 200, dark_media.text
+
+        dark_res = client.post(
+            f"/api/v1/audits/{audit['audit_id']}/items/grid_pv_meter_180_photo/photo",
+            json={"media_id": dark_media.json()["media_id"]},
+        )
+        assert dark_res.status_code == 200, dark_res.text
+        after_dark = dark_res.json()
+        meter_180_item = after_dark["checklist"]["points"]["grid_connection_box"]["items"][
+            "grid_pv_meter_180_photo"
+        ]
+        assert meter_180_item["status"] == "needs_more"
+        assert meter_180_item["note"]
+
+        # Self-assessment (homeowner mode) audits must reject direct back-office photo uploads
+        self_audit = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915112349999",
+                "homeowner_name": "Fam. Self",
+                "address": "Birkenweg 14, 14195 Berlin",
+                "mode": "homeowner",
+                "enrich_property": False,
+            },
+        )
+        assert self_audit.status_code == 201, self_audit.text
+        rejected_self = client.post(
+            f"/api/v1/audits/{self_audit.json()['audit_id']}/items/pv_meter_cabinet_photo/photo",
+            json={"media_id": fix_media_id},
+        )
+        assert rejected_self.status_code == 400
+
+
+def test_sqlite_migrations_are_versioned_and_non_destructive(tmp_path: Path) -> None:
+    """Opening a legacy DB runs versioned additive migrations without dropping legacy columns."""
+    import sqlite3
+
+    from app.store.database import SCHEMA_VERSION, SQLiteStore
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE installations (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL UNIQUE,
+            homeowner_id TEXT,
+            homeowner_phone TEXT NOT NULL,
+            homeowner_name TEXT,
+            address TEXT NOT NULL,
+            installer_name TEXT,
+            status TEXT NOT NULL DEFAULT 'pending_contact',
+            deadline_at TEXT NOT NULL,
+            installer_note TEXT,
+            requested_point_ids_json TEXT NOT NULL DEFAULT '[]',
+            checklist_json TEXT NOT NULL,
+            agent_state_json TEXT NOT NULL,
+            flags_json TEXT NOT NULL DEFAULT '[]',
+            mismatch_json TEXT NOT NULL,
+            decision_json TEXT,
+            session_version INTEGER NOT NULL DEFAULT 1,
+            unread_by_homeowner_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_installations_deadline ON installations(deadline_at);
+        CREATE TABLE media_objects (
+            media_id TEXT PRIMARY KEY,
+            installation_id TEXT,
+            thread_id TEXT,
+            uploaded_by TEXT NOT NULL DEFAULT 'homeowner',
+            kind TEXT NOT NULL DEFAULT 'image',
+            role TEXT,
+            original_filename TEXT,
+            mime_type TEXT NOT NULL,
+            storage_key TEXT NOT NULL,
+            thumbnail_key TEXT,
+            size_bytes INTEGER NOT NULL,
+            width INTEGER,
+            height INTEGER,
+            sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO installations (
+            id, thread_id, homeowner_phone, address, status,
+            deadline_at, checklist_json, agent_state_json, mismatch_json,
+            created_at, updated_at
+        ) VALUES (
+            'aud_legacy_1', 'thr_legacy_1', '+4915111111111', 'Alte Str. 1, Berlin', 'in_progress',
+            '2026-12-01T12:00:00Z', '{}', '{}', '{"score": 0.42}',
+            '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = SQLiteStore(db_path)
+    try:
+        assert store.schema_version == SCHEMA_VERSION
+
+        # Verify additive columns were added and deprecated columns + their data were preserved
+        verify_conn = sqlite3.connect(str(db_path))
+        try:
+            inst_cols = {
+                row[1] for row in verify_conn.execute("PRAGMA table_info(installations)").fetchall()
+            }
+            media_cols = {
+                row[1] for row in verify_conn.execute("PRAGMA table_info(media_objects)").fetchall()
+            }
+            assert "property_metadata_json" in inst_cols
+            assert "mode" in inst_cols
+            assert "duration_seconds" in media_cols
+            # Legacy columns must NOT have been silently dropped
+            assert "deadline_at" in inst_cols
+            assert "mismatch_json" in inst_cols
+
+            legacy_row = verify_conn.execute(
+                "SELECT deadline_at, mismatch_json, mode FROM installations WHERE id = 'aud_legacy_1'"
+            ).fetchone()
+            assert legacy_row == ("2026-12-01T12:00:00Z", '{"score": 0.42}', "homeowner")
+        finally:
+            verify_conn.close()
+
+        # Creating a brand-new installation on the legacy DB still succeeds without NOT NULL errors
+        created = store.create_installation(
+            homeowner_phone="+4915122222222",
+            address="Neue Str. 2, Berlin",
+            homeowner_name="Fam. Neu",
+        )
+        assert created.audit_id.startswith("aud_")
+        assert created.mode == "homeowner"
+    finally:
+        store.close()
+
+
+
 
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from typing import Any
 from uuid import uuid4
 
 from fastapi import (
@@ -16,6 +18,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.deps import (
@@ -28,6 +31,8 @@ from app.deps import (
 )
 from app.models import (
     AuditDetail,
+    AuditExportPayload,
+    AuditExportSummary,
     AuditListResponse,
     AuditSessionState,
     AuditStatus,
@@ -36,6 +41,7 @@ from app.models import (
     CreateAuditRequest,
     Decision,
     DecisionRequest,
+    ExportMediaItem,
     MediaUploadResponse,
     MessageSender,
     NudgeRequest,
@@ -47,20 +53,22 @@ from app.models import (
     RequestMoreRequest,
     SendInstallerMessageRequest,
     UpdateAuditRequest,
+    UploadItemPhotoRequest,
     WsErrorPayload,
     WsMessageReceivedPayload,
     WsThreadUpdatedPayload,
     normalize_phone_number,
     utc_now,
 )
+from app.routes.scenes3d import get_scene3d_service
 from app.store import UserRecord, to_thread_summary
 
 router = APIRouter(tags=["audits"])
 
 
 class EnrichPropertyRequest(BaseModel):
-    latitude: float | None = None
-    longitude: float | None = None
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
     flat_footprint_m2: float | None = Field(default=None, gt=0.0)
     fetch_imagery: bool = True
@@ -156,6 +164,207 @@ def list_audit_media(
         raise HTTPException(status_code=404, detail=f"Audit not found: {audit_id}")
     records = container.store.list_media_for_installation(audit_id)
     return [r.to_upload_response() for r in records]
+
+
+_CLOSED_EXPORT_STATUSES: frozenset[str] = frozenset(
+    {"approved", "call", "call_confirmed", "visit"}
+)
+
+
+def are_all_audit_steps_complete(audit: AuditDetail) -> bool:
+    """Return True when every step of a self-guided or bulk-upload audit is complete."""
+    if audit.status in _CLOSED_EXPORT_STATUSES:
+        return True
+
+    points = list(audit.checklist.points.values())
+    if audit.mode == "bulk_upload":
+        if audit.status != "submitted" or not points:
+            return False
+        for pt in points:
+            if pt.verdict in ("needs_more", "conflict"):
+                return False
+            if pt.verdict != "complete" and pt.retake:
+                return False
+            for item in pt.items.values():
+                if item.status in ("needs_more", "conflict", "installer_todo"):
+                    return False
+        return True
+
+    if audit.status == "submitted":
+        return True
+    if audit.status in ("pending_contact", "more_requested", "call_rejected"):
+        return False
+
+    summary = audit.session.checklist_summary
+    effective_total = max(0, summary.total_points - summary.skipped_points)
+    return (
+        effective_total > 0
+        and summary.completed_points >= effective_total
+        and summary.needs_more_points == 0
+        and summary.conflict_points == 0
+        and summary.pending_retakes == 0
+    )
+
+
+def _build_checklist_output(audit: AuditDetail) -> dict[str, Any]:
+    def _map_status(raw: str) -> str:
+        if raw == "needs_more":
+            return "missing"
+        if raw == "conflict":
+            return "conflict"
+        if raw == "installer_todo":
+            return "needs human"
+        if raw == "not_applicable":
+            return "not_applicable"
+        return "filled"
+
+    items_out: dict[str, Any] = {}
+    ordered_ids = list(audit.checklist.ordered_point_ids)
+    for pid in audit.checklist.points:
+        if pid not in ordered_ids:
+            ordered_ids.append(pid)
+
+    for pid in ordered_ids:
+        point = audit.checklist.points.get(pid)
+        if point is None:
+            continue
+        for item in point.items.values():
+            if item.status == "hidden":
+                continue
+            entry: dict[str, Any] = {
+                "title": item.title,
+                "point_id": point.point_id,
+                "value": item.value,
+                "status": _map_status(item.status),
+                "raw_status": item.status,
+                "source": item.source,
+            }
+            if item.display_value is not None:
+                entry["display_value"] = item.display_value
+            if item.confidence > 0:
+                entry["confidence"] = round(item.confidence, 2)
+            if item.evidence:
+                entry["evidence"] = [
+                    {
+                        "type": "transcript" if ev.type == "voice" else ev.type,
+                        **({"file": ev.file} if ev.file else {}),
+                        **({"quote": ev.quote} if ev.quote else {}),
+                        **({"turn_id": ev.turn_id} if ev.turn_id else {}),
+                    }
+                    for ev in item.evidence
+                ]
+            if item.note:
+                entry["note"] = item.note
+            items_out[item.item_id] = entry
+
+    flags_out = [
+        {
+            "flag_id": f.flag_id,
+            "level": f.level,
+            "text": f.text,
+            "needs_site_visit": f.needs_site_visit,
+            **({"item_ids": f.item_ids} if f.item_ids else {}),
+            **({"guidance_url": f.guidance_url} if f.guidance_url else {}),
+        }
+        for f in audit.flags
+    ]
+    return {"items": items_out, "flags": flags_out}
+
+
+def _slugify_export_filename(address: str, audit_id: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", address.lower()).strip("-")[:48]
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "", audit_id)[:32] or "audit"
+    prefix = f"{slug}_{safe_id}" if slug else safe_id
+    return f"site_audit_{prefix}.json"
+
+
+@router.get("/api/v1/audits/{audit_id}/export", response_model=AuditExportPayload)
+def export_audit_json(
+    audit_id: str,
+    request: Request,
+    download: bool = Query(default=False),
+    _user: UserRecord | None = Depends(require_backoffice_user),
+    container: AppContainer = Depends(get_container),
+) -> Any:
+    """Export the complete audit dataset (audit detail, structured checklist output, media, transcripts, and 3D scenes) as JSON."""
+    audit = container.store.get_installation(
+        audit_id, online_phones=container.hub.online_phones()
+    )
+    if audit is None:
+        raise HTTPException(status_code=404, detail=f"Audit not found: {audit_id}")
+
+    media_records = container.store.list_media_for_installation(audit_id)
+    export_media: list[ExportMediaItem] = []
+    for rec in media_records:
+        upload_resp = rec.to_upload_response()
+        export_media.append(
+            ExportMediaItem(
+                media_id=rec.media_id,
+                kind=rec.kind,
+                role=rec.role,
+                uploaded_by=rec.uploaded_by,
+                original_filename=rec.original_filename,
+                mime_type=rec.mime_type,
+                url=upload_resp.url,
+                thumbnail_url=upload_resp.thumbnail_url,
+                size_bytes=rec.size_bytes,
+                width=rec.width,
+                height=rec.height,
+                duration_seconds=rec.duration_seconds,
+                sha256=rec.sha256,
+                created_at=rec.created_at,
+            )
+        )
+
+    voice_transcriptions = container.store.list_voice_transcriptions(installation_id=audit_id)
+
+    scenes3d_data: list[dict[str, Any]] = []
+    try:
+        scene_service = get_scene3d_service(request)
+        scenes = scene_service.list_scenes(audit_id, include_demo=False)
+        scenes3d_data = [scene.model_dump(mode="json") for scene in scenes]
+    except Exception:
+        scenes3d_data = []
+
+    checklist_summary = audit.session.checklist_summary
+    payload = AuditExportPayload(
+        export_version="1.0",
+        exported_at=utc_now(),
+        audit_id=audit.audit_id,
+        mode=audit.mode,
+        status=audit.status,
+        all_steps_complete=are_all_audit_steps_complete(audit),
+        summary=AuditExportSummary(
+            address=audit.address,
+            homeowner_name=audit.homeowner_name,
+            homeowner_phone=audit.homeowner_phone,
+            total_points=checklist_summary.total_points,
+            completed_points=checklist_summary.completed_points,
+            skipped_points=checklist_summary.skipped_points,
+            needs_more_points=checklist_summary.needs_more_points,
+            conflict_points=checklist_summary.conflict_points,
+            pending_retakes=checklist_summary.pending_retakes,
+            flags_count=len(audit.flags),
+            high_flags_count=sum(1 for f in audit.flags if f.level == "high"),
+            messages_count=len(audit.messages),
+            media_count=len(export_media),
+            voice_transcriptions_count=len(voice_transcriptions),
+            scenes3d_count=len(scenes3d_data),
+        ),
+        audit=audit,
+        checklist_output=_build_checklist_output(audit),
+        media=export_media,
+        voice_transcriptions=voice_transcriptions,
+        scenes3d=scenes3d_data,
+    )
+
+    if download:
+        filename = _slugify_export_filename(audit.address, audit.audit_id)
+        return JSONResponse(
+            content=payload.model_dump(mode="json"),
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return payload
 
 
 @router.post("/api/v1/property/lookup", response_model=PropertyMetadata)
@@ -315,6 +524,25 @@ async def patch_audit_item(
         ),
     )
     return updated
+
+
+@router.post("/api/v1/audits/{audit_id}/items/{item_id}/photo", response_model=AuditDetail)
+async def upload_audit_item_photo(
+    audit_id: str,
+    item_id: str,
+    req: UploadItemPhotoRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
+    container: AppContainer = Depends(get_container),
+) -> AuditDetail:
+    """Upload and inspect an individual correction photo for a missing/flagged checklist item."""
+    try:
+        return await container.orchestrator.submit_item_photo(audit_id, item_id, req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/api/v1/audits/{audit_id}/request-more", response_model=AuditDetail)

@@ -19,6 +19,7 @@ from app.services import (
     VoiceTranscriptionProvider,
     VonageVerifyService,
 )
+from app.services.clickhouse_olap import ClickHouseOLAPSync
 from app.store import LocalObjectStore, SQLiteStore, UserRecord, UserSessionRecord
 from app.ws import WsHub
 
@@ -36,6 +37,7 @@ class AppContainer:
     verify_service: VerifyProvider | None
     voice_processor: VoiceMemoProcessor
     orchestrator: AgentOrchestrator
+    clickhouse_olap: ClickHouseOLAPSync
 
     @classmethod
     def build(
@@ -99,6 +101,11 @@ class AppContainer:
             voice_processor=voice_processor,
             auto_transcribe_voice_memos=resolved_settings.auto_transcribe_voice_memos,
         )
+        clickhouse_olap = ClickHouseOLAPSync()
+        store.set_change_hooks(
+            on_audit_changed=clickhouse_olap.sync_audit,
+            on_message_added=clickhouse_olap.sync_message,
+        )
         return cls(
             settings=resolved_settings,
             store=store,
@@ -109,9 +116,11 @@ class AppContainer:
             verify_service=resolved_verify_service,
             voice_processor=voice_processor,
             orchestrator=orchestrator,
+            clickhouse_olap=clickhouse_olap,
         )
 
     def close(self) -> None:
+        self.clickhouse_olap.close()
         self.store.close()
 
 
@@ -123,12 +132,18 @@ def get_ws_container(websocket: WebSocket) -> AppContainer:
     return websocket.app.state.container
 
 
+AUTH_COOKIE_NAME = "rsc_session"
+
+
 def extract_bearer_token(request: Request, *, allow_query: bool = False) -> str | None:
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
         if token:
             return token
+    cookie_token = (request.cookies.get(AUTH_COOKIE_NAME) or "").strip()
+    if cookie_token:
+        return cookie_token
     if allow_query:
         query_token = request.query_params.get("token", "").strip()
         if query_token:
@@ -211,14 +226,17 @@ def validate_backoffice_ws_user(
     container: AppContainer,
     token: str | None = None,
 ) -> tuple[bool, UserRecord | None]:
-    """Validate `/ws/platform` WebSocket auth via `?token=` or `Authorization: Bearer` header."""
+    """Validate `/ws/platform` WebSocket auth via Authorization header, HttpOnly cookie, or legacy `?token=`."""
     if not container.settings.auth_required:
         return True, None
-    raw_token = (token or "").strip()
+    raw_token = ""
+    auth_header = websocket.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        raw_token = auth_header[7:].strip()
     if not raw_token:
-        auth_header = websocket.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            raw_token = auth_header[7:].strip()
+        raw_token = (websocket.cookies.get(AUTH_COOKIE_NAME) or "").strip()
+    if not raw_token:
+        raw_token = (token or "").strip()
     if not raw_token:
         return False, None
     validated = container.store.validate_user_session(raw_token)

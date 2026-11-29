@@ -687,16 +687,16 @@ class PropertyMetadata(BaseModel):
 
 class PropertyLookupRequest(BaseModel):
     address: str
-    latitude: float | None = None
-    longitude: float | None = None
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
     flat_footprint_m2: float | None = Field(default=None, gt=0.0)
     fetch_imagery: bool = True
 
 
 class PatchPropertyRequest(BaseModel):
-    latitude: float | None = None
-    longitude: float | None = None
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
     flat_footprint_m2: float | None = Field(default=None, gt=0.0)
     roof_shape: str | None = None
@@ -708,6 +708,7 @@ class AuditSummary(BaseModel):
     address: str
     homeowner_name: str | None = None
     homeowner_phone: str
+    mode: CheckMode = "homeowner"
     status: AuditStatus = "pending_contact"
     session_state: AuditSessionBadge = Field(default_factory=AuditSessionBadge)
     checklist_summary: ChecklistSummary = Field(default_factory=ChecklistSummary)
@@ -769,8 +770,8 @@ class CreateAuditRequest(BaseModel):
     mode: CheckMode = "homeowner"
     installer_name: str | None = None
     initial_note: str | None = None
-    latitude: float | None = None
-    longitude: float | None = None
+    latitude: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    longitude: float | None = Field(default=None, ge=-180.0, le=180.0, allow_inf_nan=False)
     roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
     enrich_property: bool = True
     bulk_audio_media_id: str | None = None
@@ -780,6 +781,11 @@ class CreateAuditRequest(BaseModel):
 class UpdateAuditRequest(BaseModel):
     agent_paused: bool | None = None
     installer_note: str | None = None
+
+
+class UploadItemPhotoRequest(BaseModel):
+    media_id: str
+    note: str | None = None
 
 
 class SendInstallerMessageRequest(BaseModel):
@@ -839,6 +845,59 @@ class VoiceTranscriptionListResponse(BaseModel):
 class TranscribeVoiceMemoRequest(BaseModel):
     language: str | None = None
     force: bool = False
+
+
+# -- Complete Audit JSON Export Contracts -----------------------------------
+
+
+class ExportMediaItem(BaseModel):
+    media_id: str
+    kind: AttachmentKind = "image"
+    role: AttachmentRole | None = None
+    uploaded_by: SenderRole = "homeowner"
+    original_filename: str | None = None
+    mime_type: str
+    url: str
+    thumbnail_url: str | None = None
+    size_bytes: int
+    width: int | None = None
+    height: int | None = None
+    duration_seconds: float | None = None
+    sha256: str
+    created_at: datetime
+
+
+class AuditExportSummary(BaseModel):
+    address: str
+    homeowner_name: str | None = None
+    homeowner_phone: str
+    total_points: int = 0
+    completed_points: int = 0
+    skipped_points: int = 0
+    needs_more_points: int = 0
+    conflict_points: int = 0
+    pending_retakes: int = 0
+    flags_count: int = 0
+    high_flags_count: int = 0
+    messages_count: int = 0
+    media_count: int = 0
+    voice_transcriptions_count: int = 0
+    scenes3d_count: int = 0
+
+
+class AuditExportPayload(BaseModel):
+    export_version: str = "1.0"
+    exported_at: datetime = Field(default_factory=utc_now)
+    audit_id: str
+    mode: CheckMode
+    status: AuditStatus
+    all_steps_complete: bool
+    summary: AuditExportSummary
+    audit: AuditDetail
+    checklist_output: dict[str, Any] = Field(default_factory=dict)
+    media: list[ExportMediaItem] = Field(default_factory=list)
+    voice_transcriptions: list[VoiceTranscription] = Field(default_factory=list)
+    scenes3d: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # -- Backoffice Phone-Only User Accounts & Vonage 2FA Auth ------------------

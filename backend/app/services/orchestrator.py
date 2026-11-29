@@ -23,6 +23,7 @@ from app.models import (
     PropertyMetadata,
     RequestMoreRequest,
     RoofAnalysis,
+    UploadItemPhotoRequest,
     WsAgentTypingPayload,
     WsErrorPayload,
     WsIncomingAuditNotificationPayload,
@@ -34,7 +35,7 @@ from app.models import (
     normalize_phone_number,
     utc_now,
 )
-from app.services.bulk_visit import process_bulk_after_visit
+from app.services.bulk_visit import apply_item_photo_correction, process_bulk_after_visit
 from app.services.property_intel import (
     PropertyEnrichmentResult,
     PropertyIntelProvider,
@@ -963,6 +964,117 @@ class AgentOrchestrator:
                 )
 
             return homeowner_msg
+
+    async def submit_item_photo(
+        self,
+        audit_id: str,
+        item_id: str,
+        req: UploadItemPhotoRequest,
+    ) -> AuditDetail:
+        """Inspect and attach an individual correction photo to a checklist item."""
+        async with self._lock_for(audit_id):
+            audit = self._store.get_installation(
+                audit_id, online_phones=self._hub.online_phones()
+            )
+            if audit is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+            if audit.mode != "bulk_upload":
+                raise ValueError(
+                    "Direct back-office photo upload is only available for bulk upload audits."
+                )
+
+            record = self._store.get_media_record(req.media_id)
+            if record is None or not self._object_store.exists(record.storage_key):
+                raise LookupError(f"Media not found: {req.media_id}")
+            if record.kind != "image":
+                raise ValueError("Only image uploads are supported for item photo corrections.")
+
+            self._store.attach_media_to_installation(
+                [record.media_id], audit.audit_id, audit.thread_id
+            )
+            image_path = self._object_store.resolve_path(record.storage_key)
+
+            use_llm = bool(getattr(self._agent, "use_llm", False))
+            allow_tavily = bool(getattr(self._agent, "allow_live_tavily", False))
+            corr = await apply_item_photo_correction(
+                audit=audit,
+                item_id=item_id,
+                media_record=record,
+                image_path=image_path,
+                store=self._store,
+                note=req.note,
+                use_llm=use_llm,
+                allow_live_tavily=allow_tavily,
+            )
+
+            next_checklist = audit.checklist.model_copy(deep=True)
+            for pid, pcheck in corr.updated_points.items():
+                next_checklist.points[pid] = pcheck
+                if pid not in next_checklist.ordered_point_ids:
+                    next_checklist.ordered_point_ids.append(pid)
+            summary = compute_checklist_summary(
+                next_checklist.points, len(next_checklist.points)
+            )
+            next_checklist.total_points = summary.total_points
+            next_checklist.completed_points = summary.completed_points
+
+            missing_items_count = sum(
+                1
+                for pc in next_checklist.points.values()
+                for it in pc.items.values()
+                if it.status in ("needs_more", "conflict", "installer_todo")
+            )
+            next_agent = audit.session.agent.model_copy(
+                update={
+                    "status_detail": (
+                        f"Correction photo processed ({summary.completed_points}/{summary.total_points} points verified, "
+                        f"{missing_items_count} action item(s) remaining)."
+                        if missing_items_count > 0
+                        else f"All checklist points verified ({summary.completed_points}/{summary.total_points})."
+                    ),
+                    "last_turn_at": utc_now(),
+                }
+            )
+
+            updated = self._store.save_installation_state(
+                audit_id=audit_id,
+                checklist=next_checklist,
+                agent_state=next_agent,
+                flags=corr.flags,
+                online_phones=self._hub.online_phones(),
+            )
+
+            await self._hub.broadcast_platform(
+                "audit.message_added",
+                {"audit_id": audit_id, "message": corr.message.model_dump(mode="json")},
+                audit_id=audit_id,
+            )
+            await self._hub.broadcast_platform(
+                "checklist.point_updated",
+                {
+                    "audit_id": audit_id,
+                    "point_id": corr.updated_point.point_id,
+                    "point_check": corr.updated_point.model_dump(mode="json"),
+                    "checklist_summary": updated.session.checklist_summary.model_dump(
+                        mode="json"
+                    ),
+                },
+                audit_id=audit_id,
+            )
+            await self._hub.broadcast_platform(
+                "audit.flags_updated",
+                {
+                    "audit_id": audit_id,
+                    "flags": [f.model_dump(mode="json") for f in updated.flags],
+                },
+                audit_id=audit_id,
+            )
+            await self._hub.broadcast_platform(
+                "audit.state_changed",
+                {"state": updated.session.model_dump(mode="json")},
+                audit_id=audit_id,
+            )
+            return updated
 
     async def handle_request_more(
         self, audit_id: str, req: RequestMoreRequest

@@ -24,6 +24,12 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.51b0",
 ]
 
+[project.optional-dependencies]
+gcp = [
+    "google-cloud-storage>=2.18.0",
+    "google-auth>=2.35.0",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",

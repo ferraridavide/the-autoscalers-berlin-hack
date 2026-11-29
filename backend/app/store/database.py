@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -12,6 +13,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
+
+# Monotonic schema version tracked in SQLite PRAGMA user_version.
+# Startup migrations are strictly additive/non-destructive.
+SCHEMA_VERSION = 3
+_DEPRECATED_INSTALLATION_COLUMNS: dict[str, str] = {
+    "deadline_at": "",
+    "mismatch_json": "{}",
+}
 
 from app.models import (
     AgentState,
@@ -234,6 +245,7 @@ def to_audit_summary(audit: AuditDetail) -> AuditSummary:
         address=audit.address,
         homeowner_name=audit.homeowner_name,
         homeowner_phone=audit.homeowner_phone,
+        mode=audit.mode,
         status=audit.status,
         session_state=AuditSessionBadge(
             homeowner_online=audit.session.connection.homeowner_online,
@@ -433,42 +445,135 @@ CREATE INDEX IF NOT EXISTS idx_auth_otp_phone_created
 class SQLiteStore:
     """Thread-safe SQLite store for installations, homeowners, messages, and media metadata."""
 
+    SCHEMA_VERSION = SCHEMA_VERSION
+
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._legacy_required_installation_cols: dict[str, str] = {}
         self._conn = sqlite3.connect(
             str(self._db_path),
             check_same_thread=False,
             isolation_level=None,
         )
         self._conn.row_factory = sqlite3.Row
+        self._on_audit_changed: Any = None
+        self._on_message_added: Any = None
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
             self._ensure_migrations()
 
-    def _ensure_migrations(self) -> None:
-        cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(installations)").fetchall()
+    def set_change_hooks(
+        self,
+        *,
+        on_audit_changed: Any = None,
+        on_message_added: Any = None,
+    ) -> None:
+        """Attach optional non-blocking replication callbacks (e.g., ClickHouse OLAP sync)."""
+        self._on_audit_changed = on_audit_changed
+        self._on_message_added = on_message_added
+
+    def _notify_audit_changed(self, audit: AuditDetail | None) -> None:
+        if audit is not None and self._on_audit_changed is not None:
+            try:
+                self._on_audit_changed(audit)
+            except Exception:
+                pass
+
+    def _notify_message_added(self, msg: ChatMessage) -> None:
+        if self._on_message_added is not None:
+            try:
+                self._on_message_added(msg)
+            except Exception:
+                pass
+
+    def _table_columns(self, table_name: str) -> dict[str, sqlite3.Row]:
+        return {
+            row["name"]: row
+            for row in self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
         }
+
+    def _migrate_v1_property_metadata(self) -> None:
+        cols = self._table_columns("installations")
         if "property_metadata_json" not in cols:
             self._conn.execute(
                 "ALTER TABLE installations ADD COLUMN property_metadata_json TEXT"
             )
-        if "deadline_at" in cols:
-            self._conn.execute("DROP INDEX IF EXISTS idx_installations_deadline")
-            self._conn.execute("ALTER TABLE installations DROP COLUMN deadline_at")
-        if "mismatch_json" in cols:
-            self._conn.execute("ALTER TABLE installations DROP COLUMN mismatch_json")
-        media_cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(media_objects)").fetchall()
-        }
+
+    def _migrate_v2_media_duration(self) -> None:
+        media_cols = self._table_columns("media_objects")
         if "duration_seconds" not in media_cols:
             self._conn.execute(
                 "ALTER TABLE media_objects ADD COLUMN duration_seconds REAL"
             )
+
+    def _migrate_v3_installation_mode(self) -> None:
+        cols = self._table_columns("installations")
+        if "mode" not in cols:
+            self._conn.execute(
+                "ALTER TABLE installations ADD COLUMN mode TEXT NOT NULL DEFAULT 'homeowner'"
+            )
+
+    def _ensure_migrations(self) -> None:
+        """Apply versioned, non-destructive additive migrations tracked by PRAGMA user_version.
+
+        Deprecated columns (such as legacy ``deadline_at`` or ``mismatch_json``) are
+        intentionally preserved rather than dropped on startup to avoid silent data loss
+        and maintain compatibility with SQLite < 3.35.0.
+        """
+        current_version = int(
+            self._conn.execute("PRAGMA user_version").fetchone()[0]
+        )
+        if current_version > SCHEMA_VERSION:
+            logger.warning(
+                "SQLite database %s has schema version %d newer than supported %d; skipping startup migrations",
+                self._db_path,
+                current_version,
+                SCHEMA_VERSION,
+            )
+        else:
+            migrations = (
+                (1, self._migrate_v1_property_metadata),
+                (2, self._migrate_v2_media_duration),
+                (3, self._migrate_v3_installation_mode),
+            )
+            for target_version, migration_fn in migrations:
+                if current_version >= target_version:
+                    continue
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    migration_fn()
+                    self._conn.execute(f"PRAGMA user_version = {target_version}")
+                    self._conn.execute("COMMIT")
+                    current_version = target_version
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
+
+        # Detect any preserved legacy columns so inserts remain compatible if they have NOT NULL constraints.
+        inst_cols = self._table_columns("installations")
+        present_deprecated = [
+            col for col in _DEPRECATED_INSTALLATION_COLUMNS if col in inst_cols
+        ]
+        if present_deprecated:
+            logger.info(
+                "Preserving deprecated columns on installations table (%s); "
+                "run an explicit offline migration with a backup if you wish to remove them.",
+                ", ".join(present_deprecated),
+            )
+        self._legacy_required_installation_cols = {
+            col: default_val
+            for col, default_val in _DEPRECATED_INSTALLATION_COLUMNS.items()
+            if col in inst_cols
+            and int(inst_cols[col]["notnull"]) == 1
+            and inst_cols[col]["dflt_value"] is None
+        }
+
+    @property
+    def schema_version(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("PRAGMA user_version").fetchone()[0])
 
     @property
     def db_path(self) -> Path:
@@ -884,40 +989,62 @@ class SQLiteStore:
             homeowner_id = ho_row["homeowner_id"] if ho_row is not None else None
             resolved_name = homeowner_name or (ho_row["display_name"] if ho_row is not None else None)
 
+            insert_cols = [
+                "id",
+                "thread_id",
+                "homeowner_id",
+                "homeowner_phone",
+                "homeowner_name",
+                "address",
+                "installer_name",
+                "mode",
+                "status",
+                "installer_note",
+                "requested_point_ids_json",
+                "checklist_json",
+                "agent_state_json",
+                "flags_json",
+                "decision_json",
+                "property_metadata_json",
+                "session_version",
+                "unread_by_homeowner_count",
+                "created_at",
+                "updated_at",
+            ]
+            insert_vals: list[Any] = [
+                audit_id,
+                thread_id,
+                homeowner_id,
+                normalized_phone,
+                resolved_name,
+                address,
+                installer_name,
+                mode,
+                "pending_contact",
+                initial_note,
+                "[]",
+                checklist.model_dump_json(),
+                agent_state.model_dump_json(),
+                "[]",
+                None,
+                property_metadata.model_dump_json() if property_metadata else None,
+                1,
+                0,
+                now_iso,
+                now_iso,
+            ]
+            for legacy_col, default_val in self._legacy_required_installation_cols.items():
+                insert_cols.append(legacy_col)
+                insert_vals.append(now_iso if legacy_col == "deadline_at" else default_val)
+
+            placeholders = ", ".join("?" for _ in insert_cols)
             self._conn.execute(
-                """
-                INSERT INTO installations (
-                    id, thread_id, homeowner_id, homeowner_phone, homeowner_name,
-                    address, installer_name, mode, status, installer_note,
-                    requested_point_ids_json, checklist_json, agent_state_json,
-                    flags_json, decision_json, property_metadata_json,
-                    session_version, unread_by_homeowner_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    audit_id,
-                    thread_id,
-                    homeowner_id,
-                    normalized_phone,
-                    resolved_name,
-                    address,
-                    installer_name,
-                    mode,
-                    "pending_contact",
-                    initial_note,
-                    "[]",
-                    checklist.model_dump_json(),
-                    agent_state.model_dump_json(),
-                    "[]",
-                    None,
-                    property_metadata.model_dump_json() if property_metadata else None,
-                    1,
-                    0,
-                    now_iso,
-                    now_iso,
-                ),
+                f"INSERT INTO installations ({', '.join(insert_cols)}) VALUES ({placeholders})",
+                tuple(insert_vals),
             )
-            return self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
+            created = self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
+        self._notify_audit_changed(created)
+        return created
 
     def get_installation(
         self, audit_id: str, *, online_phones: set[str] | None = None
@@ -1112,7 +1239,9 @@ class SQLiteStore:
                     audit_id,
                 ),
             )
-            return self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
+            updated = self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
+        self._notify_audit_changed(updated)
+        return updated
 
     def patch_checklist_item(
         self,
@@ -1283,7 +1412,27 @@ class SQLiteStore:
                     _to_iso(msg.created_at),
                 ),
             )
-            return msg
+        self._notify_message_added(msg)
+        return msg
+
+    def list_all_installations_detailed(self) -> list[AuditDetail]:
+        """Return all installations (without message bodies) for OLAP backfill/analytics."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM installations ORDER BY created_at ASC"
+            ).fetchall()
+            return [
+                self._row_to_audit_detail(row, include_messages=False)
+                for row in rows
+            ]
+
+    def list_all_messages(self) -> list[ChatMessage]:
+        """Return all chat messages in chronological order for OLAP backfill/analytics."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM messages ORDER BY seq ASC"
+            ).fetchall()
+            return [self._row_to_message(row) for row in rows]
 
     def get_message(self, message_id: str) -> ChatMessage | None:
         with self._lock:
