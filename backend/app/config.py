@@ -21,7 +21,7 @@ class Settings:
     data_dir: Path
     db_path: Path
     media_dir: Path
-    max_upload_bytes: int = 25 * 1024 * 1024  # 25 MiB default limit
+    max_upload_bytes: int = 50 * 1024 * 1024  # 50 MiB default limit
     auto_enrich_property: bool = True
     gradium_api_key: str | None = None
     gradium_base_url: str = DEFAULT_GRADIUM_BASE_URL
@@ -45,7 +45,7 @@ class Settings:
         base_dir = data_dir or Path(os.getenv("RSC_DATA_DIR", str(DEFAULT_STATE_DIR)))
         db_path = Path(os.getenv("RSC_DB_PATH", str(base_dir / "app.db")))
         media_dir = Path(os.getenv("RSC_MEDIA_DIR", str(base_dir / "media")))
-        max_bytes = int(os.getenv("RSC_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+        max_bytes = int(os.getenv("RSC_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
         auto_enrich = os.getenv("RSC_AUTO_ENRICH_PROPERTY", "1").strip().lower() not in (
             "0",
             "false",
