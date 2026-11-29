@@ -191,6 +191,10 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
           setSelectedPinId(list[0].risk_pins[0]?.id ?? null)
         }
       })
+      .catch((err) => {
+        if (!active) return
+        setModalError(err instanceof Error ? err.message : 'Failed to load 3D scenes')
+      })
       .finally(() => {
         if (active) setLoadingInitial(false)
       })

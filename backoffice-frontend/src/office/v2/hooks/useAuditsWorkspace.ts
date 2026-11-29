@@ -9,6 +9,7 @@ import type {
   ApiMode,
   AttachmentRole,
   AuditDetail,
+  AuditExportPayload,
   AuditSummary,
   ChatMessage,
   CreateAuditRequest,
@@ -33,6 +34,11 @@ import {
   computeDashboardMetrics,
   filterAndSortAudits,
 } from '../utils/analytics'
+import {
+  buildAuditExportFilename,
+  buildCompleteAuditExport,
+  downloadJsonFile,
+} from '../../contextJson'
 
 const DEFAULT_OPERATOR_NAME = 'Reonic Engineer'
 const FALLBACK_POLL_INTERVAL_MS = 15_000
@@ -109,6 +115,12 @@ export interface UseAuditsWorkspaceResult {
     itemId: string,
     req: PatchItemRequest
   ) => Promise<AuditDetail>
+  uploadItemPhoto: (
+    auditId: string,
+    itemId: string,
+    file: File,
+    note?: string | null
+  ) => Promise<AuditDetail>
   requestMore: (
     auditId: string,
     pointIds: string[],
@@ -132,6 +144,8 @@ export interface UseAuditsWorkspaceResult {
     by?: string
   ) => Promise<AuditDetail>
   revertDecision: (auditId: string) => Promise<AuditDetail>
+  fetchAuditExport: (auditId: string) => Promise<AuditExportPayload>
+  exportAuditJson: (audit: AuditDetail) => Promise<AuditExportPayload>
 }
 
 function summarizeFlags(flags: AuditDetail['flags']): FlagsSummary {
@@ -155,6 +169,7 @@ function detailToSummary(detail: AuditDetail): AuditSummary {
     address: detail.address,
     homeowner_name: detail.homeowner_name,
     homeowner_phone: detail.homeowner_phone,
+    mode: detail.mode,
     status: detail.status,
     session_state: {
       homeowner_online: detail.session.connection.homeowner_online,
@@ -181,6 +196,7 @@ function upsertAuditSummary(
   next[idx] = {
     ...list[idx],
     ...summary,
+    mode: summary.mode ?? list[idx].mode,
     property_metadata:
       summary.property_metadata !== undefined
         ? summary.property_metadata
@@ -859,6 +875,65 @@ export function useAuditsWorkspace(
     [applyUpdatedDetail, client, pushToast, runAction]
   )
 
+  const uploadItemPhoto = useCallback(
+    async (
+      auditId: string,
+      itemId: string,
+      file: File,
+      note?: string | null
+    ): Promise<AuditDetail> => {
+      return runAction(async () => {
+        try {
+          const uploaded = await client.uploadMedia(file, {
+            role: 'homeowner_photo',
+            uploadedBy: 'installer',
+          })
+          const updated = await client.uploadItemPhoto(auditId, itemId, {
+            media_id: uploaded.media_id,
+            note: note ?? null,
+          })
+          applyUpdatedDetail(updated)
+          void refreshAudits({ silent: true })
+
+          let updatedItemStatus: string | null = null
+          let updatedItemNote: string | null = null
+          for (const pt of Object.values(updated.checklist.points)) {
+            const found = pt.items[itemId]
+            if (found) {
+              updatedItemStatus = found.status
+              updatedItemNote = found.note ?? null
+              break
+            }
+          }
+
+          if (updatedItemStatus === 'complete') {
+            pushToast({
+              tone: 'success',
+              title: 'Correction photo verified',
+              detail: file.name,
+            })
+          } else {
+            pushToast({
+              tone: 'warning',
+              title: 'Photo uploaded — retake recommended',
+              detail: updatedItemNote ?? 'Photo quality check flagged an issue.',
+            })
+          }
+          return updated
+        } catch (err) {
+          const message = getErrorMessage(err, 'Failed to upload correction photo')
+          pushToast({
+            tone: 'error',
+            title: 'Photo upload failed',
+            detail: message,
+          })
+          throw err
+        }
+      })
+    },
+    [applyUpdatedDetail, client, pushToast, refreshAudits, runAction]
+  )
+
   const requestMore = useCallback(
     async (
       auditId: string,
@@ -1047,6 +1122,34 @@ export function useAuditsWorkspace(
     [applyUpdatedDetail, client, pushToast, refreshAudits, runAction]
   )
 
+  const fetchAuditExport = useCallback(
+    async (auditId: string): Promise<AuditExportPayload> => {
+      return client.exportAudit(auditId)
+    },
+    [client]
+  )
+
+  const exportAuditJson = useCallback(
+    async (audit: AuditDetail): Promise<AuditExportPayload> => {
+      let payload: AuditExportPayload
+      try {
+        payload = await client.exportAudit(audit.audit_id)
+      } catch {
+        // Fallback to complete client-side export bundle if backend export endpoint is unreachable
+        payload = buildCompleteAuditExport(audit)
+      }
+      const filename = buildAuditExportFilename(audit)
+      downloadJsonFile(payload, filename)
+      pushToast({
+        tone: 'success',
+        title: 'Complete audit JSON exported',
+        detail: filename,
+      })
+      return payload
+    },
+    [client, pushToast]
+  )
+
   // -------------------------------------------------------------------------
   // Derived Analytics & Filtered List
   // -------------------------------------------------------------------------
@@ -1095,10 +1198,13 @@ export function useAuditsWorkspace(
     toggleAgentPause,
     updateInstallerNote,
     patchItem,
+    uploadItemPhoto,
     requestMore,
     sendMessage,
     nudgeHomeowner,
     submitDecision,
     revertDecision,
+    fetchAuditExport,
+    exportAuditJson,
   }
 }

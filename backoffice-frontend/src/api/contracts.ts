@@ -406,6 +406,7 @@ export interface AuditSummary {
   address: string
   homeowner_name?: string | null
   homeowner_phone: string
+  mode?: CheckMode
   status: AuditStatus
   session_state: AuditSessionBadge
   checklist_summary: ChecklistSummary
@@ -441,6 +442,56 @@ export interface AuditDetail {
   messages: ChatMessage[]
   created_at: string
   updated_at: string
+}
+
+export interface ExportMediaItem {
+  media_id: string
+  kind: AttachmentKind
+  role?: AttachmentRole | null
+  uploaded_by: SenderRole
+  original_filename?: string | null
+  mime_type: string
+  url: string
+  thumbnail_url?: string | null
+  size_bytes: number
+  width?: number | null
+  height?: number | null
+  duration_seconds?: number | null
+  sha256: string
+  created_at: string
+}
+
+export interface AuditExportSummary {
+  address: string
+  homeowner_name?: string | null
+  homeowner_phone: string
+  total_points: number
+  completed_points: number
+  skipped_points: number
+  needs_more_points: number
+  conflict_points: number
+  pending_retakes: number
+  flags_count: number
+  high_flags_count: number
+  messages_count: number
+  media_count: number
+  voice_transcriptions_count: number
+  scenes3d_count: number
+}
+
+export interface AuditExportPayload {
+  export_version: string
+  exported_at: string
+  audit_id: string
+  mode: CheckMode
+  status: AuditStatus
+  all_steps_complete: boolean
+  summary: AuditExportSummary
+  audit: AuditDetail
+  checklist_output: Record<string, unknown>
+  media: ExportMediaItem[]
+  voice_transcriptions: Array<Record<string, unknown>>
+  scenes3d: Array<Record<string, unknown>>
 }
 
 export interface AuditListQuery {
@@ -486,6 +537,11 @@ export interface PatchItemRequest {
   value: unknown
   display_value?: string | null
   status: ItemStatus
+  note?: string | null
+}
+
+export interface UploadItemPhotoRequest {
+  media_id: string
   note?: string | null
 }
 
@@ -556,6 +612,7 @@ export interface MessagingClient {
   markRead(threadId: string, lastReadMessageId: string): void
   setTyping(threadId: string, isTyping: boolean): void
   onEvent(handler: MessagingEventHandler): () => void
+  onStatusChange?: (handler: (status: 'connecting' | 'connected' | 'disconnected') => void) => () => void
   /** Mock-only helper to trigger an incoming audit during standalone frontend dev */
   simulateIncomingAudit?: (overrides?: Partial<ThreadSummary>) => void
 }
@@ -570,9 +627,15 @@ export interface PlatformClient {
   ): Promise<MediaUploadResponse>
   listOnlinePhones(): Promise<OnlinePhonesResponse>
   getAudit(auditId: string): Promise<AuditDetail>
+  exportAudit(auditId: string): Promise<AuditExportPayload>
   getAuditState(auditId: string): Promise<AuditSessionState>
   updateAudit(auditId: string, req: UpdateAuditRequest): Promise<AuditDetail>
   patchItem(auditId: string, itemId: string, req: PatchItemRequest): Promise<AuditDetail>
+  uploadItemPhoto(
+    auditId: string,
+    itemId: string,
+    req: UploadItemPhotoRequest
+  ): Promise<AuditDetail>
   requestMore(auditId: string, req: RequestMoreRequest): Promise<AuditDetail>
   sendMessage(auditId: string, req: SendInstallerMessageRequest): Promise<ChatMessage>
   nudgeHomeowner(auditId: string, req: NudgeRequest): Promise<{ ok: true }>

@@ -6,6 +6,7 @@
 import type {
   AttachmentRole,
   AuditDetail,
+  AuditExportPayload,
   AuditListQuery,
   AuditListResponse,
   AuditSessionState,
@@ -24,6 +25,7 @@ import type {
   SenderRole,
   SendInstallerMessageRequest,
   UpdateAuditRequest,
+  UploadItemPhotoRequest,
 } from '../contracts'
 import { normalizePhoneNumber } from '../contracts'
 import {
@@ -33,6 +35,7 @@ import {
   toAuditSummary,
   toThreadSummary,
 } from './mockStore'
+import { buildCompleteAuditExport } from '../../office/contextJson'
 
 const OPEN_STATUSES = new Set(['pending_contact', 'in_progress', 'submitted', 'more_requested'])
 const CLOSED_STATUSES = new Set(['approved', 'call', 'visit'])
@@ -225,6 +228,11 @@ export class MockPlatformClient implements PlatformClient {
     return structuredClone(audit)
   }
 
+  async exportAudit(auditId: string): Promise<AuditExportPayload> {
+    const audit = await this.getAudit(auditId)
+    return buildCompleteAuditExport(audit)
+  }
+
   async getAuditState(auditId: string): Promise<AuditSessionState> {
     const audit = mockStore.getSnapshot().audits[auditId]
     if (!audit) throw new Error(`Audit not found: ${auditId}`)
@@ -273,6 +281,56 @@ export class MockPlatformClient implements PlatformClient {
           if (req.note !== undefined) item.note = req.note
           const allComplete = Object.values(point.items).every((it) => it.status === 'complete')
           if (allComplete) point.verdict = 'complete'
+        }
+      }
+      a.session.checklist_summary = computeChecklistSummary(
+        a.checklist.points,
+        a.checklist.total_points
+      )
+      a.checklist.completed_points = a.session.checklist_summary.completed_points
+      a.session.version += 1
+      a.updated_at = now
+      a.session.updated_at = now
+    })
+    return this.getAudit(auditId)
+  }
+
+  async uploadItemPhoto(
+    auditId: string,
+    itemId: string,
+    req: UploadItemPhotoRequest
+  ): Promise<AuditDetail> {
+    const now = new Date().toISOString()
+    const fileLabel = `${req.media_id}.jpg`
+    mockStore.mutate((draft) => {
+      const a = draft.audits[auditId]
+      if (!a) throw new Error(`Audit not found: ${auditId}`)
+      for (const point of Object.values(a.checklist.points)) {
+        const item = point.items[itemId]
+        if (item) {
+          const existing = Array.isArray(item.value)
+            ? item.value.filter((v): v is string => typeof v === 'string')
+            : []
+          const nextFiles = existing.includes(fileLabel) ? existing : [...existing, fileLabel]
+          item.value = Array.isArray(item.value) ? nextFiles : fileLabel
+          item.display_value = Array.isArray(item.value)
+            ? nextFiles.join(', ')
+            : `Verified via photo (${fileLabel})`
+          item.status = 'complete'
+          item.source = 'installer'
+          item.note = req.note ?? null
+          item.evidence = [
+            ...item.evidence,
+            { type: 'photo', file: fileLabel, quote: 'On-site correction photo' },
+          ]
+          const allDone = Object.values(point.items).every((it) =>
+            ['complete', 'not_applicable', 'hidden'].includes(it.status)
+          )
+          if (allDone) {
+            point.verdict = 'complete'
+            point.missing = []
+            point.retake = []
+          }
         }
       }
       a.session.checklist_summary = computeChecklistSummary(

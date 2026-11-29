@@ -1,12 +1,28 @@
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { fetchLatestEvalReport } from '../api/telemetryClient'
+import { useBackofficeAuth } from '../auth/AuthContext'
 import { fixtureEvalLatest } from '../lib/fixtures'
+import type { EvalResults } from '../types'
+import { ClickHouseTelemetryPanel } from './ClickHouseTelemetryPanel'
 
 function pct(value: number): string {
   return `${Math.round(value * 100)}%`
 }
 
 export function EvalPage() {
-  const data = fixtureEvalLatest
+  const { apiMode } = useBackofficeAuth()
+  const [data, setData] = useState<EvalResults>(fixtureEvalLatest)
+
+  useEffect(() => {
+    let active = true
+    void fetchLatestEvalReport(apiMode).then((report) => {
+      if (active) setData(report)
+    })
+    return () => {
+      active = false
+    }
+  }, [apiMode])
 
   const kpis = [
     { label: 'Verdict accuracy', value: pct(data.point_cases.verdict_accuracy) },
@@ -33,6 +49,9 @@ export function EvalPage() {
       </header>
 
       <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 p-6">
+        {/* Live ClickHouse Real-Time AI Observability & Security */}
+        <ClickHouseTelemetryPanel />
+
         {/* KPI grid */}
         <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
           {kpis.map((kpi) => (

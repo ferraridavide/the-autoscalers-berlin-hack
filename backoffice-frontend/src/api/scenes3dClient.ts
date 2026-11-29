@@ -530,27 +530,18 @@ type RawBackendJob = Omit<Partial<Scene3DJob>, 'camera_presets' | 'risk_pins'> &
   metric_rulers?: MetricRuler3D[]
 }
 
-function appendAuthTokenQuery(url: string): string {
-  const token = getStoredAuthToken()
-  if (!token) return url
-  const sep = url.includes('?') ? '&' : '?'
-  return `${url}${sep}token=${encodeURIComponent(token)}`
-}
-
 function resolveSceneAssetUrl(
   rawUrl: string | null | undefined,
   jobId: string,
   assetFilename: string
 ): string | null {
   if (!rawUrl) return null
+  // Backoffice asset endpoints authenticate via the HttpOnly `rsc_session` cookie (never ?token= in URLs).
   if (rawUrl.startsWith('gs://')) {
-    return appendAuthTokenQuery(
-      `${API_BASE}/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/asset/${assetFilename}`
-    )
+    return `${API_BASE}/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/asset/${assetFilename}`
   }
   if (rawUrl.startsWith('/')) {
-    const resolved = `${API_BASE}${rawUrl}`
-    return rawUrl.startsWith('/api/v1/scenes3d/') ? appendAuthTokenQuery(resolved) : resolved
+    return `${API_BASE}${rawUrl}`
   }
   return rawUrl
 }
@@ -667,7 +658,7 @@ export async function fetchScene3DConfig(): Promise<Scene3DConfig> {
     if (err instanceof BackendUnavailableError) {
       return { ...DEMO_CONFIG }
     }
-    return { ...DEMO_CONFIG }
+    throw err
   }
 }
 
@@ -688,7 +679,7 @@ export async function listAuditScenes3D(auditId: string): Promise<Scene3DJob[]> 
     if (err instanceof BackendUnavailableError) {
       return ensureDemoSeed(auditId).map(advanceDemoJob)
     }
-    return ensureDemoSeed(auditId).map(advanceDemoJob)
+    throw err
   }
 }
 
@@ -919,7 +910,7 @@ export function subscribeScene3DJobProgress(
   const pollIntervalMs = options?.pollIntervalMs ?? 1500
   let closed = false
   let pollTimer: number | null = null
-  let eventSource: EventSource | null = null
+  let abortController: AbortController | null = null
 
   const stopAll = () => {
     closed = true
@@ -927,9 +918,9 @@ export function subscribeScene3DJobProgress(
       window.clearInterval(pollTimer)
       pollTimer = null
     }
-    if (eventSource !== null) {
-      eventSource.close()
-      eventSource = null
+    if (abortController !== null) {
+      abortController.abort()
+      abortController = null
     }
   }
 
@@ -959,49 +950,90 @@ export function subscribeScene3DJobProgress(
     pollTimer = window.setInterval(tick, pollIntervalMs)
   }
 
-  if (demoJobsById.has(jobId) || typeof EventSource === 'undefined') {
+  if (demoJobsById.has(jobId) || typeof ReadableStream === 'undefined') {
     startPolling()
     return stopAll
   }
 
-  try {
-    const baseUrl = `${API_BASE}/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/events?poll_interval=${(
-      pollIntervalMs / 1000
-    ).toFixed(2)}`
-    const url = appendAuthTokenQuery(baseUrl)
-    eventSource = new EventSource(url)
-    const handleEvent = (ev: MessageEvent<string>) => {
-      if (closed) return
-      try {
-        const rawSnap = JSON.parse(ev.data) as Scene3DProgressSnapshot
-        const snap: Scene3DProgressSnapshot = {
-          ...rawSnap,
-          scene_url: resolveSceneAssetUrl(rawSnap.scene_url, rawSnap.job_id || jobId, 'scene.spz'),
-          thumbnail_url: resolveSceneAssetUrl(rawSnap.thumbnail_url, rawSnap.job_id || jobId, 'thumbnail.jpg'),
-        }
-        onProgress(snap)
-        if (snap.is_terminal) {
-          stopAll()
-        }
-      } catch {
-        // ignore malformed frames
+  // Stream SSE over fetch with Authorization header + HttpOnly cookie so tokens never appear in URLs.
+  abortController = new AbortController()
+  const signal = abortController.signal
+  const url = `${API_BASE}/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/events?poll_interval=${(
+    pollIntervalMs / 1000
+  ).toFixed(2)}`
+  const token = getStoredAuthToken()
+  const headers: Record<string, string> = { Accept: 'text/event-stream' }
+  if (token) headers.Authorization = `Bearer ${token}`
+
+  void (async () => {
+    try {
+      const res = await fetch(url, { headers, credentials: 'same-origin', signal })
+      if (res.status === 401) {
+        notifyUnauthorized()
+        stopAll()
+        return
       }
-    }
-    eventSource.addEventListener('progress', handleEvent as EventListener)
-    eventSource.addEventListener('ready', handleEvent as EventListener)
-    eventSource.addEventListener('failed', handleEvent as EventListener)
-    eventSource.onerror = () => {
-      if (eventSource) {
-        eventSource.close()
-        eventSource = null
+      if (!res.ok || !res.body) {
+        if (!closed) startPolling()
+        return
+      }
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      const dispatchEventBlock = (block: string) => {
+        let eventName = 'message'
+        const dataLines: string[] = []
+        for (const rawLine of block.split(/\r?\n/)) {
+          if (rawLine.startsWith('event:')) {
+            eventName = rawLine.slice(6).trim()
+          } else if (rawLine.startsWith('data:')) {
+            dataLines.push(rawLine.slice(5).trimStart())
+          }
+        }
+        if (dataLines.length === 0) return
+        if (eventName !== 'progress' && eventName !== 'ready' && eventName !== 'failed' && eventName !== 'message') {
+          return
+        }
+        try {
+          const rawSnap = JSON.parse(dataLines.join('\n')) as Scene3DProgressSnapshot
+          const snap: Scene3DProgressSnapshot = {
+            ...rawSnap,
+            scene_url: resolveSceneAssetUrl(rawSnap.scene_url, rawSnap.job_id || jobId, 'scene.spz'),
+            thumbnail_url: resolveSceneAssetUrl(rawSnap.thumbnail_url, rawSnap.job_id || jobId, 'thumbnail.jpg'),
+          }
+          onProgress(snap)
+          if (snap.is_terminal) {
+            stopAll()
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      }
+
+      while (!closed) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let boundaryIdx = buffer.search(/\r?\n\r?\n/)
+        while (boundaryIdx !== -1 && !closed) {
+          const block = buffer.slice(0, boundaryIdx)
+          const sepMatch = buffer.slice(boundaryIdx).match(/^\r?\n\r?\n/)
+          buffer = buffer.slice(boundaryIdx + (sepMatch ? sepMatch[0].length : 2))
+          if (block.trim()) dispatchEventBlock(block)
+          boundaryIdx = buffer.search(/\r?\n\r?\n/)
+        }
       }
       if (!closed) {
         startPolling()
       }
+    } catch {
+      if (!closed) {
+        startPolling()
+      }
     }
-  } catch {
-    startPolling()
-  }
+  })()
 
   return stopAll
 }

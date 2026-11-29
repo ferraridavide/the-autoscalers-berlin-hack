@@ -7,6 +7,7 @@ import { getStoredAuthToken, notifyUnauthorized } from '../authClient'
 import type {
   AttachmentRole,
   AuditDetail,
+  AuditExportPayload,
   AuditListQuery,
   AuditListResponse,
   AuditSessionState,
@@ -115,6 +116,10 @@ export class LivePlatformClient implements PlatformClient {
     return this.request<AuditDetail>(`/api/v1/audits/${encodeURIComponent(auditId)}`)
   }
 
+  async exportAudit(auditId: string): Promise<AuditExportPayload> {
+    return this.request<AuditExportPayload>(`/api/v1/audits/${encodeURIComponent(auditId)}/export`)
+  }
+
   async getAuditState(auditId: string): Promise<AuditSessionState> {
     return this.request<AuditSessionState>(`/api/v1/audits/${encodeURIComponent(auditId)}/state`)
   }
@@ -131,6 +136,20 @@ export class LivePlatformClient implements PlatformClient {
       `/api/v1/audits/${encodeURIComponent(auditId)}/items/${encodeURIComponent(itemId)}`,
       {
         method: 'PATCH',
+        body: JSON.stringify(req),
+      }
+    )
+  }
+
+  async uploadItemPhoto(
+    auditId: string,
+    itemId: string,
+    req: { media_id: string; note?: string | null }
+  ): Promise<AuditDetail> {
+    return this.request<AuditDetail>(
+      `/api/v1/audits/${encodeURIComponent(auditId)}/items/${encodeURIComponent(itemId)}/photo`,
+      {
+        method: 'POST',
         body: JSON.stringify(req),
       }
     )
@@ -178,29 +197,105 @@ export class LivePlatformClient implements PlatformClient {
     const wsBase = resolveWsBaseUrl(this.apiBase)
     const params = new URLSearchParams()
     if (auditId) params.set('audit_id', auditId)
-    const token = getStoredAuthToken()
-    if (token) params.set('token', token)
     const qs = params.toString() ? `?${params.toString()}` : ''
-    const ws = new WebSocket(`${wsBase}/ws/platform${qs}`)
-    ws.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(String(ev.data)) as
-          | PlatformServerEvent
-          | { type?: string; payload?: { code?: string } }
-        if (parsed.type === 'error' && parsed.payload && 'code' in parsed.payload && parsed.payload.code === 'UNAUTHORIZED') {
+    const url = `${wsBase}/ws/platform${qs}`
+
+    let closed = false
+    let ws: WebSocket | null = null
+    let pingTimer: number | null = null
+    let reconnectTimer: number | null = null
+    let reconnectAttempt = 0
+
+    const clearTimers = () => {
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer)
+        pingTimer = null
+      }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+    }
+
+    const openSocket = () => {
+      if (closed) return
+      // Relies on the HttpOnly `rsc_session` cookie (set on login & /auth/me) instead of ?token= query strings.
+      const socket = new WebSocket(url)
+      ws = socket
+
+      socket.onopen = () => {
+        if (ws !== socket || closed) return
+        reconnectAttempt = 0
+        if (pingTimer !== null) window.clearInterval(pingTimer)
+        pingTimer = window.setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(
+              JSON.stringify({
+                id: `evt_${Math.random().toString(36).slice(2, 10)}`,
+                type: 'ping',
+                ts: new Date().toISOString(),
+                payload: {},
+              })
+            )
+          }
+        }, 25_000)
+      }
+
+      socket.onmessage = (ev) => {
+        if (ws !== socket || closed) return
+        try {
+          const parsed = JSON.parse(String(ev.data)) as
+            | PlatformServerEvent
+            | { type?: string; payload?: { code?: string } }
+          if (parsed.type === 'pong') return
+          if (
+            parsed.type === 'error' &&
+            parsed.payload &&
+            'code' in parsed.payload &&
+            parsed.payload.code === 'UNAUTHORIZED'
+          ) {
+            closed = true
+            clearTimers()
+            notifyUnauthorized()
+            socket.close()
+            return
+          }
+          handler(parsed as PlatformServerEvent)
+        } catch {
+          // Ignore malformed frame
+        }
+      }
+
+      socket.onclose = (ev) => {
+        if (ws !== socket) return
+        if (pingTimer !== null) {
+          window.clearInterval(pingTimer)
+          pingTimer = null
+        }
+        if (ev.code === 4401) {
+          closed = true
+          clearTimers()
           notifyUnauthorized()
           return
         }
-        handler(parsed as PlatformServerEvent)
-      } catch {
-        // Ignore malformed frame
+        if (!closed) {
+          const baseDelay = Math.min(30_000, 1000 * Math.pow(2, reconnectAttempt))
+          reconnectAttempt = Math.min(reconnectAttempt + 1, 6)
+          const jitter = Math.round(Math.random() * 400)
+          reconnectTimer = window.setTimeout(openSocket, baseDelay + jitter)
+        }
       }
     }
-    ws.onclose = (ev) => {
-      if (ev.code === 4401) {
-        notifyUnauthorized()
+
+    openSocket()
+
+    return () => {
+      closed = true
+      clearTimers()
+      if (ws) {
+        ws.close()
+        ws = null
       }
     }
-    return () => ws.close()
   }
 }

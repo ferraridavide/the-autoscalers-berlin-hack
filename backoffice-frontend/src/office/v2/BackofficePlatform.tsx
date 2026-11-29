@@ -475,11 +475,18 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
                 onPatchItem={async (itemId, req) => {
                   await workspace.patchItem(routeAuditId, itemId, req)
                 }}
+                onUploadItemPhoto={async (itemId, file) => {
+                  await workspace.uploadItemPhoto(routeAuditId, itemId, file)
+                }}
                 onSendMessage={async (text) => {
                   await workspace.sendMessage(routeAuditId, text)
                 }}
                 onNudgeHomeowner={async (customText) => {
                   await workspace.nudgeHomeowner(routeAuditId, customText)
+                }}
+                onFetchExportJson={async () => workspace.fetchAuditExport(routeAuditId)}
+                onExportCompleteJson={async (targetAudit) => {
+                  await workspace.exportAuditJson(targetAudit)
                 }}
               />
             </div>
@@ -520,15 +527,15 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
                   </span>
                   <div>
                     <h1 className="text-sm font-semibold tracking-tight text-slate-900">
-                      AI Quality Evaluations
+                      ClickHouse Telemetry &amp; AI Quality Evals
                     </h1>
                     <p className="text-[11px] text-slate-500">
-                      Verdict accuracy, retake precision, simulated homeowner benchmarks &amp; failure audit
+                      Real-time OTLP/SQL latency, token usage, PII redaction, 2FA security events &amp; benchmark suite
                     </p>
                   </div>
                 </div>
-                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
-                  Benchmark Suite
+                <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 ring-1 ring-inset ring-amber-600/20">
+                  ClickHouse Cloud
                 </span>
               </div>
               <div className="[&>div]:min-h-0 [&>div>footer]:hidden [&>div>header]:hidden">

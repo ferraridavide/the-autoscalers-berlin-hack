@@ -127,6 +127,7 @@ export function toAuditSummary(audit: AuditDetail): AuditSummary {
     address: audit.address,
     homeowner_name: audit.homeowner_name,
     homeowner_phone: audit.homeowner_phone,
+    mode: audit.mode,
     status: audit.status,
     session_state: {
       homeowner_online: audit.session.connection.homeowner_online,

@@ -1,6 +1,8 @@
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AuthProvider, RequireBackofficeAuth } from './auth/AuthContext'
 import { PhoneLoginPage } from './auth/PhoneLoginPage'
+import { DevBlogIndexPage } from './devblog/DevBlogIndexPage'
+import { DevBlogPostPage } from './devblog/DevBlogPostPage'
 import { HomeCheckPage } from './home/HomeCheckPage'
 import { BackofficePlatform } from './office/v2/BackofficePlatform'
 
@@ -25,6 +27,8 @@ export function App() {
         <Routes>
           <Route path="/" element={<Navigate to="/office" replace />} />
           <Route path="/login" element={<PhoneLoginPage />} />
+          <Route path="/devblog" element={<DevBlogIndexPage />} />
+          <Route path="/devblog/:slug" element={<DevBlogPostPage />} />
           <Route path="/home/:token" element={<HomeCheckPage />} />
           <Route path="/office" element={<ProtectedBackoffice />} />
           <Route path="/office/projects" element={<ProtectedBackoffice />} />
