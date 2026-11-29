@@ -102,6 +102,9 @@ All frames share the envelope:
 - `POST /api/v1/audits` — Create audit (`mode: "homeowner" | "bulk_upload"`) for `homeowner_phone` + `address`; triggers property enrichment and either the session agent or bulk after-visit processing.
 - `GET /api/v1/messaging/online-phones` — Lists currently connected homeowner phone numbers.
 - `GET /api/v1/audits/{audit_id}` — Full `AuditDetail` (metadata, live `session`, `checklist` points/items/evidence/photo_checks, `flags`, `decision`, `property_metadata`, and `messages[]`).
+- `GET /api/v1/audits/{audit_id}/export` — Complete `AuditExportPayload` JSON (`audit`, `checklist_output`, `media`, `voice_transcriptions`, `scenes3d`, `summary`, `all_steps_complete`). Supports `?format=complete|checklist`, `?download=true`, and `?require_complete=true`. Accepts either a Vonage 2FA backoffice session or a service API key.
+- `GET / POST /api/v1/export-api/keys`, `POST /api/v1/export-api/keys/{key_id}/rotate`, `DELETE /api/v1/export-api/keys/{key_id}` — Create, list, rotate, and revoke service-level API keys (one key per consuming external service; raw key shown once on creation/rotation).
+- `GET /api/v1/public/audits/{audit_id}/export` — Externally exposable audit JSON export endpoint for automatic service-to-service retrieval (same payload as the Export JSON button, fetched per `{audit_id}`). Authenticates via a service API key (`X-API-Key`, `Authorization: Bearer <key>`, or `?api_key=<key>`) or optional `RSC_EXPORT_API_KEY`.
 - `GET /api/v1/audits/{audit_id}/state` — Lightweight pollable `AuditSessionState` (`version`, `status`, `connection`, `agent`, `checklist_summary`).
 - `PATCH /api/v1/audits/{audit_id}` — Update `agent_paused` or `installer_note`.
 - `PATCH /api/v1/audits/{audit_id}/items/{item_id}` — Manual auditor edit/verification of a checklist item.

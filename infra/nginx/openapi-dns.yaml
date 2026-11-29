@@ -1,0 +1,19 @@
+swagger: "2.0"
+info:
+  title: "SiteCheck Copilot Public DNS"
+  description: "GCP Cloud Endpoints managed DNS mapping for the SiteCheck Copilot hackathon demo VM."
+  version: "1.0.0"
+host: "sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog"
+x-google-endpoints:
+  - name: "sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog"
+    target: "34.1.166.246"
+schemes:
+  - "https"
+paths:
+  /health:
+    get:
+      summary: "Health check"
+      operationId: "health"
+      responses:
+        "200":
+          description: "OK"
