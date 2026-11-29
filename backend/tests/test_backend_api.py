@@ -238,6 +238,7 @@ def _build_settings(tmp_path: Path, *, auto_enrich_property: bool = False) -> Se
         db_path=tmp_path / "app.db",
         media_dir=tmp_path / "media",
         auto_enrich_property=auto_enrich_property,
+        auth_required=False,
     )
 
 
@@ -303,8 +304,6 @@ def test_full_dual_frontend_ws_and_agent_loop_with_sqlite_persistence(tmp_path: 
     settings = _build_settings(tmp_path)
     agent = RecordingAgent()
     app = create_app(settings=settings, agent=agent)
-
-    deadline = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
 
     with TestClient(app) as client:
         # 1. Homeowner registers random phone number
@@ -513,9 +512,6 @@ def test_installer_platform_actions_pause_patch_request_more_and_decision(tmp_pa
     agent = RecordingAgent()
     app = create_app(settings=settings, agent=agent)
 
-    past_deadline = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
-    future_deadline = (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat().replace("+00:00", "Z")
-
     with TestClient(app) as client:
         reg = client.post(
             "/api/v1/messaging/register",
@@ -675,13 +671,11 @@ def test_ws_unauthorized_and_agent_error_isolation(tmp_path: Path) -> None:
             "/api/v1/messaging/register",
             json={"phone_number": "+491512223344"},
         ).json()
-        deadline = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
         audit = client.post(
             "/api/v1/audits",
             json={
                 "homeowner_phone": "+491512223344",
                 "address": "Testweg 1, Berlin",
-                "deadline_at": deadline,
             },
         ).json()
 
@@ -815,7 +809,6 @@ def test_property_roof_math_and_agent_enrichment_flow(tmp_path: Path) -> None:
         agent=InspectingAgent(),
         property_service=StubPropertyIntelService(),
     )
-    deadline = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
 
     with TestClient(app) as client:
         # Standalone preview lookup before creating an installation

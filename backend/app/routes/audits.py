@@ -4,10 +4,28 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from pydantic import BaseModel, Field
 
-from app.deps import AppContainer, get_container, get_ws_container
+from app.deps import (
+    AppContainer,
+    extract_bearer_token,
+    get_container,
+    get_ws_container,
+    require_backoffice_user,
+    validate_backoffice_ws_user,
+)
 from app.models import (
     AuditDetail,
     AuditListResponse,
@@ -28,11 +46,13 @@ from app.models import (
     RequestMoreRequest,
     SendInstallerMessageRequest,
     UpdateAuditRequest,
+    WsErrorPayload,
     WsMessageReceivedPayload,
     WsThreadUpdatedPayload,
+    normalize_phone_number,
     utc_now,
 )
-from app.store import to_thread_summary
+from app.store import UserRecord, to_thread_summary
 
 router = APIRouter(tags=["audits"])
 
@@ -48,11 +68,12 @@ class EnrichPropertyRequest(BaseModel):
 @router.get("/api/v1/audits", response_model=AuditListResponse)
 def list_audits(
     status_filter: str = Query(default="open", alias="status"),
-    sort: str = Query(default="deadline_asc"),
+    sort: str = Query(default="updated_desc"),
     search: str | None = Query(default=None),
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditListResponse:
-    """List installations/audits filtered by status/search and sorted by deadline, update, or mismatch."""
+    """List installations/audits filtered by status/search and sorted by update time or mismatch."""
     return container.store.list_installations(
         status=status_filter,
         sort=sort,
@@ -68,15 +89,34 @@ def list_audits(
 )
 async def create_audit(
     req: CreateAuditRequest,
+    request: Request,
+    x_homeowner_token: str | None = Header(default=None, alias="X-Homeowner-Token"),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Create a new installation/audit and trigger the session agent to contact the homeowner."""
+    if container.settings.auth_required:
+        bearer = extract_bearer_token(request, allow_query=False)
+        backoffice_ok = bool(bearer and container.store.validate_user_session(bearer))
+        if not backoffice_ok:
+            homeowner_ok = False
+            if x_homeowner_token and x_homeowner_token.strip():
+                normalized = normalize_phone_number(req.homeowner_phone)
+                homeowner = container.store.get_homeowner_by_phone(normalized)
+                if homeowner is not None and homeowner.session_token == x_homeowner_token.strip():
+                    homeowner_ok = True
+            if not homeowner_ok:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required. Sign in with your phone number via Vonage 2FA.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
     return await container.orchestrator.start_audit(req)
 
 
 @router.get("/api/v1/audits/{audit_id}", response_model=AuditDetail)
 def get_audit(
     audit_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Return full installation/audit detail including checklist, agent state, flags, and messages."""
@@ -91,6 +131,7 @@ def get_audit(
 @router.get("/api/v1/audits/{audit_id}/state", response_model=AuditSessionState)
 def get_audit_state(
     audit_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditSessionState:
     """Return lightweight pollable session & agent loop state for an installation."""
@@ -105,6 +146,7 @@ def get_audit_state(
 @router.get("/api/v1/audits/{audit_id}/media", response_model=list[MediaUploadResponse])
 def list_audit_media(
     audit_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> list[MediaUploadResponse]:
     """List all uploaded pictures and files associated with an installation."""
@@ -118,6 +160,7 @@ def list_audit_media(
 @router.post("/api/v1/property/lookup", response_model=PropertyMetadata)
 async def lookup_property(
     req: PropertyLookupRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> PropertyMetadata:
     """Preview geospatial location, cadastre roof area, satellite imagery, and PVGIS solar yield."""
@@ -127,6 +170,7 @@ async def lookup_property(
 @router.get("/api/v1/audits/{audit_id}/property", response_model=PropertyMetadata)
 def get_audit_property(
     audit_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> PropertyMetadata:
     """Return enriched property, satellite roof analysis, and solar potential for an installation."""
@@ -140,6 +184,7 @@ def get_audit_property(
 async def enrich_audit_property(
     audit_id: str,
     req: EnrichPropertyRequest | None = Body(default=None),
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Run or refresh satellite/cadastre/solar enrichment for an installation."""
@@ -163,6 +208,7 @@ async def enrich_audit_property(
 async def patch_audit_property(
     audit_id: str,
     req: PatchPropertyRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Override roof pitch, footprint area, coordinates, or roof shape and recompute roof/PV metrics."""
@@ -176,9 +222,10 @@ async def patch_audit_property(
 async def update_audit(
     audit_id: str,
     req: UpdateAuditRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
-    """Update installation deadline, installer note, or pause/resume the agent loop."""
+    """Update installer note or pause/resume the agent loop."""
     audit = container.store.get_installation(
         audit_id, online_phones=container.hub.online_phones()
     )
@@ -237,6 +284,7 @@ async def patch_audit_item(
     audit_id: str,
     item_id: str,
     req: PatchItemRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Manually edit or verify a checklist item as the installer."""
@@ -289,6 +337,7 @@ async def patch_audit_item(
 async def request_more(
     audit_id: str,
     req: RequestMoreRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Reopen specific checklist points so the session agent follows up with the homeowner."""
@@ -302,6 +351,7 @@ async def request_more(
 async def send_installer_message(
     audit_id: str,
     req: SendInstallerMessageRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> ChatMessage:
     """Send a direct message (with optional attachments) from the installer to the homeowner."""
@@ -372,17 +422,19 @@ async def send_installer_message(
 async def nudge_homeowner(
     audit_id: str,
     req: NudgeRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, bool]:
-    """Send a deadline reminder into the homeowner's chat thread."""
+    """Send a gentle reminder into the homeowner's chat thread."""
     reminder_text = (
         req.custom_text.strip()
         if req.custom_text and req.custom_text.strip()
-        else "Friendly reminder: could you finish the remaining site check items before the deadline? Thank you!"
+        else "Friendly reminder: could you finish the remaining site check items when you have a moment? Thank you!"
     )
     await send_installer_message(
         audit_id=audit_id,
         req=SendInstallerMessageRequest(by=req.by, text=reminder_text),
+        _user=_user,
         container=container,
     )
     return {"ok": True}
@@ -392,6 +444,7 @@ async def nudge_homeowner(
 async def submit_decision(
     audit_id: str,
     req: DecisionRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Record the final installer decision (approve | call | visit) and complete the session."""
@@ -444,6 +497,7 @@ async def submit_decision(
 @router.post("/api/v1/audits/{audit_id}/decision/revert", response_model=AuditDetail)
 async def revert_decision(
     audit_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditDetail:
     """Revert an approved audit back to submitted or in_progress and clear the decision."""
@@ -498,10 +552,25 @@ async def revert_decision(
 async def platform_websocket(
     websocket: WebSocket,
     audit_id: str | None = Query(default=None),
+    token: str | None = Query(default=None),
     container: AppContainer = Depends(get_ws_container),
 ) -> None:
     """Live server-push WebSocket for the Auditor / Installer Platform App."""
+    authorized, _user = validate_backoffice_ws_user(websocket, container, token=token)
     await websocket.accept()
+    if not authorized:
+        await container.hub.send_frame(
+            websocket,
+            "error",
+            WsErrorPayload(
+                code="UNAUTHORIZED",
+                message="Authentication required. Sign in with your phone number via Vonage 2FA.",
+                retryable=False,
+            ),
+        )
+        await websocket.close(code=4401)
+        return
+
     await container.hub.connect_platform(websocket, audit_id=audit_id)
     try:
         while True:

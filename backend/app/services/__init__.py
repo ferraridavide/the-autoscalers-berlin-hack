@@ -18,6 +18,17 @@ from app.services.voice_memo import (
     VoiceTranscriptionProvider,
     normalize_audio_to_wav_bytes,
 )
+from app.services.vonage_verify import (
+    VerifyConfigError,
+    VerifyError,
+    VerifyExpiredError,
+    VerifyInvalidCodeError,
+    VerifyInvalidPhoneError,
+    VerifyProvider,
+    VerifyRateLimitError,
+    VerifyUpstreamError,
+    VonageVerifyService,
+)
 
 __all__ = [
     "AgentOrchestrator",
@@ -27,9 +38,18 @@ __all__ = [
     "PropertyEnrichmentResult",
     "PropertyIntelProvider",
     "TranscriptionResult",
+    "VerifyConfigError",
+    "VerifyError",
+    "VerifyExpiredError",
+    "VerifyInvalidCodeError",
+    "VerifyInvalidPhoneError",
+    "VerifyProvider",
+    "VerifyRateLimitError",
+    "VerifyUpstreamError",
     "VoiceMemoProcessor",
     "VoiceTranscriptionError",
     "VoiceTranscriptionProvider",
+    "VonageVerifyService",
     "compute_true_roof_area_m2",
     "normalize_audio_to_wav_bytes",
     "polygon_area_m2",

@@ -526,15 +526,16 @@ export function useMessagingSession() {
       const apiBase = (
         (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? ''
       ).replace(/\/$/, '')
-      const deadlineAt = new Date(Date.now() + 48 * 3600_000).toISOString()
       const res = await fetch(`${apiBase}/api/v1/audits`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Homeowner-Token': session.sessionToken,
+        },
         body: JSON.stringify({
           homeowner_phone: session.phoneNumber,
           homeowner_name: session.displayName,
           address: 'Birkenweg 14, 14195 Berlin',
-          deadline_at: deadlineAt,
           checklist_template_id: 'reonic_pv_hp_v1',
           mode: 'homeowner',
           installer_name: 'Sonne & Wärme Berlin GmbH',

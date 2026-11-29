@@ -12,7 +12,7 @@ import {
   Sun,
   Zap,
 } from 'lucide-react'
-import { getApiMode } from '../../../../api'
+import { getApiMode, getStoredAuthToken, notifyUnauthorized } from '../../../../api'
 import type { AuditDetail, PropertyMetadata } from '../../../../api/contracts'
 
 export interface SolarPropertyCardProps {
@@ -156,11 +156,18 @@ export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyC
         /\/$/,
         ''
       )
+      const token = getStoredAuthToken()
       const res = await fetch(`${apiBase}/api/v1/audits/${encodeURIComponent(auditId)}/property/enrich`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ fetch_imagery: true }),
       })
+      if (res.status === 401) {
+        notifyUnauthorized()
+      }
       if (!res.ok) {
         throw new Error(`Enrichment failed (${res.status})`)
       }

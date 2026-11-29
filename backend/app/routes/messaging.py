@@ -7,7 +7,8 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from app.deps import AppContainer, get_container, get_ws_container
+from app.deps import AppContainer, get_container, get_ws_container, require_backoffice_user
+from app.store import UserRecord
 from app.models import (
     MessageListResponse,
     OnlinePhonesResponse,
@@ -58,6 +59,7 @@ def register_messaging(
 
 @router.get("/api/v1/messaging/online-phones", response_model=OnlinePhonesResponse)
 def list_online_phones(
+    _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> OnlinePhonesResponse:
     """List currently connected homeowner phone numbers for 1-click installer demo selection."""

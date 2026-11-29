@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -84,6 +85,42 @@ class HomeownerRecord:
     last_seen_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class UserRecord:
+    user_id: str
+    phone_number: str
+    created_at: datetime
+    updated_at: datetime
+    last_login_at: datetime | None
+
+
+@dataclass(frozen=True)
+class UserSessionRecord:
+    session_id: str
+    user_id: str
+    token_hash: str
+    expires_at: datetime
+    revoked_at: datetime | None
+    created_at: datetime
+    last_used_at: datetime
+
+
+@dataclass(frozen=True)
+class OtpChallengeRecord:
+    challenge_id: str
+    phone_number: str
+    vonage_request_id: str
+    status: str
+    attempts: int
+    expires_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -376,6 +413,41 @@ CREATE INDEX IF NOT EXISTS idx_voice_transcriptions_thread
     ON voice_transcriptions(thread_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_voice_transcriptions_message
     ON voice_transcriptions(message_id);
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    phone_number TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_login_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    session_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_otp_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    phone_number TEXT NOT NULL,
+    vonage_request_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_otp_phone_created
+    ON auth_otp_challenges(phone_number, created_at);
 """
 
 
@@ -500,6 +572,291 @@ class SQLiteStore:
             display_name=row["display_name"],
             session_token=row["session_token"],
             last_seen_at=_from_iso(row["last_seen_at"]),
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+            updated_at=_from_iso(row["updated_at"]) or utc_now(),
+        )
+
+    # ------------------------------------------------------------------
+    # Phone-only Backoffice Users, Sessions & Vonage OTP Challenges
+    # ------------------------------------------------------------------
+
+    def count_recent_otp_challenges(self, phone_number: str, since: datetime) -> int:
+        since_iso = _to_iso(since)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM auth_otp_challenges
+                WHERE phone_number = ? AND created_at >= ?
+                """,
+                (phone_number, since_iso),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def get_latest_otp_challenge_for_phone(self, phone_number: str) -> OtpChallengeRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM auth_otp_challenges
+                WHERE phone_number = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (phone_number,),
+            ).fetchone()
+            return self._row_to_otp_challenge(row) if row is not None else None
+
+    def get_latest_pending_otp_challenge(self, phone_number: str) -> OtpChallengeRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM auth_otp_challenges
+                WHERE phone_number = ? AND status = 'pending'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (phone_number,),
+            ).fetchone()
+            return self._row_to_otp_challenge(row) if row is not None else None
+
+    def create_otp_challenge(
+        self,
+        *,
+        phone_number: str,
+        vonage_request_id: str,
+        expires_at: datetime,
+    ) -> OtpChallengeRecord:
+        challenge_id = f"chl_{uuid4().hex[:16]}"
+        now_iso = _to_iso(utc_now())
+        exp_iso = _to_iso(expires_at)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO auth_otp_challenges (
+                    challenge_id, phone_number, vonage_request_id,
+                    status, attempts, expires_at, created_at, updated_at
+                ) VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)
+                """,
+                (challenge_id, phone_number, vonage_request_id, exp_iso, now_iso, now_iso),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM auth_otp_challenges WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchone()
+            return self._row_to_otp_challenge(row)
+
+    def get_otp_challenge(self, challenge_id: str) -> OtpChallengeRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM auth_otp_challenges WHERE challenge_id = ?",
+                (challenge_id,),
+            ).fetchone()
+            return self._row_to_otp_challenge(row) if row is not None else None
+
+    def update_otp_challenge_status(
+        self,
+        challenge_id: str,
+        *,
+        status: str | None = None,
+        increment_attempts: bool = False,
+    ) -> None:
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            if status is not None and increment_attempts:
+                self._conn.execute(
+                    """
+                    UPDATE auth_otp_challenges
+                    SET status = ?, attempts = attempts + 1, updated_at = ?
+                    WHERE challenge_id = ?
+                    """,
+                    (status, now_iso, challenge_id),
+                )
+            elif status is not None:
+                self._conn.execute(
+                    """
+                    UPDATE auth_otp_challenges
+                    SET status = ?, updated_at = ?
+                    WHERE challenge_id = ?
+                    """,
+                    (status, now_iso, challenge_id),
+                )
+            elif increment_attempts:
+                self._conn.execute(
+                    """
+                    UPDATE auth_otp_challenges
+                    SET attempts = attempts + 1, updated_at = ?
+                    WHERE challenge_id = ?
+                    """,
+                    (now_iso, challenge_id),
+                )
+
+    def upsert_user_on_login(self, phone_number: str) -> tuple[UserRecord, bool]:
+        """Create a phone-only user account on first verified OTP login, or update last_login_at."""
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE phone_number = ?",
+                (phone_number,),
+            ).fetchone()
+            if row is not None:
+                self._conn.execute(
+                    """
+                    UPDATE users
+                    SET last_login_at = ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (now_iso, now_iso, row["user_id"]),
+                )
+                updated = self._conn.execute(
+                    "SELECT * FROM users WHERE user_id = ?",
+                    (row["user_id"],),
+                ).fetchone()
+                return self._row_to_user(updated), False
+
+            user_id = f"usr_{uuid4().hex[:12]}"
+            self._conn.execute(
+                """
+                INSERT INTO users (user_id, phone_number, created_at, updated_at, last_login_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, phone_number, now_iso, now_iso, now_iso),
+            )
+            created = self._conn.execute(
+                "SELECT * FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            return self._row_to_user(created), True
+
+    def create_user_session(
+        self, user_id: str, *, ttl_hours: int = 168
+    ) -> tuple[str, UserSessionRecord]:
+        now = utc_now()
+        expires_at = now + timedelta(hours=ttl_hours)
+        session_id = f"ses_{uuid4().hex[:16]}"
+        raw_token = f"usr_{secrets.token_urlsafe(32)}"
+        token_hash = _hash_token(raw_token)
+        now_iso = _to_iso(now)
+        exp_iso = _to_iso(expires_at)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_sessions (
+                    session_id, user_id, token_hash, expires_at,
+                    revoked_at, created_at, last_used_at
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (session_id, user_id, token_hash, exp_iso, now_iso, now_iso),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM user_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return raw_token, self._row_to_user_session(row)
+
+    def validate_user_session(
+        self, raw_token: str
+    ) -> tuple[UserRecord, UserSessionRecord] | None:
+        if not raw_token or not raw_token.strip():
+            return None
+        token_hash = _hash_token(raw_token.strip())
+        now = utc_now()
+        now_iso = _to_iso(now)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    s.session_id AS s_session_id,
+                    s.user_id AS s_user_id,
+                    s.token_hash AS s_token_hash,
+                    s.expires_at AS s_expires_at,
+                    s.revoked_at AS s_revoked_at,
+                    s.created_at AS s_created_at,
+                    s.last_used_at AS s_last_used_at,
+                    u.user_id AS u_user_id,
+                    u.phone_number AS u_phone_number,
+                    u.created_at AS u_created_at,
+                    u.updated_at AS u_updated_at,
+                    u.last_login_at AS u_last_login_at
+                FROM user_sessions s
+                JOIN users u ON u.user_id = s.user_id
+                WHERE s.token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["s_revoked_at"] is not None:
+                return None
+            expires_at = _from_iso(row["s_expires_at"])
+            if expires_at is None or expires_at <= now:
+                return None
+
+            self._conn.execute(
+                "UPDATE user_sessions SET last_used_at = ? WHERE session_id = ?",
+                (now_iso, row["s_session_id"]),
+            )
+            user = UserRecord(
+                user_id=row["u_user_id"],
+                phone_number=row["u_phone_number"],
+                created_at=_from_iso(row["u_created_at"]) or now,
+                updated_at=_from_iso(row["u_updated_at"]) or now,
+                last_login_at=_from_iso(row["u_last_login_at"]),
+            )
+            session = UserSessionRecord(
+                session_id=row["s_session_id"],
+                user_id=row["s_user_id"],
+                token_hash=row["s_token_hash"],
+                expires_at=expires_at,
+                revoked_at=None,
+                created_at=_from_iso(row["s_created_at"]) or now,
+                last_used_at=now,
+            )
+            return user, session
+
+    def revoke_user_session(self, raw_token: str) -> bool:
+        if not raw_token or not raw_token.strip():
+            return False
+        token_hash = _hash_token(raw_token.strip())
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE user_sessions
+                SET revoked_at = ?
+                WHERE token_hash = ? AND revoked_at IS NULL
+                """,
+                (now_iso, token_hash),
+            )
+            return cur.rowcount > 0
+
+    def _row_to_user(self, row: sqlite3.Row) -> UserRecord:
+        return UserRecord(
+            user_id=row["user_id"],
+            phone_number=row["phone_number"],
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+            updated_at=_from_iso(row["updated_at"]) or utc_now(),
+            last_login_at=_from_iso(row["last_login_at"]),
+        )
+
+    def _row_to_user_session(self, row: sqlite3.Row) -> UserSessionRecord:
+        return UserSessionRecord(
+            session_id=row["session_id"],
+            user_id=row["user_id"],
+            token_hash=row["token_hash"],
+            expires_at=_from_iso(row["expires_at"]) or utc_now(),
+            revoked_at=_from_iso(row["revoked_at"]),
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+            last_used_at=_from_iso(row["last_used_at"]) or utc_now(),
+        )
+
+    def _row_to_otp_challenge(self, row: sqlite3.Row) -> OtpChallengeRecord:
+        return OtpChallengeRecord(
+            challenge_id=row["challenge_id"],
+            phone_number=row["phone_number"],
+            vonage_request_id=row["vonage_request_id"],
+            status=row["status"],
+            attempts=int(row["attempts"]),
+            expires_at=_from_iso(row["expires_at"]) or utc_now(),
             created_at=_from_iso(row["created_at"]) or utc_now(),
             updated_at=_from_iso(row["updated_at"]) or utc_now(),
         )

@@ -7,6 +7,8 @@
  * backend or GCP Cloud Run GPU pipeline running.
  */
 
+import { getStoredAuthToken, notifyUnauthorized } from './authClient'
+
 export type Scene3DStatus =
   | 'awaiting_upload'
   | 'queued'
@@ -345,16 +347,27 @@ class BackendUnavailableError extends Error {
 }
 
 async function fetchJsonOrFallback<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredAuthToken()
+  const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
   let res: Response
   try {
     res = await fetch(`${API_BASE}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
       ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeader,
+        ...(init?.headers ?? {}),
+      },
     })
   } catch (err) {
     throw new BackendUnavailableError(
       `Network error reaching ${path}: ${err instanceof Error ? err.message : String(err)}`
     )
+  }
+
+  if (res.status === 401) {
+    notifyUnauthorized()
+    throw new Error(`Authentication required for ${path} (401)`)
   }
 
   if (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) {
@@ -374,34 +387,133 @@ async function fetchJsonOrFallback<T>(path: string, init?: RequestInit): Promise
   return (await res.json()) as T
 }
 
-function normalizeJob(raw: Partial<Scene3DJob> & { job_id?: string; id?: string }): Scene3DJob {
+type RawBackendRiskPin = Partial<RiskPin3D> & {
+  pin_id?: string
+  note?: string
+}
+
+type RawBackendCameraPreset = Partial<CameraPreset> & {
+  name?: string
+}
+
+type RawBackendJob = Omit<Partial<Scene3DJob>, 'camera_presets' | 'risk_pins'> & {
+  job_id?: string
+  id?: string
+  progress_pct?: number
+  stage_message?: string
+  error_message?: string | null
+  scene_format?: string
+  execution_mode?: 'gcp' | 'local_demo'
+  camera_presets?: RawBackendCameraPreset[]
+  risk_pins?: RawBackendRiskPin[]
+  metric_rulers?: MetricRuler3D[]
+}
+
+function appendAuthTokenQuery(url: string): string {
+  const token = getStoredAuthToken()
+  if (!token) return url
+  const sep = url.includes('?') ? '&' : '?'
+  return `${url}${sep}token=${encodeURIComponent(token)}`
+}
+
+function resolveSceneAssetUrl(
+  rawUrl: string | null | undefined,
+  jobId: string,
+  assetFilename: string
+): string | null {
+  if (!rawUrl) return null
+  if (rawUrl.startsWith('gs://')) {
+    return appendAuthTokenQuery(
+      `${API_BASE}/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/asset/${assetFilename}`
+    )
+  }
+  if (rawUrl.startsWith('/')) {
+    const resolved = `${API_BASE}${rawUrl}`
+    return rawUrl.startsWith('/api/v1/scenes3d/') ? appendAuthTokenQuery(resolved) : resolved
+  }
+  return rawUrl
+}
+
+function normalizeJob(raw: RawBackendJob): Scene3DJob {
   const nowIso = new Date().toISOString()
+  const jobId = raw.job_id ?? raw.id ?? `scene-${Date.now()}`
+  const rawProgress =
+    typeof raw.progress === 'number'
+      ? raw.progress
+      : typeof raw.progress_pct === 'number'
+        ? raw.progress_pct
+        : raw.status === 'ready'
+          ? 100
+          : 0
+
+  const cameraPresets: CameraPreset[] =
+    Array.isArray(raw.camera_presets) && raw.camera_presets.length > 0
+      ? raw.camera_presets.map((c, idx) => ({
+          id: c.id ?? c.name ?? `cam_${idx}`,
+          label: c.label ?? c.name ?? `View ${idx + 1}`,
+          position: (c.position ?? [0.15, 1.65, 2.55]) as [number, number, number],
+          target: (c.target ?? [0, 1.0, -1.0]) as [number, number, number],
+          fov: c.fov,
+          description: c.description,
+        }))
+      : DEFAULT_UTILITY_CAMERA_PRESETS
+
+  const riskPins: RiskPin3D[] = Array.isArray(raw.risk_pins)
+    ? raw.risk_pins.map((p, idx) => ({
+        id: p.id ?? p.pin_id ?? `pin_${idx}`,
+        label: p.label ?? 'Inspection Marker',
+        severity: p.severity ?? 'medium',
+        position: (p.position ?? [0, 1.2, 0]) as [number, number, number],
+        camera_position: p.camera_position,
+        description: p.description ?? p.note ?? '',
+        clearance_note: p.clearance_note,
+        action_hint: p.action_hint,
+        checklist_item_id: p.checklist_item_id,
+      }))
+    : []
+
+  const metricRulers: MetricRuler3D[] = Array.isArray(raw.metric_rulers)
+    ? raw.metric_rulers.map((r, idx) => ({
+        id: r.id ?? `ruler_${idx}`,
+        label: r.label ?? 'Clearance',
+        start: (r.start ?? [0, 1.5, 0]) as [number, number, number],
+        end: (r.end ?? [1, 1.5, 0]) as [number, number, number],
+        distance_meters: r.distance_meters ?? null,
+        color: r.color ?? '#38bdf8',
+      }))
+    : []
+
   return {
-    job_id: raw.job_id ?? raw.id ?? `scene-${Date.now()}`,
+    job_id: jobId,
     audit_id: raw.audit_id ?? 'demo-audit-becker',
     zone_name: raw.zone_name ?? 'Utility Room',
     preset: raw.preset === 'fast' ? 'fast' : 'quality',
     status: raw.status ?? 'ready',
-    progress: typeof raw.progress === 'number' ? raw.progress : raw.status === 'ready' ? 100 : 0,
-    stage_label: raw.stage_label,
-    error: raw.error ?? null,
+    progress: rawProgress,
+    stage_label: raw.stage_label ?? raw.stage_message,
+    progress_detail: raw.progress_detail ?? null,
+    error: raw.error ?? raw.error_message ?? null,
     video_filename: raw.video_filename ?? null,
     video_url: raw.video_url ?? null,
-    scene_url: raw.scene_url ?? null,
-    format: raw.format ?? 'spz',
+    scene_url: resolveSceneAssetUrl(raw.scene_url, jobId, 'scene.spz'),
+    thumbnail_url: resolveSceneAssetUrl(raw.thumbnail_url, jobId, 'thumbnail.jpg'),
+    format: raw.format ?? raw.scene_format ?? 'spz',
     gaussian_count: raw.gaussian_count ?? null,
     file_size_bytes: raw.file_size_bytes ?? null,
     metric_scale_calibrated: Boolean(raw.metric_scale_calibrated),
     calibration_method: raw.calibration_method ?? (raw.metric_scale_calibrated ? 'DA3METRIC-LARGE' : null),
-    camera_presets:
-      Array.isArray(raw.camera_presets) && raw.camera_presets.length > 0
-        ? raw.camera_presets
-        : DEFAULT_UTILITY_CAMERA_PRESETS,
-    risk_pins: Array.isArray(raw.risk_pins) ? raw.risk_pins : [],
+    camera_presets: cameraPresets,
+    risk_pins: riskPins,
+    metric_rulers: metricRulers,
+    gcp_execution_name: raw.gcp_execution_name ?? null,
     created_at: raw.created_at ?? nowIso,
     updated_at: raw.updated_at ?? nowIso,
     estimated_seconds: raw.estimated_seconds ?? null,
-    compute_backend: raw.compute_backend ?? null,
+    compute_backend:
+      raw.compute_backend ??
+      (raw.execution_mode === 'gcp'
+        ? 'Cloud Run Jobs · 1x NVIDIA L4 (24GB)'
+        : 'Local Demo Worker'),
     is_demo: raw.is_demo ?? false,
   }
 }
@@ -537,9 +649,19 @@ export function uploadVideoToSignedUrl(
     })
   }
 
+  const isLocalBackendUpload = uploadUrl.startsWith('/')
+  const resolvedUploadUrl = isLocalBackendUpload ? `${API_BASE}${uploadUrl}` : uploadUrl
+
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
-    xhr.open(method, uploadUrl, true)
+    xhr.open(method, resolvedUploadUrl, true)
+
+    if (isLocalBackendUpload) {
+      const token = getStoredAuthToken()
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+      }
+    }
 
     for (const [key, value] of Object.entries(headers)) {
       // Skip forbidden browser headers just in case
@@ -612,8 +734,142 @@ export async function getScene3DJob(jobId: string): Promise<Scene3DJob> {
   }
 
   const data = await fetchJsonOrFallback<Scene3DJob | { job: Scene3DJob }>(
-    `/api/v1/scenes3d/${encodeURIComponent(jobId)}`
+    `/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}`
   )
   const rawJob = 'job' in data && data.job ? data.job : (data as Scene3DJob)
   return normalizeJob(rawJob)
+}
+
+export async function getScene3DJobProgress(jobId: string): Promise<Scene3DProgressSnapshot> {
+  const demoRuntime = demoJobsById.get(jobId)
+  if (demoRuntime) {
+    const job = advanceDemoJob(demoRuntime)
+    return {
+      job_id: job.job_id,
+      audit_id: job.audit_id,
+      zone_name: job.zone_name,
+      preset: job.preset,
+      execution_mode: 'local_demo',
+      status: job.status,
+      progress_pct: job.progress,
+      stage_message: job.stage_label ?? job.status,
+      is_terminal: job.status === 'ready' || job.status === 'failed',
+      progress_detail: job.progress_detail ?? null,
+      gaussian_count: job.gaussian_count ?? null,
+      file_size_bytes: job.file_size_bytes ?? null,
+      scene_url: job.status === 'ready' ? job.scene_url ?? null : null,
+      thumbnail_url: job.thumbnail_url ?? null,
+      error_message: job.error ?? null,
+      created_at: job.created_at,
+      updated_at: job.updated_at,
+    }
+  }
+
+  const snap = await fetchJsonOrFallback<Scene3DProgressSnapshot>(
+    `/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/progress`
+  )
+  return {
+    ...snap,
+    scene_url: resolveSceneAssetUrl(snap.scene_url, snap.job_id || jobId, 'scene.spz'),
+    thumbnail_url: resolveSceneAssetUrl(snap.thumbnail_url, snap.job_id || jobId, 'thumbnail.jpg'),
+  }
+}
+
+/**
+ * Subscribe to live 3DGS job progress updates via SSE (`/events`) with automatic
+ * fallback to lightweight HTTP polling (`/progress`).
+ */
+export function subscribeScene3DJobProgress(
+  jobId: string,
+  onProgress: (snapshot: Scene3DProgressSnapshot) => void,
+  options?: { pollIntervalMs?: number; onError?: (err: Error) => void }
+): () => void {
+  const pollIntervalMs = options?.pollIntervalMs ?? 1500
+  let closed = false
+  let pollTimer: number | null = null
+  let eventSource: EventSource | null = null
+
+  const stopAll = () => {
+    closed = true
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (eventSource !== null) {
+      eventSource.close()
+      eventSource = null
+    }
+  }
+
+  const startPolling = () => {
+    if (closed || pollTimer !== null) return
+    let inFlight = false
+    const tick = async () => {
+      if (closed || inFlight) return
+      inFlight = true
+      try {
+        const snap = await getScene3DJobProgress(jobId)
+        if (!closed) {
+          onProgress(snap)
+          if (snap.is_terminal) {
+            stopAll()
+          }
+        }
+      } catch (err) {
+        if (!closed) {
+          options?.onError?.(err instanceof Error ? err : new Error(String(err)))
+        }
+      } finally {
+        inFlight = false
+      }
+    }
+    void tick()
+    pollTimer = window.setInterval(tick, pollIntervalMs)
+  }
+
+  if (demoJobsById.has(jobId) || typeof EventSource === 'undefined') {
+    startPolling()
+    return stopAll
+  }
+
+  try {
+    const baseUrl = `${API_BASE}/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/events?poll_interval=${(
+      pollIntervalMs / 1000
+    ).toFixed(2)}`
+    const url = appendAuthTokenQuery(baseUrl)
+    eventSource = new EventSource(url)
+    const handleEvent = (ev: MessageEvent<string>) => {
+      if (closed) return
+      try {
+        const rawSnap = JSON.parse(ev.data) as Scene3DProgressSnapshot
+        const snap: Scene3DProgressSnapshot = {
+          ...rawSnap,
+          scene_url: resolveSceneAssetUrl(rawSnap.scene_url, rawSnap.job_id || jobId, 'scene.spz'),
+          thumbnail_url: resolveSceneAssetUrl(rawSnap.thumbnail_url, rawSnap.job_id || jobId, 'thumbnail.jpg'),
+        }
+        onProgress(snap)
+        if (snap.is_terminal) {
+          stopAll()
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    }
+    eventSource.addEventListener('progress', handleEvent as EventListener)
+    eventSource.addEventListener('ready', handleEvent as EventListener)
+    eventSource.addEventListener('failed', handleEvent as EventListener)
+    eventSource.onerror = () => {
+      if (eventSource) {
+        eventSource.close()
+        eventSource = null
+      }
+      if (!closed) {
+        startPolling()
+      }
+    }
+  } catch {
+    startPolling()
+  }
+
+  return stopAll
 }

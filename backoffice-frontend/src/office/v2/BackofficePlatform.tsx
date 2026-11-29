@@ -10,8 +10,9 @@ import {
   Search,
   Sun,
 } from 'lucide-react'
-import { normalizePhoneNumber, setApiMode } from '../../api'
+import { normalizePhoneNumber } from '../../api'
 import type { ApiMode, CreateAuditRequest } from '../../api/contracts'
+import { useBackofficeAuth } from '../../auth/AuthContext'
 import { EvalPage } from '../EvalPage'
 import { Scene3DPage } from '../Scene3DPage'
 import { useAuditsWorkspace } from './hooks/useAuditsWorkspace'
@@ -73,8 +74,8 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
   const routeAuditId = rawRouteAuditId ? decodeURIComponent(rawRouteAuditId) : null
 
   const activeSection = resolveSectionFromPath(location.pathname, base)
+  const { user, apiMode, switchApiMode, logout } = useBackofficeAuth()
 
-  const [apiModeOverride, setApiModeOverride] = useState<ApiMode | undefined>(undefined)
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialCollapsed)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
@@ -335,21 +336,16 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
       {/* Persistent Collapsible Sidebar */}
       <Sidebar
         activeSection={activeSection}
-        activeFilters={workspace.filters}
-        counts={sidebarCounts}
+        audits={workspace.audits}
+        selectedAuditId={routeAuditId}
         collapsed={sidebarCollapsed}
         onToggleCollapse={handleToggleSidebar}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectSection={handleSelectSection}
-        onQuickFilter={handleQuickFilter}
-        onOpenNewAudit={() => setNewAuditOpen(true)}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        apiMode={workspace.apiMode}
-        wsConnected={workspace.wsConnected}
-        onSwitchApiMode={handleSwitchApiMode}
-        onRefresh={handleRefreshAll}
-        isRefreshing={workspace.loadingList || workspace.loadingDetail}
+        onSelectProject={handleOpenProject}
+        userPhone={user?.phone_number ?? null}
+        onLogout={() => void logout()}
       />
 
       {/* Main Content Shell */}

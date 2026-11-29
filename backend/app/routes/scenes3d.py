@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+import asyncio
+import json
+from typing import AsyncIterator
 
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+
+from app.deps import require_backoffice_user, require_backoffice_user_or_query_token
+from app.store import UserRecord
 from app.services.scene3d import (
     Scene3DAuthError,
     Scene3DConfigResponse,
     Scene3DJob,
     Scene3DListResponse,
     Scene3DNotFoundError,
+    Scene3DProgressResponse,
     Scene3DService,
     Scene3DUnavailableError,
     Scene3DUploadUrlRequest,
@@ -46,6 +53,7 @@ def _raise_http(exc: Exception) -> None:
 
 @router.get("/api/v1/scenes3d/config", response_model=Scene3DConfigResponse)
 def get_scenes3d_config(
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DConfigResponse:
     """Return active 3DGS execution mode (`gcp` vs `local_demo`) and GCP Cloud Run/GCS config."""
@@ -56,6 +64,7 @@ def get_scenes3d_config(
 def list_audit_scenes3d(
     audit_id: str,
     include_demo: bool = Query(default=True),
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DListResponse:
     """List 3D Gaussian Splatting scenes for an audit (auto-seeding the demo room when requested)."""
@@ -71,6 +80,7 @@ def list_audit_scenes3d(
 def create_scene3d_upload_url(
     audit_id: str,
     req: Scene3DUploadUrlRequest,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DUploadUrlResponse:
     """Create a 3DGS job and issue a PUT upload URL (GCS V4 signed URL or local demo endpoint)."""
@@ -91,6 +101,7 @@ def create_scene3d_upload_url(
 async def upload_scene3d_video_raw(
     job_id: str,
     request: Request,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
     """Accept raw video bytes via HTTP PUT (matches GCS V4 Signed URL PUT upload semantics)."""
@@ -106,6 +117,7 @@ async def upload_scene3d_video_raw(
 async def upload_scene3d_video_multipart(
     job_id: str,
     file: UploadFile = File(...),
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
     """Multipart/form-data fallback for uploading a walkthrough video in local_demo mode."""
@@ -120,6 +132,7 @@ async def upload_scene3d_video_multipart(
 @router.post("/api/v1/scenes3d/jobs/{job_id}/start", response_model=Scene3DJob)
 async def start_scene3d_job(
     job_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
     """Start 3DGS reconstruction via Cloud Run GPU Job (`gcp`) or local async pipeline (`local_demo`)."""
@@ -133,6 +146,7 @@ async def start_scene3d_job(
 @router.get("/api/v1/scenes3d/jobs/{job_id}", response_model=Scene3DJob)
 def get_scene3d_job(
     job_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
     """Poll status, progress, camera presets, risk pins, and signed/local scene URLs."""
@@ -143,17 +157,110 @@ def get_scene3d_job(
         raise  # pragma: no cover
 
 
+@router.get("/api/v1/scenes3d/jobs/{job_id}/progress", response_model=Scene3DProgressResponse)
+def get_scene3d_job_progress(
+    job_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
+    service: Scene3DService = Depends(get_scene3d_service),
+) -> Scene3DProgressResponse:
+    """Lightweight polling endpoint returning live-synced 3DGS generation progress."""
+    try:
+        return service.get_job_progress(job_id)
+    except Exception as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+
+@router.get("/api/v1/scenes3d/jobs/{job_id}/events")
+async def stream_scene3d_job_events(
+    job_id: str,
+    request: Request,
+    poll_interval: float = Query(default=1.5, ge=0.1, le=10.0),
+    _user: UserRecord | None = Depends(require_backoffice_user_or_query_token),
+    service: Scene3DService = Depends(get_scene3d_service),
+) -> StreamingResponse:
+    """Stream realtime 3DGS generation progress via Server-Sent Events (SSE)."""
+    try:
+        initial = await asyncio.to_thread(service.get_job_progress, job_id)
+    except Exception as exc:
+        _raise_http(exc)
+        raise  # pragma: no cover
+
+    async def event_generator() -> AsyncIterator[str]:
+        last_fingerprint: str | None = None
+        keepalive_ticks = 0
+
+        def _format(snap: Scene3DProgressResponse) -> tuple[str, str]:
+            body = snap.model_dump(mode="json")
+            fingerprint = json.dumps(
+                {
+                    "status": body["status"],
+                    "progress_pct": body["progress_pct"],
+                    "stage_message": body["stage_message"],
+                    "progress_detail": body["progress_detail"],
+                    "error_message": body["error_message"],
+                },
+                sort_keys=True,
+            )
+            event_name = snap.status if snap.is_terminal else "progress"
+            return fingerprint, f"event: {event_name}\ndata: {json.dumps(body)}\n\n"
+
+        last_fingerprint, chunk = _format(initial)
+        yield chunk
+        if initial.is_terminal:
+            return
+
+        while True:
+            if await request.is_disconnected():
+                break
+            await asyncio.sleep(poll_interval)
+            if await request.is_disconnected():
+                break
+            try:
+                snap = await asyncio.to_thread(service.get_job_progress, job_id)
+            except Scene3DNotFoundError:
+                yield 'event: error\ndata: {"detail": "Job not found"}\n\n'
+                break
+            except Exception:
+                continue
+
+            fp, chunk = _format(snap)
+            if fp != last_fingerprint:
+                last_fingerprint = fp
+                keepalive_ticks = 0
+                yield chunk
+            else:
+                keepalive_ticks += 1
+                if keepalive_ticks * poll_interval >= 10.0:
+                    keepalive_ticks = 0
+                    yield ": keepalive\n\n"
+
+            if snap.is_terminal:
+                break
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/api/v1/scenes3d/jobs/{job_id}/webhook", response_model=Scene3DJob)
 def scene3d_job_webhook(
     job_id: str,
     payload: Scene3DWebhookPayload,
     x_webhook_secret: str | None = Header(default=None, alias="X-Webhook-Secret"),
-    x_scene3d_secret: str | None = Header(default=None, alias="X-Scene3D-Webhook-Secret"),
+    x_scene3d_webhook_secret: str | None = Header(default=None, alias="X-Scene3D-Webhook-Secret"),
+    x_scene3d_secret: str | None = Header(default=None, alias="X-Scene3D-Secret"),
     authorization: str | None = Header(default=None, alias="Authorization"),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
     """Receive status/progress/output callbacks from the Cloud Run 3DGS GPU worker."""
-    secret = x_webhook_secret or x_scene3d_secret
+    secret = x_webhook_secret or x_scene3d_webhook_secret or x_scene3d_secret
     if not secret and authorization and authorization.lower().startswith("bearer "):
         secret = authorization[7:].strip()
     try:
@@ -167,6 +274,7 @@ def scene3d_job_webhook(
 def get_scene3d_asset(
     job_id: str,
     filename: str,
+    _user: UserRecord | None = Depends(require_backoffice_user_or_query_token),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> FileResponse:
     """Stream a local 3D scene asset (`.spz`, `thumbnail.jpg`, etc.) with traversal protection."""

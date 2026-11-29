@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from fastapi import Request, WebSocket
+from fastapi import Depends, HTTPException, Request, WebSocket
 
 from app.agent import DummySessionAgent, SessionAgent, create_session_agent
 from app.config import Settings
@@ -14,10 +14,12 @@ from app.services import (
     GradiumVoiceService,
     LivePropertyIntelService,
     PropertyIntelProvider,
+    VerifyProvider,
     VoiceMemoProcessor,
     VoiceTranscriptionProvider,
+    VonageVerifyService,
 )
-from app.store import LocalObjectStore, SQLiteStore
+from app.store import LocalObjectStore, SQLiteStore, UserRecord, UserSessionRecord
 from app.ws import WsHub
 
 
@@ -31,6 +33,7 @@ class AppContainer:
     hub: WsHub
     property_service: PropertyIntelProvider | None
     voice_service: VoiceTranscriptionProvider | None
+    verify_service: VerifyProvider | None
     voice_processor: VoiceMemoProcessor
     orchestrator: AgentOrchestrator
 
@@ -42,6 +45,7 @@ class AppContainer:
         agent: SessionAgent | None = None,
         property_service: PropertyIntelProvider | None = ...,  # type: ignore[assignment]
         voice_service: VoiceTranscriptionProvider | None = ...,  # type: ignore[assignment]
+        verify_service: VerifyProvider | None = ...,  # type: ignore[assignment]
     ) -> AppContainer:
         resolved_settings = settings or Settings.from_env()
         resolved_settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -67,6 +71,18 @@ class AppContainer:
             if voice_service is ...
             else voice_service
         )
+        resolved_verify_service: VerifyProvider | None = (
+            VonageVerifyService(
+                api_key=resolved_settings.vonage_api_key,
+                api_secret=resolved_settings.vonage_api_secret,
+                brand=resolved_settings.vonage_brand,
+                base_url=resolved_settings.vonage_verify_base_url,
+                code_length=resolved_settings.vonage_code_length,
+                channel_timeout=resolved_settings.vonage_channel_timeout,
+            )
+            if verify_service is ...
+            else verify_service
+        )
         voice_processor = VoiceMemoProcessor(
             store=store,
             object_store=object_store,
@@ -90,6 +106,7 @@ class AppContainer:
             hub=hub,
             property_service=resolved_property_service,
             voice_service=resolved_voice_service,
+            verify_service=resolved_verify_service,
             voice_processor=voice_processor,
             orchestrator=orchestrator,
         )
@@ -104,3 +121,107 @@ def get_container(request: Request) -> AppContainer:
 
 def get_ws_container(websocket: WebSocket) -> AppContainer:
     return websocket.app.state.container
+
+
+def extract_bearer_token(request: Request, *, allow_query: bool = False) -> str | None:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if token:
+            return token
+    if allow_query:
+        query_token = request.query_params.get("token", "").strip()
+        if query_token:
+            return query_token
+    return None
+
+
+def require_authenticated_session(
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> tuple[UserRecord, UserSessionRecord]:
+    """Strictly require a valid Vonage-verified bearer session (used by /auth/me & /auth/logout)."""
+    raw_token = extract_bearer_token(request, allow_query=False)
+    if not raw_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in with your phone number via Vonage 2FA.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    validated = container.store.validate_user_session(raw_token)
+    if validated is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or invalid. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return validated
+
+
+def require_backoffice_user(
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> UserRecord | None:
+    """Require an authenticated backoffice user when `settings.auth_required` is enabled."""
+    if not container.settings.auth_required:
+        return None
+    raw_token = extract_bearer_token(request, allow_query=False)
+    if not raw_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in with your phone number via Vonage 2FA.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    validated = container.store.validate_user_session(raw_token)
+    if validated is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or invalid. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return validated[0]
+
+
+def require_backoffice_user_or_query_token(
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> UserRecord | None:
+    """Same as `require_backoffice_user`, also accepting `?token=` for EventSource/asset loads."""
+    if not container.settings.auth_required:
+        return None
+    raw_token = extract_bearer_token(request, allow_query=True)
+    if not raw_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Sign in with your phone number via Vonage 2FA.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    validated = container.store.validate_user_session(raw_token)
+    if validated is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or invalid. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return validated[0]
+
+
+def validate_backoffice_ws_user(
+    websocket: WebSocket,
+    container: AppContainer,
+    token: str | None = None,
+) -> tuple[bool, UserRecord | None]:
+    """Validate `/ws/platform` WebSocket auth via `?token=` or `Authorization: Bearer` header."""
+    if not container.settings.auth_required:
+        return True, None
+    raw_token = (token or "").strip()
+    if not raw_token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            raw_token = auth_header[7:].strip()
+    if not raw_token:
+        return False, None
+    validated = container.store.validate_user_session(raw_token)
+    if validated is None:
+        return False, None
+    return True, validated[0]

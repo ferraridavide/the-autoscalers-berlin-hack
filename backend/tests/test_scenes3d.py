@@ -30,14 +30,22 @@ def _clear_gcp_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "GCP_3DGS_RAW_BUCKET",
         "GCP_3DGS_SCENES_BUCKET",
         "GCP_3DGS_JOB_NAME",
+        "GCP_3DGS_SIGNING_SA",
         "GCP_3DGS_WEBHOOK_URL",
         "GCP_3DGS_WEBHOOK_SECRET",
     ):
-        monkeypatch.delenv(var, raising=False)
+        # Set to empty string so Settings.from_env()'s load_dotenv(override=False) won't re-populate from .env
+        monkeypatch.setenv(var, "")
 
 
 def _make_client(tmp_path: Path, *, demo_step_delay: float = 0.05) -> TestClient:
-    settings = Settings.from_env(data_dir=tmp_path)
+    base_settings = Settings.from_env(data_dir=tmp_path)
+    settings = Settings(
+        data_dir=base_settings.data_dir,
+        db_path=base_settings.db_path,
+        media_dir=base_settings.media_dir,
+        auth_required=False,
+    )
     app = create_app(settings=settings, property_service=None)
     app.state.scene3d_service = Scene3DService(
         state_dir=settings.data_dir,

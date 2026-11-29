@@ -11,11 +11,12 @@ from dotenv import load_dotenv
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_DIR = REPO_ROOT / "state"
 DEFAULT_GRADIUM_BASE_URL = "https://eu.api.gradium.ai/api/"
+DEFAULT_VONAGE_VERIFY_BASE_URL = "https://api.nexmo.com/v2/verify"
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Runtime configuration for SQLite DB, local object storage, and voice/property services."""
+    """Runtime configuration for SQLite DB, local object storage, auth, and voice/property services."""
 
     data_dir: Path
     db_path: Path
@@ -27,6 +28,16 @@ class Settings:
     gradium_stt_model: str = "default"
     gradium_language: str = "en,de"
     auto_transcribe_voice_memos: bool = True
+    vonage_api_key: str | None = None
+    vonage_api_secret: str | None = None
+    vonage_brand: str = "ReonicCheck"
+    vonage_verify_base_url: str = DEFAULT_VONAGE_VERIFY_BASE_URL
+    vonage_code_length: int = 6
+    vonage_channel_timeout: int = 300
+    auth_session_ttl_hours: int = 168
+    auth_otp_cooldown_seconds: int = 30
+    auth_otp_max_per_window: int = 5
+    auth_required: bool = True
 
     @classmethod
     def from_env(cls, data_dir: Path | None = None) -> Settings:
@@ -52,6 +63,20 @@ class Settings:
             "false",
             "no",
         )
+        raw_vonage_key = os.getenv("VONAGE_API_KEY", "").strip()
+        raw_vonage_secret = os.getenv("VONAGE_API_SECRET", "").strip()
+        vonage_brand = (os.getenv("VONAGE_FROM", "ReonicCheck").strip() or "ReonicCheck")[:18]
+        vonage_verify_base_url = (
+            os.getenv("VONAGE_VERIFY_BASE_URL", DEFAULT_VONAGE_VERIFY_BASE_URL).strip()
+            or DEFAULT_VONAGE_VERIFY_BASE_URL
+        ).rstrip("/")
+        raw_code_len = int(os.getenv("VONAGE_CODE_LENGTH", "6"))
+        vonage_code_length = max(4, min(10, raw_code_len))
+        raw_channel_timeout = int(os.getenv("VONAGE_CHANNEL_TIMEOUT", "300"))
+        vonage_channel_timeout = max(60, min(900, raw_channel_timeout))
+        auth_session_ttl_hours = max(1, int(os.getenv("RSC_AUTH_SESSION_TTL_HOURS", "168")))
+        auth_otp_cooldown_seconds = max(0, int(os.getenv("RSC_AUTH_OTP_COOLDOWN_SECONDS", "30")))
+        auth_otp_max_per_window = max(1, int(os.getenv("RSC_AUTH_OTP_MAX_PER_WINDOW", "5")))
         return cls(
             data_dir=base_dir,
             db_path=db_path,
@@ -63,4 +88,14 @@ class Settings:
             gradium_stt_model=gradium_stt_model,
             gradium_language=gradium_language,
             auto_transcribe_voice_memos=auto_transcribe,
+            vonage_api_key=raw_vonage_key or None,
+            vonage_api_secret=raw_vonage_secret or None,
+            vonage_brand=vonage_brand,
+            vonage_verify_base_url=vonage_verify_base_url,
+            vonage_code_length=vonage_code_length,
+            vonage_channel_timeout=vonage_channel_timeout,
+            auth_session_ttl_hours=auth_session_ttl_hours,
+            auth_otp_cooldown_seconds=auth_otp_cooldown_seconds,
+            auth_otp_max_per_window=auth_otp_max_per_window,
+            auth_required=True,
         )

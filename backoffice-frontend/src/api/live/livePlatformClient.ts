@@ -3,6 +3,7 @@
  * Talks to FastAPI REST (/api/v1/audits/*) and optional WS (/ws/platform).
  */
 
+import { getStoredAuthToken, notifyUnauthorized } from '../authClient'
 import type {
   AuditDetail,
   AuditListQuery,
@@ -43,10 +44,19 @@ export class LivePlatformClient implements PlatformClient {
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const token = getStoredAuthToken()
+    const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
     const res = await fetch(`${this.apiBase}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
       ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeader,
+        ...(init?.headers ?? {}),
+      },
     })
+    if (res.status === 401) {
+      notifyUnauthorized()
+    }
     if (!res.ok) {
       throw new Error(`API ${init?.method ?? 'GET'} ${path} failed (${res.status}): ${await res.text()}`)
     }
@@ -138,13 +148,29 @@ export class LivePlatformClient implements PlatformClient {
 
   subscribe(handler: PlatformEventHandler, auditId?: string): () => void {
     const wsBase = resolveWsBaseUrl(this.apiBase)
-    const qs = auditId ? `?audit_id=${encodeURIComponent(auditId)}` : ''
+    const params = new URLSearchParams()
+    if (auditId) params.set('audit_id', auditId)
+    const token = getStoredAuthToken()
+    if (token) params.set('token', token)
+    const qs = params.toString() ? `?${params.toString()}` : ''
     const ws = new WebSocket(`${wsBase}/ws/platform${qs}`)
     ws.onmessage = (ev) => {
       try {
-        handler(JSON.parse(String(ev.data)) as PlatformServerEvent)
+        const parsed = JSON.parse(String(ev.data)) as
+          | PlatformServerEvent
+          | { type?: string; payload?: { code?: string } }
+        if (parsed.type === 'error' && parsed.payload && 'code' in parsed.payload && parsed.payload.code === 'UNAUTHORIZED') {
+          notifyUnauthorized()
+          return
+        }
+        handler(parsed as PlatformServerEvent)
       } catch {
         // Ignore malformed frame
+      }
+    }
+    ws.onclose = (ev) => {
+      if (ev.code === 4401) {
+        notifyUnauthorized()
       }
     }
     return () => ws.close()

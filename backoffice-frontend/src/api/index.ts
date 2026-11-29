@@ -15,6 +15,7 @@ import { MockMessagingClient } from './mock/mockMessagingClient'
 import { MockPlatformClient } from './mock/mockPlatformClient'
 
 export * from './contracts'
+export * from './authClient'
 export { mockStore } from './mock/mockStore'
 
 const MODE_STORAGE_KEY = 'rsc_backoffice_api_mode_v2'

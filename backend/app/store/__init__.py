@@ -3,10 +3,12 @@
 from app.store.database import (
     HomeownerRecord,
     MediaRecord,
+    OtpChallengeRecord,
     SQLiteStore,
+    UserRecord,
+    UserSessionRecord,
     compute_checklist_summary,
     compute_flags_summary,
-    compute_is_overdue,
     to_audit_summary,
     to_thread_summary,
 )
@@ -17,11 +19,13 @@ __all__ = [
     "LocalObjectStore",
     "MediaRecord",
     "ObjectStore",
+    "OtpChallengeRecord",
     "SQLiteStore",
     "StoredObject",
+    "UserRecord",
+    "UserSessionRecord",
     "compute_checklist_summary",
     "compute_flags_summary",
-    "compute_is_overdue",
     "to_audit_summary",
     "to_thread_summary",
 ]

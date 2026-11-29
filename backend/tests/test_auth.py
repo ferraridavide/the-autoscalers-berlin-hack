@@ -1,0 +1,331 @@
+"""Tests for phone-only user accounts, Vonage Verify API v2 SMS 2FA, and backoffice route auth."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+from app.models import normalize_e164_phone
+from app.services.vonage_verify import (
+    VerifyConfigError,
+    VerifyExpiredError,
+    VerifyInvalidCodeError,
+    VerifyInvalidPhoneError,
+    VerifyRateLimitError,
+    VonageVerifyService,
+)
+
+
+class StubVerifyProvider:
+    """In-memory Vonage Verify v2 stand-in for deterministic auth flow testing."""
+
+    def __init__(self, *, expected_code: str = "123456") -> None:
+        self.expected_code = expected_code
+        self.started: list[str] = []
+        self.cancelled: list[str] = []
+        self.checked: list[tuple[str, str]] = []
+        self._active_requests: dict[str, str] = {}
+        self._seq = 0
+        self.fail_next_check_with: Exception | None = None
+
+    async def start_verification(self, phone_e164: str) -> str:
+        self._seq += 1
+        req_id = f"vonage_req_{self._seq}"
+        self.started.append(phone_e164)
+        self._active_requests[req_id] = phone_e164
+        return req_id
+
+    async def check_verification(self, request_id: str, code: str) -> bool:
+        self.checked.append((request_id, code))
+        if self.fail_next_check_with is not None:
+            exc = self.fail_next_check_with
+            self.fail_next_check_with = None
+            raise exc
+        if request_id not in self._active_requests:
+            raise VerifyExpiredError("Request expired or unknown.")
+        if code != self.expected_code:
+            raise VerifyInvalidCodeError("Incorrect verification code. Please try again.")
+        del self._active_requests[request_id]
+        return True
+
+    async def cancel_verification(self, request_id: str) -> None:
+        self.cancelled.append(request_id)
+        self._active_requests.pop(request_id, None)
+
+
+def _auth_settings(
+    tmp_path: Path,
+    *,
+    cooldown_s: int = 30,
+    max_per_window: int = 5,
+    ttl_hours: int = 168,
+) -> Settings:
+    return Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "app.db",
+        media_dir=tmp_path / "media",
+        auto_enrich_property=False,
+        auth_required=True,
+        auth_otp_cooldown_seconds=cooldown_s,
+        auth_otp_max_per_window=max_per_window,
+        auth_session_ttl_hours=ttl_hours,
+    )
+
+
+def test_normalize_e164_phone_validation() -> None:
+    assert normalize_e164_phone("+49 151-2345 6789") == "+4915123456789"
+    assert normalize_e164_phone("0049 151 2345 6789") == "+4915123456789"
+    assert normalize_e164_phone("4915123456789") == "+4915123456789"
+
+    for bad in ("", "1234", "+0123456789", "abc", "+491234567890123456"):
+        with pytest.raises(ValueError):
+            normalize_e164_phone(bad)
+
+
+def test_vonage_verify_v2_http_contract_and_error_mapping() -> None:
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.method == "POST" and request.url.path == "/v2/verify":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["workflow"][0]["to"] == "4999999999":
+                return httpx.Response(422, json={"detail": "Invalid number"})
+            if body["workflow"][0]["to"] == "4988888888":
+                return httpx.Response(409, json={"detail": "Concurrent verification"})
+            return httpx.Response(202, json={"request_id": "req-abc-123"})
+        if request.method == "POST" and request.url.path == "/v2/verify/req-abc-123":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["code"] == "654321":
+                return httpx.Response(200, json={"request_id": "req-abc-123", "status": "completed"})
+            if body["code"] == "000000":
+                return httpx.Response(400, json={"detail": "The code provided does not match"})
+            if body["code"] == "999999":
+                return httpx.Response(410, json={"detail": "Too many attempts"})
+        if request.method == "DELETE" and request.url.path == "/v2/verify/req-abc-123":
+            return httpx.Response(204)
+        return httpx.Response(404, json={"detail": "Not found"})
+
+    service = VonageVerifyService(
+        api_key="my_key",
+        api_secret="my_secret",
+        brand="ReonicCheck",
+        base_url="https://api.nexmo.com/v2/verify",
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def _run() -> None:
+        req_id = await service.start_verification("+4915123456789")
+        assert req_id == "req-abc-123"
+
+        # Verify HTTP Basic Auth header & E.164 digits without '+'
+        start_req = seen_requests[0]
+        expected_auth = "Basic " + base64.b64encode(b"my_key:my_secret").decode("ascii")
+        assert start_req.headers["authorization"] == expected_auth
+        payload = json.loads(start_req.content.decode("utf-8"))
+        assert payload["brand"] == "ReonicCheck"
+        assert payload["workflow"] == [{"channel": "sms", "to": "4915123456789"}]
+
+        assert await service.check_verification("req-abc-123", "654321") is True
+
+        with pytest.raises(VerifyInvalidCodeError):
+            await service.check_verification("req-abc-123", "000000")
+
+        with pytest.raises(VerifyExpiredError):
+            await service.check_verification("req-abc-123", "999999")
+
+        with pytest.raises(VerifyInvalidPhoneError):
+            await service.start_verification("+4999999999")
+
+        with pytest.raises(VerifyRateLimitError):
+            await service.start_verification("+4988888888")
+
+        await service.cancel_verification("req-abc-123")
+
+        missing_creds = VonageVerifyService(api_key=None, api_secret=None)
+        with pytest.raises(VerifyConfigError):
+            await missing_creds.start_verification("+4915123456789")
+
+    asyncio.run(_run())
+
+
+def test_phone_only_vonage_2fa_full_flow_and_route_protection(tmp_path: Path) -> None:
+    stub = StubVerifyProvider(expected_code="246810")
+    app = create_app(
+        settings=_auth_settings(tmp_path, cooldown_s=0),
+        property_service=None,
+        verify_service=stub,
+    )
+
+    with TestClient(app) as client:
+        # 1. Unauthenticated requests to backoffice routes & WS are rejected
+        assert client.get("/api/v1/audits").status_code == 401
+        assert client.get("/api/v1/messaging/online-phones").status_code == 401
+        assert client.get("/api/v1/scenes3d/config").status_code == 401
+        assert client.get("/api/v1/auth/me").status_code == 401
+
+        with client.websocket_connect("/ws/platform") as ws_unauth:
+            err = ws_unauth.receive_json()
+            assert err["type"] == "error"
+            assert err["payload"]["code"] == "UNAUTHORIZED"
+
+        # Invalid phone rejected with 422
+        bad_phone = client.post("/api/v1/auth/otp/start", json={"phone_number": "123"})
+        assert bad_phone.status_code == 422
+
+        # 2. Start OTP challenge
+        start_res = client.post(
+            "/api/v1/auth/otp/start",
+            json={"phone_number": "+49 151 2345 6789"},
+        )
+        assert start_res.status_code == 200, start_res.text
+        challenge = start_res.json()
+        assert challenge["phone_number"] == "+4915123456789"
+        assert challenge["channel"] == "sms"
+        assert stub.started == ["+4915123456789"]
+
+        # 3. Wrong OTP fails with 401 and does not create a user account
+        wrong_res = client.post(
+            "/api/v1/auth/otp/verify",
+            json={
+                "challenge_id": challenge["challenge_id"],
+                "phone_number": "+4915123456789",
+                "code": "111111",
+            },
+        )
+        assert wrong_res.status_code == 401
+
+        # 4. Correct OTP creates phone-only account & returns bearer token
+        verify_res = client.post(
+            "/api/v1/auth/otp/verify",
+            json={
+                "challenge_id": challenge["challenge_id"],
+                "phone_number": "+49 151 2345 6789",
+                "code": "246810",
+            },
+        )
+        assert verify_res.status_code == 200, verify_res.text
+        session_data = verify_res.json()
+        assert session_data["is_new_account"] is True
+        assert session_data["token_type"] == "bearer"
+        assert session_data["user"]["phone_number"] == "+4915123456789"
+        token = session_data["access_token"]
+        user_id = session_data["user"]["user_id"]
+        assert token.startswith("usr_")
+
+        # Ensure raw token is NOT stored in plaintext in SQLite (hashed only)
+        raw_rows = app.state.container.store._conn.execute(
+            "SELECT token_hash FROM user_sessions"
+        ).fetchall()
+        assert len(raw_rows) == 1
+        assert raw_rows[0]["token_hash"] != token
+
+        # 5. Replay of already-verified challenge is rejected (409)
+        replay_res = client.post(
+            "/api/v1/auth/otp/verify",
+            json={
+                "challenge_id": challenge["challenge_id"],
+                "phone_number": "+4915123456789",
+                "code": "246810",
+            },
+        )
+        assert replay_res.status_code == 409
+
+        # 6. Authenticated requests succeed across REST & WS
+        headers = {"Authorization": f"Bearer {token}"}
+        me_res = client.get("/api/v1/auth/me", headers=headers)
+        assert me_res.status_code == 200
+        assert me_res.json()["user"]["user_id"] == user_id
+        assert me_res.json()["user"]["phone_number"] == "+4915123456789"
+
+        assert client.get("/api/v1/audits", headers=headers).status_code == 200
+        assert client.get("/api/v1/messaging/online-phones", headers=headers).status_code == 200
+        assert client.get("/api/v1/scenes3d/config", headers=headers).status_code == 200
+
+        with client.websocket_connect(f"/ws/platform?token={token}") as ws_auth:
+            ws_auth.send_json({"type": "ping"})
+            pong = ws_auth.receive_json()
+            assert pong["type"] == "pong"
+
+        # 7. Returning login reuses same user_id with is_new_account=False
+        start_2 = client.post(
+            "/api/v1/auth/otp/start", json={"phone_number": "+4915123456789"}
+        ).json()
+        verify_2 = client.post(
+            "/api/v1/auth/otp/verify",
+            json={
+                "challenge_id": start_2["challenge_id"],
+                "phone_number": "+4915123456789",
+                "code": "246810",
+            },
+        )
+        assert verify_2.status_code == 200
+        assert verify_2.json()["is_new_account"] is False
+        assert verify_2.json()["user"]["user_id"] == user_id
+        token_2 = verify_2.json()["access_token"]
+
+        # 8. Logout revokes only token 1, keeping token 2 valid
+        logout_res = client.post("/api/v1/auth/logout", headers=headers)
+        assert logout_res.status_code == 200
+        assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+        assert client.get("/api/v1/audits", headers=headers).status_code == 401
+        assert (
+            client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token_2}"}).status_code
+            == 200
+        )
+
+
+def test_otp_cooldown_rate_limit_and_homeowner_audit_creation(tmp_path: Path) -> None:
+    stub = StubVerifyProvider(expected_code="123456")
+    app = create_app(
+        settings=_auth_settings(tmp_path, cooldown_s=30, max_per_window=2),
+        property_service=None,
+        verify_service=stub,
+    )
+
+    with TestClient(app) as client:
+        # First OTP start succeeds
+        r1 = client.post("/api/v1/auth/otp/start", json={"phone_number": "+491701112233"})
+        assert r1.status_code == 200
+
+        # Immediate resend hits 30s cooldown (429)
+        r2 = client.post("/api/v1/auth/otp/start", json={"phone_number": "+491701112233"})
+        assert r2.status_code == 429
+        assert "retry-after" in r2.headers
+
+        # Homeowner demo audit creation works with valid X-Homeowner-Token, rejected without it
+        audit_payload = {
+            "homeowner_phone": "+491709998877",
+            "address": "Birkenweg 14, Berlin",
+            "enrich_property": False,
+        }
+        assert client.post("/api/v1/audits", json=audit_payload).status_code == 401
+
+        reg = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+491709998877", "display_name": "Fam. Becker"},
+        ).json()
+        # Wrong homeowner token rejected
+        assert (
+            client.post(
+                "/api/v1/audits",
+                json=audit_payload,
+                headers={"X-Homeowner-Token": "wrong_tok"},
+            ).status_code
+            == 401
+        )
+        # Valid matching homeowner token accepted
+        created = client.post(
+            "/api/v1/audits",
+            json=audit_payload,
+            headers={"X-Homeowner-Token": reg["session_token"]},
+        )
+        assert created.status_code == 201, created.text

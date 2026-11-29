@@ -14,8 +14,16 @@ from app.agent.interface import SessionAgent
 from app.config import Settings
 from app.deps import AppContainer
 from app.models import Check
-from app.routes import audits_router, media_router, messaging_router, scenes3d_router, voice_router
-from app.services import PropertyIntelProvider, VoiceTranscriptionProvider
+from app.routes import (
+    audits_router,
+    auth_router,
+    media_router,
+    messaging_router,
+    scenes3d_router,
+    voice_router,
+)
+from app.services import PropertyIntelProvider, VerifyProvider, VoiceTranscriptionProvider
+from app.telemetry import flush_telemetry, get_telemetry_status, init_telemetry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "fixtures"
@@ -27,6 +35,7 @@ def create_app(
     agent: SessionAgent | None = None,
     property_service: PropertyIntelProvider | None = ...,  # type: ignore[assignment]
     voice_service: VoiceTranscriptionProvider | None = ...,  # type: ignore[assignment]
+    verify_service: VerifyProvider | None = ...,  # type: ignore[assignment]
 ) -> FastAPI:
     """Build a configured FastAPI application with SQLite + local object storage + WS hub."""
     container = AppContainer.build(
@@ -34,6 +43,7 @@ def create_app(
         agent=agent,
         property_service=property_service,
         voice_service=voice_service,
+        verify_service=verify_service,
     )
 
     @asynccontextmanager
@@ -42,6 +52,7 @@ def create_app(
         try:
             yield
         finally:
+            flush_telemetry()
             container.close()
 
     application = FastAPI(
@@ -69,6 +80,7 @@ def create_app(
             "phase": 1,
             "db_path": str(container.settings.db_path),
             "media_dir": str(container.settings.media_dir),
+            "telemetry": get_telemetry_status(),
         }
 
     @application.get("/fixtures/{name}")
@@ -85,11 +97,14 @@ def create_app(
             return Check.model_validate(data).model_dump(mode="json")
         return data
 
+    application.include_router(auth_router)
     application.include_router(messaging_router)
     application.include_router(media_router)
     application.include_router(audits_router)
     application.include_router(scenes3d_router)
     application.include_router(voice_router)
+
+    init_telemetry(application)
 
     return application
 

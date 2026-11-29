@@ -170,6 +170,7 @@ def _settings(tmp_path: Path) -> Settings:
         media_dir=tmp_path / "media",
         auto_enrich_property=False,
         auto_transcribe_voice_memos=True,
+        auth_required=False,
     )
 
 
@@ -183,7 +184,6 @@ def test_whatsapp_ws_voice_memo_flow_file_storage_and_sqlite_persistence(tmp_pat
         property_service=None,
         voice_service=voice_stub,
     )
-    deadline = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
     wav_bytes = _make_wav_bytes(duration_s=0.6)
 
     with TestClient(app) as client:
@@ -348,7 +348,6 @@ def test_rest_voice_memo_endpoint_idempotency_and_error_retry(tmp_path: Path) ->
         property_service=None,
         voice_service=voice_stub,
     )
-    deadline = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
     wav_bytes = _make_wav_bytes(duration_s=0.4)
 
     with TestClient(app) as client:
@@ -445,7 +444,6 @@ def test_paused_agent_still_transcribes_homeowner_voice_memo(tmp_path: Path) -> 
         property_service=None,
         voice_service=voice_stub,
     )
-    deadline = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
 
     with TestClient(app) as client:
         reg = client.post(

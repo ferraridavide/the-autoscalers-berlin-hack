@@ -591,3 +591,46 @@ export interface PlatformClient {
   revertDecision(auditId: string): Promise<AuditDetail>
   subscribe(handler: PlatformEventHandler, auditId?: string): () => void
 }
+
+// ---------------------------------------------------------------------------
+// Backoffice Phone-Only Accounts & Vonage Verify 2FA Contracts
+// ---------------------------------------------------------------------------
+
+export interface AuthUser {
+  user_id: string
+  phone_number: string
+  created_at: string
+  last_login_at?: string | null
+}
+
+export interface AuthOtpStartRequest {
+  phone_number: string
+}
+
+export interface AuthOtpStartResponse {
+  challenge_id: string
+  phone_number: string
+  channel: 'sms'
+  code_length: number
+  expires_in_seconds: number
+  resend_after_seconds: number
+}
+
+export interface AuthOtpVerifyRequest {
+  challenge_id: string
+  phone_number: string
+  code: string
+}
+
+export interface AuthSessionResponse {
+  access_token: string
+  token_type: 'bearer'
+  expires_at: string
+  is_new_account: boolean
+  user: AuthUser
+}
+
+export interface AuthMeResponse {
+  user: AuthUser
+  expires_at: string
+}

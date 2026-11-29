@@ -7,6 +7,7 @@ build against these models. Keep frontend/src/types.ts in sync with any updates.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -865,3 +866,59 @@ class VoiceTranscriptionListResponse(BaseModel):
 class TranscribeVoiceMemoRequest(BaseModel):
     language: str | None = None
     force: bool = False
+
+
+# -- Backoffice Phone-Only User Accounts & Vonage 2FA Auth ------------------
+
+_E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+
+
+def normalize_e164_phone(phone: str) -> str:
+    """Normalize and strictly validate an international E.164 phone number (+ followed by 8-15 digits)."""
+    cleaned = normalize_phone_number(phone)
+    if not cleaned.startswith("+") and cleaned.isdigit():
+        cleaned = f"+{cleaned}"
+    if not _E164_RE.match(cleaned):
+        raise ValueError(
+            "Phone number must be a valid international E.164 number (e.g. +4915123456789)."
+        )
+    return cleaned
+
+
+class AuthUser(BaseModel):
+    user_id: str
+    phone_number: str
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+class AuthOtpStartRequest(BaseModel):
+    phone_number: str
+
+
+class AuthOtpStartResponse(BaseModel):
+    challenge_id: str
+    phone_number: str
+    channel: Literal["sms"] = "sms"
+    code_length: int = 6
+    expires_in_seconds: int = 300
+    resend_after_seconds: int = 30
+
+
+class AuthOtpVerifyRequest(BaseModel):
+    challenge_id: str
+    phone_number: str
+    code: str
+
+
+class AuthSessionResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime
+    is_new_account: bool
+    user: AuthUser
+
+
+class AuthMeResponse(BaseModel):
+    user: AuthUser
+    expires_at: datetime

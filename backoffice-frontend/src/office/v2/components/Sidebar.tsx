@@ -1,120 +1,74 @@
-import { Link } from 'react-router-dom'
+import { useMemo, useState } from 'react'
 import {
-  Activity,
-  Box,
   LayoutDashboard,
+  List,
+  LogOut,
+  Map as MapIcon,
   MapPin,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
-  RefreshCw,
-  Search,
-  Smartphone,
+  Phone,
   Sun,
+  User,
   X,
 } from 'lucide-react'
-import type { ApiMode } from '../../../api/contracts'
-import type { NavSection, ProjectFilters } from '../types'
+import type { AuditStatus, AuditSummary } from '../../../api/contracts'
+import type { NavSection } from '../types'
+import { extractCityOrStreet, getStatusMeta } from '../utils/formatters'
 
-export interface SidebarQuickCounts {
-  active: number
-  overdue: number
-  due24h: number
-  readyForReview: number
-  onlineCount: number
-}
+type SidebarFilterKey = 'all' | AuditStatus
+
+const SIDEBAR_STATUS_ORDER: Array<{ key: AuditStatus; label: string; dotClass: string }> = [
+  { key: 'in_progress', label: 'In progress', dotClass: 'bg-sky-500' },
+  { key: 'submitted', label: 'Ready for review', dotClass: 'bg-amber-500' },
+  { key: 'more_requested', label: 'More requested', dotClass: 'bg-orange-500' },
+  { key: 'pending_contact', label: 'Pending contact', dotClass: 'bg-slate-400' },
+  { key: 'approved', label: 'Approved', dotClass: 'bg-emerald-500' },
+  { key: 'call', label: 'Call scheduled', dotClass: 'bg-indigo-500' },
+  { key: 'visit', label: 'Site visit', dotClass: 'bg-rose-500' },
+]
 
 export interface SidebarProps {
   activeSection: NavSection
-  activeFilters?: ProjectFilters
-  counts: SidebarQuickCounts
+  audits: AuditSummary[]
+  selectedAuditId: string | null
   collapsed: boolean
   onToggleCollapse: () => void
   mobileOpen: boolean
   onCloseMobile: () => void
   onSelectSection: (section: NavSection) => void
-  onQuickFilter: (patch: Partial<ProjectFilters>) => void
-  onOpenNewAudit: () => void
-  onOpenCommandPalette: () => void
-  apiMode: ApiMode
-  wsConnected?: boolean
-  onSwitchApiMode?: (nextMode: ApiMode) => void
-  onRefresh?: () => void
-  isRefreshing?: boolean
-}
-
-interface QuickFilterItem {
-  id: string
-  label: string
-  count: number
-  dotClass: string
-  pulse?: boolean
-  activeBadgeClass: string
-  isActive: (filters?: ProjectFilters) => boolean
-  patch: Partial<ProjectFilters>
+  onSelectProject: (auditId: string) => void
+  userPhone?: string | null
+  onLogout?: () => void
 }
 
 export function Sidebar({
   activeSection,
-  activeFilters,
-  counts,
+  audits,
+  selectedAuditId,
   collapsed,
   onToggleCollapse,
   mobileOpen,
   onCloseMobile,
   onSelectSection,
-  onQuickFilter,
-  onOpenNewAudit,
-  onOpenCommandPalette,
-  apiMode,
-  wsConnected = false,
-  onSwitchApiMode,
-  onRefresh,
-  isRefreshing = false,
+  onSelectProject,
+  userPhone = null,
+  onLogout,
 }: SidebarProps) {
-  const quickFilters: QuickFilterItem[] = [
-    {
-      id: 'overdue',
-      label: 'Overdue SLA',
-      count: counts.overdue,
-      dotClass: 'bg-rose-500',
-      activeBadgeClass: 'bg-rose-50 text-rose-700',
-      isActive: (f) => f?.deadline === 'overdue',
-      patch: { deadline: 'overdue', status: 'all', onlineOnly: false, risk: 'all' },
-    },
-    {
-      id: 'due_24h',
-      label: 'Due < 24h',
-      count: counts.due24h,
-      dotClass: 'bg-amber-500',
-      activeBadgeClass: 'bg-amber-50 text-amber-800',
-      isActive: (f) => f?.deadline === 'due_24h',
-      patch: { deadline: 'due_24h', status: 'all', onlineOnly: false, risk: 'all' },
-    },
-    {
-      id: 'ready',
-      label: 'Ready to Review',
-      count: counts.readyForReview,
-      dotClass: 'bg-emerald-500',
-      activeBadgeClass: 'bg-emerald-50 text-emerald-700',
-      isActive: (f) => f?.status === 'submitted',
-      patch: { status: 'submitted', deadline: 'all', onlineOnly: false, risk: 'all' },
-    },
-    {
-      id: 'online',
-      label: 'Online Now',
-      count: counts.onlineCount,
-      dotClass: 'bg-emerald-500',
-      pulse: counts.onlineCount > 0,
-      activeBadgeClass: 'bg-emerald-50 text-emerald-700',
-      isActive: (f) => Boolean(f?.onlineOnly),
-      patch: { onlineOnly: true, status: 'all', deadline: 'all', risk: 'all' },
-    },
-  ]
+  const [statusFilter, setStatusFilter] = useState<SidebarFilterKey>('all')
 
-  const isMac =
-    typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform)
-  const shortcutLabel = isMac ? '⌘K' : 'Ctrl K'
+  const filterCounts = useMemo(() => {
+    const counts = new Map<AuditStatus, number>()
+    for (const a of audits) {
+      counts.set(a.status, (counts.get(a.status) ?? 0) + 1)
+    }
+    return counts
+  }, [audits])
+
+  const filteredAudits = useMemo(() => {
+    if (statusFilter === 'all') return audits
+    return audits.filter((a) => a.status === statusFilter)
+  }, [audits, statusFilter])
 
   function renderNavBody(isCompact: boolean, isMobileDrawer: boolean) {
     const handleNav = (section: NavSection) => {
@@ -184,316 +138,238 @@ export function Sidebar({
             >
               <X className="h-4 w-4" />
             </button>
+          ) : (
+            !isCompact && (
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                title="Collapse sidebar"
+                aria-label="Collapse sidebar"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+              >
+                <PanelLeftClose className="h-4 w-4" />
+              </button>
+            )
           )}
         </div>
 
-        {/* Primary CTA + Command Palette Trigger */}
-        <div className={`shrink-0 space-y-2 border-b border-slate-100 p-3 ${isCompact ? 'px-2.5' : ''}`}>
+        {/* Primary Navigation: Dashboard + Map */}
+        <nav aria-label="Primary navigation" className="shrink-0 space-y-1 border-b border-slate-100 px-2.5 py-3">
           <button
             type="button"
-            onClick={handleNew}
-            title="New Audit"
-            aria-label="Start new audit"
-            className={`flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50 ${
-              isCompact ? 'px-0' : 'px-3'
-            }`}
+            onClick={() => handleNav('dashboard')}
+            title="Dashboard"
+            className={navItemClass(isDashboardActive)}
           >
-            <Plus className="h-3.5 w-3.5 shrink-0" />
-            {!isCompact && <span>New Audit</span>}
+            <LayoutDashboard
+              className={`h-4 w-4 shrink-0 ${
+                isDashboardActive
+                  ? 'text-emerald-600'
+                  : 'text-slate-400 group-hover:text-slate-600'
+              }`}
+            />
+            {!isCompact && <span className="flex-1 truncate text-left">Dashboard</span>}
           </button>
 
           <button
             type="button"
-            onClick={handleCmd}
-            title={`Search & Jump (${shortcutLabel})`}
-            aria-label="Open command palette"
-            className={`flex w-full items-center rounded-lg border border-slate-200/90 bg-slate-50/80 py-1.5 text-xs text-slate-500 transition-colors hover:border-slate-300 hover:bg-slate-100/70 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
-              isCompact ? 'justify-center px-0' : 'justify-between px-2.5'
-            }`}
+            onClick={() => handleNav('projects')}
+            title="Map"
+            className={navItemClass(isMapActive)}
           >
-            <span className="flex items-center gap-2">
-              <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              {!isCompact && <span>Search / Jump</span>}
-            </span>
-            {!isCompact && (
-              <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
-                {shortcutLabel}
-              </kbd>
-            )}
+            <MapIcon
+              className={`h-4 w-4 shrink-0 ${
+                isMapActive
+                  ? 'text-emerald-600'
+                  : 'text-slate-400 group-hover:text-slate-600'
+              }`}
+            />
+            {!isCompact && <span className="flex-1 truncate text-left">Map</span>}
           </button>
-        </div>
 
-        {/* Navigation Groups */}
-        <nav
-          aria-label="Primary navigation"
-          className="rsc-scrollbar flex-1 space-y-5 overflow-y-auto px-2.5 py-4"
-        >
-          {/* Operations */}
-          <div className="space-y-1">
-            {!isCompact && (
-              <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Operations
-              </p>
-            )}
-
+          {isCompact && (
             <button
               type="button"
-              onClick={() => handleNav('dashboard')}
-              title="Dashboard"
-              className={navItemClass(activeSection === 'dashboard')}
+              onClick={onToggleCollapse}
+              title={`Projects (${audits.length}) — expand to browse`}
+              aria-label="Expand sidebar to view project list"
+              className={navItemClass(Boolean(selectedAuditId))}
             >
-              <LayoutDashboard
+              <List
                 className={`h-4 w-4 shrink-0 ${
-                  activeSection === 'dashboard'
+                  selectedAuditId
                     ? 'text-emerald-600'
                     : 'text-slate-400 group-hover:text-slate-600'
                 }`}
               />
-              {!isCompact && <span className="flex-1 truncate text-left">Dashboard</span>}
             </button>
-
-            <button
-              type="button"
-              onClick={() => handleNav('projects')}
-              title={`Projects (${counts.active} active${counts.overdue > 0 ? `, ${counts.overdue} overdue` : ''})`}
-              className={navItemClass(activeSection === 'projects')}
-            >
-              <MapPin
-                className={`h-4 w-4 shrink-0 ${
-                  activeSection === 'projects'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400 group-hover:text-slate-600'
-                }`}
-              />
-              {!isCompact && (
-                <>
-                  <span className="flex-1 truncate text-left">Projects</span>
-                  <span className="flex shrink-0 items-center gap-1">
-                    {counts.overdue > 0 && (
-                      <span
-                        title={`${counts.overdue} overdue`}
-                        className="rsc-num rounded-full bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-rose-700"
-                      >
-                        {counts.overdue}
-                      </span>
-                    )}
-                    <span className="rsc-num rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-slate-600">
-                      {counts.active}
-                    </span>
-                  </span>
-                </>
-              )}
-              {isCompact && counts.overdue > 0 && (
-                <span
-                  aria-label={`${counts.overdue} overdue projects`}
-                  className="absolute top-1.5 right-2 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white"
-                />
-              )}
-            </button>
-
-            {/* Quick Filters under Projects (expanded only) */}
-            {!isCompact && (
-              <div className="mt-1 ml-3 space-y-0.5 border-l border-slate-200/80 pl-2.5 pt-0.5">
-                <p className="px-2 pb-0.5 text-[10px] font-medium uppercase tracking-wider text-slate-400">
-                  Quick Filters
-                </p>
-                {quickFilters.map((qf) => {
-                  const isActive = activeSection === 'projects' && qf.isActive(activeFilters)
-                  return (
-                    <button
-                      key={qf.id}
-                      type="button"
-                      onClick={() => handleQuick(qf.patch)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
-                        isActive
-                          ? 'bg-slate-100 font-semibold text-slate-900'
-                          : 'font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-                      }`}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                          {qf.pulse && (
-                            <span
-                              className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${qf.dotClass}`}
-                            />
-                          )}
-                          <span className={`relative inline-flex h-1.5 w-1.5 rounded-full ${qf.dotClass}`} />
-                        </span>
-                        <span className="truncate">{qf.label}</span>
-                      </span>
-                      <span
-                        className={`rsc-num shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none ${
-                          qf.count > 0 ? qf.activeBadgeClass : 'text-slate-400'
-                        }`}
-                      >
-                        {qf.count}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Platform Tools */}
-          <div className="space-y-1">
-            {!isCompact && (
-              <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Platform Tools
-              </p>
-            )}
-
-            <button
-              type="button"
-              onClick={() => handleNav('3d')}
-              title="3D Site Tours"
-              className={navItemClass(activeSection === '3d')}
-            >
-              <Box
-                className={`h-4 w-4 shrink-0 ${
-                  activeSection === '3d'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400 group-hover:text-slate-600'
-                }`}
-              />
-              {!isCompact && <span className="flex-1 truncate text-left">3D Site Tours</span>}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleNav('eval')}
-              title="AI Quality Evals"
-              className={navItemClass(activeSection === 'eval')}
-            >
-              <Activity
-                className={`h-4 w-4 shrink-0 ${
-                  activeSection === 'eval'
-                    ? 'text-emerald-600'
-                    : 'text-slate-400 group-hover:text-slate-600'
-                }`}
-              />
-              {!isCompact && <span className="flex-1 truncate text-left">AI Quality Evals</span>}
-            </button>
-          </div>
+          )}
         </nav>
 
-        {/* Bottom Status & Collapse Controls */}
-        <div className="shrink-0 space-y-2 border-t border-slate-200/90 p-2.5">
-          {/* Live / Mock Status + Refresh */}
-          {!isCompact ? (
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                  {apiMode === 'live' && wsConnected && (
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
-                  )}
-                  <span
-                    className={`relative inline-flex h-2 w-2 rounded-full ${
-                      apiMode === 'mock'
-                        ? 'bg-indigo-500'
-                        : wsConnected
-                          ? 'bg-emerald-500'
-                          : 'bg-amber-400'
-                    }`}
-                  />
-                </span>
-                <div className="min-w-0">
-                  <p className="truncate text-[11px] font-semibold text-slate-700">
-                    {apiMode === 'live' ? 'Live API' : 'Mock Mode'}
-                  </p>
-                  <p className="truncate text-[10px] text-slate-400">
-                    {apiMode === 'mock'
-                      ? 'Local demo store'
-                      : wsConnected
-                        ? 'Stream connected'
-                        : 'Polling / syncing'}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1">
-                {onSwitchApiMode && (
-                  <button
-                    type="button"
-                    onClick={() => onSwitchApiMode(apiMode === 'live' ? 'mock' : 'live')}
-                    title={`Switch to ${apiMode === 'live' ? 'Mock' : 'Live'} API`}
-                    className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
-                  >
-                    {apiMode === 'live' ? 'Mock' : 'Live'}
-                  </button>
-                )}
-                {onRefresh && (
-                  <button
-                    type="button"
-                    onClick={onRefresh}
-                    title="Refresh data"
-                    aria-label="Refresh audits"
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-200/70 hover:text-slate-800"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                  </button>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-col items-center gap-1.5">
-              <span
-                title={
-                  apiMode === 'mock'
-                    ? 'Mock Mode (local demo)'
-                    : wsConnected
-                      ? 'Live API · Stream connected'
-                      : 'Live API · Syncing'
-                }
-                className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-slate-50"
-              >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    apiMode === 'mock'
-                      ? 'bg-indigo-500'
-                      : wsConnected
-                        ? 'bg-emerald-500'
-                        : 'bg-amber-400'
-                  }`}
-                />
+        {/* Project List */}
+        {!isCompact ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="flex shrink-0 items-center justify-between px-4 pt-3 pb-1.5">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Projects
+              </span>
+              <span className="rsc-num rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-slate-600">
+                {filteredAudits.length}
               </span>
             </div>
-          )}
 
-          {/* Homeowner App Preview + Collapse Toggle */}
-          <div
-            className={`flex items-center ${
-              isCompact ? 'flex-col gap-1.5' : 'justify-between gap-1 px-0.5'
-            }`}
-          >
-            <Link
-              to="/home/demo-token-becker"
-              title="Open Homeowner App Preview"
-              className={`inline-flex items-center gap-1.5 rounded-lg py-1.5 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 ${
-                isCompact ? 'justify-center px-2' : 'px-2'
-              }`}
-            >
-              <Smartphone className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              {!isCompact && <span>Homeowner App</span>}
-            </Link>
+            {/* Status Filter Pills */}
+            <div className="flex shrink-0 flex-wrap gap-1 px-2.5 pb-2">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                  statusFilter === 'all'
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
+                }`}
+              >
+                <span>All</span>
+                <span className="rsc-num opacity-75">{audits.length}</span>
+              </button>
 
+              {SIDEBAR_STATUS_ORDER.map((opt) => {
+                const count = filterCounts.get(opt.key) ?? 0
+                if (count === 0) return null
+                const active = statusFilter === opt.key
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setStatusFilter(opt.key)}
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                      active
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${opt.dotClass}`} />
+                    <span>{opt.label}</span>
+                    <span className="rsc-num opacity-75">{count}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="rsc-scrollbar flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-3">
+              {filteredAudits.length === 0 ? (
+                <p className="px-2 py-4 text-center text-[11px] text-slate-400">
+                  No projects
+                </p>
+              ) : (
+                filteredAudits.map((audit) => {
+                  const isActive =
+                    activeSection === 'projects' && selectedAuditId === audit.audit_id
+                  const parsedAddr = extractCityOrStreet(audit.address)
+                  const statusMeta = getStatusMeta(audit.status)
+                  const subtitle =
+                    audit.homeowner_name || audit.homeowner_phone || parsedAddr.city || ''
+
+                  return (
+                    <button
+                      key={audit.audit_id}
+                      type="button"
+                      onClick={() => handleProjectClick(audit.audit_id)}
+                      title={`${audit.address} · ${statusMeta.label}`}
+                      className={`group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
+                        isActive
+                          ? 'bg-emerald-50/90 text-emerald-900 ring-1 ring-inset ring-emerald-200/80'
+                          : 'text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
+                      }`}
+                    >
+                      <span
+                        className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <MapPin
+                            className={`h-3 w-3 shrink-0 ${
+                              isActive ? 'text-emerald-600' : 'text-slate-400'
+                            }`}
+                          />
+                          <p
+                            className={`truncate text-xs leading-snug ${
+                              isActive ? 'font-semibold text-emerald-900' : 'font-medium text-slate-800'
+                            }`}
+                          >
+                            {parsedAddr.street}
+                          </p>
+                        </div>
+                        {subtitle && (
+                          <div className="mt-0.5 flex items-center gap-1">
+                            <User className="h-3 w-3 shrink-0 text-slate-400" />
+                            <p className="truncate text-[10.5px] leading-snug text-slate-400">
+                              {subtitle}
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+
+            {userPhone && (
+              <div className="shrink-0 border-t border-slate-200/90 p-2.5">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-50 text-emerald-600">
+                      <Phone className="h-3.5 w-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate font-mono text-[11px] font-semibold text-slate-800">
+                        {userPhone}
+                      </p>
+                      <p className="truncate text-[10px] text-slate-400">Vonage 2FA verified</p>
+                    </div>
+                  </div>
+                  {onLogout && (
+                    <button
+                      type="button"
+                      onClick={onLogout}
+                      title="Sign out"
+                      aria-label="Sign out"
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 border-t border-slate-100 p-2.5">
+            {userPhone && onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                title={`Signed in as ${userPhone} — Sign out`}
+                aria-label="Sign out"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 cursor-pointer"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
             {!isMobileDrawer && (
               <button
                 type="button"
                 onClick={onToggleCollapse}
-                title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
               >
-                {collapsed ? (
-                  <PanelLeftOpen className="h-4 w-4" />
-                ) : (
-                  <PanelLeftClose className="h-4 w-4" />
-                )}
+                <PanelLeftOpen className="h-4 w-4" />
               </button>
             )}
           </div>
-        </div>
+        )}
       </div>
     )
   }
