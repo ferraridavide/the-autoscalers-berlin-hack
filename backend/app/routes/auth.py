@@ -10,6 +10,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from app.config import DEMO_BACKOFFICE_PHONE
 from app.deps import (
     AUTH_COOKIE_NAME,
     AppContainer,
@@ -422,6 +423,50 @@ async def verify_otp_login(
         metadata={"user_id": user.user_id, "is_new_account": is_new_account},
     )
 
+    return AuthSessionResponse(
+        access_token=raw_token,
+        token_type="bearer",
+        expires_at=session.expires_at,
+        is_new_account=is_new_account,
+        user=_to_auth_user(user),
+    )
+
+
+@router.post("/demo-login", response_model=AuthSessionResponse)
+def demo_login(
+    request: Request,
+    response: Response,
+    container: AppContainer = Depends(get_container),
+) -> AuthSessionResponse:
+    """Issue a real backoffice session for the dedicated demo reviewer account when enabled."""
+    if not container.settings.demo_auth_skip_enabled:
+        emit_security_event(
+            "auth.demo_login_disabled",
+            outcome="denied",
+            actor=DEMO_BACKOFFICE_PHONE,
+            detail="Demo 2FA skip attempted while RSC_DEMO_AUTH_SKIP is disabled",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Demo 2FA skip is disabled.",
+        )
+
+    user, is_new_account = container.store.upsert_user_on_login(DEMO_BACKOFFICE_PHONE)
+    raw_token, session = container.store.create_user_session(
+        user.user_id, ttl_hours=container.settings.auth_session_ttl_hours
+    )
+    _set_session_cookie(
+        response,
+        request,
+        raw_token,
+        max_age_seconds=container.settings.auth_session_ttl_hours * 3600,
+    )
+    emit_security_event(
+        "auth.demo_login_success",
+        outcome="ok",
+        actor=DEMO_BACKOFFICE_PHONE,
+        metadata={"user_id": user.user_id, "is_new_account": is_new_account},
+    )
     return AuthSessionResponse(
         access_token=raw_token,
         token_type="bearer",

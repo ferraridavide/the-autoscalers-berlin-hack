@@ -14,6 +14,7 @@ DEFAULT_GRADIUM_BASE_URL = "https://eu.api.gradium.ai/api/"
 DEFAULT_VONAGE_VERIFY_BASE_URL = "https://api.nexmo.com/v2/verify"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_TIMEOUT_MS = 45_000
+DEMO_BACKOFFICE_PHONE = "+490000000000"
 DEFAULT_CORS_ALLOW_ORIGINS: tuple[str, ...] = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -50,6 +51,7 @@ class Settings:
     auth_otp_max_attempts: int = 5
     auth_otp_max_per_ip_window: int = 15
     auth_required: bool = True
+    demo_auth_skip_enabled: bool = True
     export_api_key: str | None = None
     gemini_fast_model: str = DEFAULT_GEMINI_MODEL
     gemini_judge_model: str = DEFAULT_GEMINI_MODEL
@@ -100,6 +102,11 @@ class Settings:
             1, int(os.getenv("RSC_AUTH_OTP_MAX_PER_IP_WINDOW", "15"))
         )
         raw_export_api_key = os.getenv("RSC_EXPORT_API_KEY", "").strip()
+        demo_auth_skip_enabled = os.getenv("RSC_DEMO_AUTH_SKIP", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
         gemini_fast_model = (
             os.getenv("GEMINI_FAST_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
         )
@@ -149,6 +156,7 @@ class Settings:
             auth_otp_max_attempts=auth_otp_max_attempts,
             auth_otp_max_per_ip_window=auth_otp_max_per_ip_window,
             auth_required=True,
+            demo_auth_skip_enabled=demo_auth_skip_enabled,
             export_api_key=raw_export_api_key or None,
             gemini_fast_model=gemini_fast_model,
             gemini_judge_model=gemini_judge_model,
