@@ -22,6 +22,7 @@ import type {
 export const DONE_STATUSES: ReadonlySet<AuditStatus> = new Set<AuditStatus>([
   'approved',
   'call',
+  'call_confirmed',
   'visit',
 ])
 
@@ -29,13 +30,20 @@ export function isAuditClosed(status: AuditStatus): boolean {
   return DONE_STATUSES.has(status)
 }
 
+export function getEffectiveChecklistTotal(summary: {
+  total_points: number
+  skipped_points?: number | null
+}): number {
+  return Math.max(0, summary.total_points - (summary.skipped_points ?? 0))
+}
+
 export function isAuditReadyForReview(
   audit: Pick<AuditSummary, 'status' | 'checklist_summary'>
 ): boolean {
   if (DONE_STATUSES.has(audit.status)) return false
   if (audit.status === 'submitted') return true
-  const { total_points, completed_points } = audit.checklist_summary
-  return total_points > 0 && completed_points >= total_points
+  const totalPoints = getEffectiveChecklistTotal(audit.checklist_summary)
+  return totalPoints > 0 && audit.checklist_summary.completed_points >= totalPoints
 }
 
 // ---------------------------------------------------------------------------
@@ -129,13 +137,13 @@ const STATUS_META_MAP: Record<AuditStatus, StatusMeta> = {
     badgeClass: 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-600/20',
   },
   submitted: {
-    label: 'Ready for Review',
+    label: 'Awaits Approval',
     tone: 'amber',
-    dotClass: 'bg-amber-500',
-    badgeClass: 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20',
+    dotClass: 'bg-teal-500',
+    badgeClass: 'bg-teal-50 text-teal-800 ring-1 ring-inset ring-teal-600/20',
   },
   more_requested: {
-    label: 'Requires more data',
+    label: 'Requires attention',
     tone: 'orange',
     dotClass: 'bg-orange-500',
     badgeClass: 'bg-orange-50 text-orange-800 ring-1 ring-inset ring-orange-600/20',
@@ -151,6 +159,18 @@ const STATUS_META_MAP: Record<AuditStatus, StatusMeta> = {
     tone: 'indigo',
     dotClass: 'bg-indigo-500',
     badgeClass: 'bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-600/20',
+  },
+  call_confirmed: {
+    label: 'Call Accepted',
+    tone: 'emerald',
+    dotClass: 'bg-emerald-500',
+    badgeClass: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20',
+  },
+  call_rejected: {
+    label: 'Call Rejected',
+    tone: 'rose',
+    dotClass: 'bg-rose-500',
+    badgeClass: 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20',
   },
   visit: {
     label: 'Site Visit',
@@ -194,7 +214,7 @@ const AGENT_STATE_META_MAP: Record<AgentState, AgentStateMeta> = {
     badgeClass: 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20',
   },
   ready_for_review: {
-    label: 'Ready for Review',
+    label: 'Awaits Approval',
     tone: 'emerald',
     pulse: false,
     dotClass: 'bg-emerald-500',

@@ -24,23 +24,13 @@ export type ProjectsViewMode = 'split' | 'list' | 'map'
 // Filtering, Sorting & Map Viewport
 // ---------------------------------------------------------------------------
 
-export type DeadlineBucket = 'all' | 'overdue' | 'due_24h' | 'due_48h' | 'due_7d'
+export type ProjectStatusFilter = 'all' | 'open' | 'closed' | AuditStatus | AuditStatus[]
 
-export type RiskFilter = 'all' | 'high' | 'medium' | 'low'
-
-export type ProjectStatusFilter = 'all' | 'open' | 'closed' | AuditStatus
-
-export type ProjectSort =
-  | 'deadline_asc'
-  | 'updated_desc'
-  | 'mismatch_desc'
-  | 'readiness_asc'
+export type ProjectSort = 'updated_desc' | 'created_desc'
 
 export interface ProjectFilters {
   search: string
   status: ProjectStatusFilter
-  deadline: DeadlineBucket
-  risk: RiskFilter
   onlineOnly: boolean
   flaggedOnly: boolean
   sort: ProjectSort
@@ -49,11 +39,9 @@ export interface ProjectFilters {
 export const DEFAULT_PROJECT_FILTERS: ProjectFilters = {
   search: '',
   status: 'all',
-  deadline: 'all',
-  risk: 'all',
   onlineOnly: false,
   flaggedOnly: false,
-  sort: 'deadline_asc',
+  sort: 'updated_desc',
 }
 
 export interface GeoPoint {
@@ -105,15 +93,6 @@ export type SemanticTone =
   | 'indigo'
   | 'rose'
 
-export type SlaUrgency = 'overdue' | 'critical' | 'soon' | 'normal'
-
-export interface DeadlineCountdown {
-  label: string
-  shortLabel: string
-  urgency: SlaUrgency
-  hoursRemaining: number
-}
-
 export interface StatusMeta {
   label: string
   tone: SemanticTone
@@ -127,24 +106,6 @@ export interface AgentStateMeta {
   pulse: boolean
   dotClass: string
   badgeClass: string
-}
-
-export type RiskTier = 'low' | 'medium' | 'high'
-
-export interface RiskTierMeta {
-  tier: RiskTier
-  label: string
-  colorClass: string
-  dotClass: string
-  badgeClass: string
-}
-
-export interface ReadinessBreakdown {
-  score: number
-  checklistPct: number
-  clarityPct: number
-  flagsPct: number
-  alignmentPct: number
 }
 
 export interface ParsedAddress {
@@ -166,38 +127,17 @@ export interface StatusFunnelItem {
   filterStatus: ProjectStatusFilter
 }
 
-export interface DeadlineBreakdownItem {
-  bucket: Exclude<DeadlineBucket, 'all'> | 'later'
-  label: string
-  shortLabel: string
-  count: number
-  urgency: SlaUrgency
-  filterBucket?: DeadlineBucket
-}
-
-export interface SuggestionBreakdown {
-  approve: number
-  call: number
-  visit: number
-}
-
 export interface DashboardMetrics {
   total: number
   active: number
   inProgress: number
   pendingContact: number
   moreRequested: number
-  overdue: number
-  due24h: number
-  due48h: number
-  due7d: number
-  later: number
   readyForReview: number
   decided: number
   approved: number
   callRequested: number
   visitRequested: number
-  highRiskCount: number
   needsSiteVisitCount: number
   onlineHomeownersCount: number
   pendingRetakesTotal: number
@@ -206,10 +146,7 @@ export interface DashboardMetrics {
   totalEstimatedKwp: number
   totalAnnualMwh: number
   propertiesWithSolarCount: number
-  avgReadinessScore: number
   statusFunnel: StatusFunnelItem[]
-  deadlineBreakdown: DeadlineBreakdownItem[]
-  suggestionBreakdown: SuggestionBreakdown
 }
 
 export type AlertSeverity = 'critical' | 'high' | 'medium' | 'info'
@@ -220,11 +157,9 @@ export interface PriorityAlert {
   id: string
   severity: AlertSeverity
   category:
-    | 'overdue'
     | 'site_visit_flag'
     | 'ready_to_approve'
     | 'retake_stall'
-    | 'high_mismatch'
   title: string
   subtitle: string
   auditId: string

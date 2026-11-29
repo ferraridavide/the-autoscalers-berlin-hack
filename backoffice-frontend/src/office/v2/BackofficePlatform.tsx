@@ -83,7 +83,8 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
   const [navigationIntent, setNavigationIntent] = useState<ProjectNavigationIntent | null>(null)
 
   const workspace = useAuditsWorkspace({
-    modeOverride: apiModeOverride,
+    modeOverride: apiMode,
+    operatorName: 'Reonic Engineer',
     initialAuditId: routeAuditId,
   })
 
@@ -112,18 +113,9 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
 
   const handleSwitchApiMode = useCallback(
     (nextMode: ApiMode) => {
-      setApiMode(nextMode)
-      setApiModeOverride(nextMode)
-      workspace.pushToast({
-        tone: 'info',
-        title: `Switched to ${nextMode === 'live' ? 'Live API' : 'Mock Mode'}`,
-        detail:
-          nextMode === 'live'
-            ? 'Connecting to backend platform API...'
-            : 'Using local in-browser demo dataset.',
-      })
+      switchApiMode(nextMode)
     },
-    [workspace.pushToast]
+    [switchApiMode]
   )
 
   const handleSelectSection = useCallback(
@@ -133,6 +125,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
           navigate(base || '/')
           break
         case 'projects':
+          workspace.resetFilters()
           navigate(`${base}/projects`)
           break
         case '3d':
@@ -143,7 +136,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
           break
       }
     },
-    [base, navigate]
+    [base, navigate, workspace.resetFilters]
   )
 
   const handleQuickFilter = useCallback(
@@ -158,10 +151,12 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
     (presetFilters?: Partial<ProjectFilters>) => {
       if (presetFilters) {
         workspace.setFilters({ ...DEFAULT_PROJECT_FILTERS, ...presetFilters })
+      } else {
+        workspace.resetFilters()
       }
       navigate(`${base}/projects`)
     },
-    [base, navigate, workspace.setFilters]
+    [base, navigate, workspace.resetFilters, workspace.setFilters]
   )
 
   const handleOpenProject = useCallback(
@@ -309,17 +304,6 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
     }
   }, [commandPaletteOpen, newAuditOpen, handleSelectSection])
 
-  const sidebarCounts = useMemo(
-    () => ({
-      active: workspace.metrics.active,
-      overdue: workspace.metrics.overdue,
-      due24h: workspace.metrics.due24h,
-      readyForReview: workspace.metrics.readyForReview,
-      onlineCount: workspace.metrics.onlineHomeownersCount,
-    }),
-    [workspace.metrics]
-  )
-
   const mobileTitle =
     activeSection === 'dashboard'
       ? 'Operations Overview'
@@ -337,6 +321,10 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
       <Sidebar
         activeSection={activeSection}
         audits={workspace.audits}
+        filteredAudits={workspace.filteredAudits}
+        filters={workspace.filters}
+        onChangeFilters={(patch) => workspace.setFilters(patch)}
+        onCreateNewAudit={() => setNewAuditOpen(true)}
         selectedAuditId={routeAuditId}
         collapsed={sidebarCollapsed}
         onToggleCollapse={handleToggleSidebar}
@@ -350,8 +338,8 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
 
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Mobile Top Bar (< lg) */}
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-200/90 bg-white px-3 lg:hidden">
+        {/* Mobile Top Bar (< md) */}
+        <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-200/90 bg-white px-3 md:hidden">
           <div className="flex min-w-0 items-center gap-2">
             <button
               type="button"
@@ -454,7 +442,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
           )}
 
           {activeSection === 'projects' && routeAuditId && (
-            <div className="rsc-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <ProjectWorkspace
                 audit={workspace.selectedAudit}
                 loading={workspace.loadingDetail}
@@ -478,9 +466,6 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
                 }}
                 onToggleAgentPause={async (paused) => {
                   await workspace.toggleAgentPause(routeAuditId, paused)
-                }}
-                onUpdateDeadline={async (deadlineAt) => {
-                  await workspace.updateDeadline(routeAuditId, deadlineAt)
                 }}
                 onUpdateNote={async (note) => {
                   await workspace.updateInstallerNote(routeAuditId, note)

@@ -138,14 +138,14 @@ export function computeDashboardMetrics(
     },
     {
       key: 'submitted',
-      label: 'Ready for Review',
+      label: 'Awaits Approval',
       count: submitted,
       tone: 'amber',
       filterStatus: 'submitted',
     },
     {
       key: 'more_requested',
-      label: 'Requires more data',
+      label: 'Requires attention',
       count: moreRequested,
       tone: 'orange',
       filterStatus: 'more_requested',
@@ -315,7 +315,11 @@ export function filterAndSortAudits(
 
   const filtered = audits.filter((audit) => {
     // Status filter
-    if (filters.status === 'open') {
+    if (Array.isArray(filters.status)) {
+      if (filters.status.length > 0 && !filters.status.includes(audit.status)) {
+        return false
+      }
+    } else if (filters.status === 'open') {
       if (isAuditClosed(audit.status)) return false
     } else if (filters.status === 'closed') {
       if (!isAuditClosed(audit.status)) return false

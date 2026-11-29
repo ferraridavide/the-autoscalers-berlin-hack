@@ -1,34 +1,107 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowUpDown,
+  Check,
+  Flag,
   LayoutDashboard,
   List,
   LogOut,
   Map as MapIcon,
   MapPin,
-  PanelLeftClose,
   PanelLeftOpen,
+  Plus,
+  Search,
   User,
   X,
 } from 'lucide-react'
 import type { AuditStatus, AuditSummary } from '../../../api/contracts'
-import type { NavSection } from '../types'
-import { extractCityOrStreet, getStatusMeta } from '../utils/formatters'
+import type { NavSection, ProjectFilters, ProjectSort } from '../types'
+import {
+  extractCityOrStreet,
+  getEffectiveChecklistTotal,
+  getStatusMeta,
+  isAuditClosed,
+} from '../utils/formatters'
 
 type SidebarFilterKey = 'all' | AuditStatus
 
 const SIDEBAR_STATUS_ORDER: Array<{ key: AuditStatus; label: string; dotClass: string }> = [
   { key: 'in_progress', label: 'In progress', dotClass: 'bg-sky-500' },
-  { key: 'submitted', label: 'Ready for review', dotClass: 'bg-amber-500' },
-  { key: 'more_requested', label: 'Requires more data', dotClass: 'bg-orange-500' },
+  { key: 'submitted', label: 'Awaits approval', dotClass: 'bg-teal-500' },
+  { key: 'more_requested', label: 'Requires attention', dotClass: 'bg-orange-500' },
   { key: 'pending_contact', label: 'Pending contact', dotClass: 'bg-slate-400' },
   { key: 'approved', label: 'Approved', dotClass: 'bg-emerald-500' },
   { key: 'call', label: 'Call scheduled', dotClass: 'bg-indigo-500' },
+  { key: 'call_confirmed', label: 'Call accepted', dotClass: 'bg-emerald-500' },
+  { key: 'call_rejected', label: 'Call rejected', dotClass: 'bg-rose-500' },
   { key: 'visit', label: 'Site visit', dotClass: 'bg-rose-500' },
 ]
+
+const STATUS_RING_STROKE: Record<AuditStatus, string> = {
+  pending_contact: 'stroke-slate-400',
+  in_progress: 'stroke-sky-500',
+  submitted: 'stroke-teal-500',
+  more_requested: 'stroke-orange-500',
+  approved: 'stroke-emerald-500',
+  call: 'stroke-indigo-500',
+  call_confirmed: 'stroke-emerald-500',
+  call_rejected: 'stroke-rose-500',
+  visit: 'stroke-rose-500',
+}
+
+function SidebarChecklistRing({
+  completed,
+  total,
+  status,
+}: {
+  completed: number
+  total: number
+  status: AuditStatus
+}) {
+  const radius = 6.5
+  const circumference = 2 * Math.PI * radius
+  const ratio = total > 0 ? Math.min(1, Math.max(0, completed / total)) : 0
+  const dashOffset = circumference * (1 - ratio)
+  const strokeClass = STATUS_RING_STROKE[status] ?? 'stroke-slate-400'
+
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 18 18"
+      className="shrink-0 -rotate-90"
+      aria-label={`Checklist ${completed}/${total}`}
+    >
+      <circle
+        cx="9"
+        cy="9"
+        r={radius}
+        fill="none"
+        strokeWidth="2.2"
+        className={`${strokeClass} opacity-25`}
+      />
+      <circle
+        cx="9"
+        cy="9"
+        r={radius}
+        fill="none"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeDasharray={circumference}
+        strokeDashoffset={dashOffset}
+        className={strokeClass}
+      />
+    </svg>
+  )
+}
 
 export interface SidebarProps {
   activeSection: NavSection
   audits: AuditSummary[]
+  filteredAudits: AuditSummary[]
+  filters: ProjectFilters
+  onChangeFilters: (patch: Partial<ProjectFilters>) => void
+  onCreateNewAudit: () => void
   selectedAuditId: string | null
   collapsed: boolean
   onToggleCollapse: () => void
@@ -43,6 +116,10 @@ export interface SidebarProps {
 export function Sidebar({
   activeSection,
   audits,
+  filteredAudits,
+  filters,
+  onChangeFilters,
+  onCreateNewAudit,
   selectedAuditId,
   collapsed,
   onToggleCollapse,
@@ -53,20 +130,25 @@ export function Sidebar({
   userPhone = null,
   onLogout,
 }: SidebarProps) {
-  const [statusFilter, setStatusFilter] = useState<SidebarFilterKey>('all')
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
+  const [sortMenuOpen, setSortMenuOpen] = useState(false)
   const logoutMenuRef = useRef<HTMLDivElement | null>(null)
+  const sortMenuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    if (!logoutConfirmOpen) return
+    if (!logoutConfirmOpen && !sortMenuOpen) return
     const handlePointerDown = (e: MouseEvent) => {
       if (logoutMenuRef.current && !logoutMenuRef.current.contains(e.target as Node)) {
         setLogoutConfirmOpen(false)
+      }
+      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target as Node)) {
+        setSortMenuOpen(false)
       }
     }
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setLogoutConfirmOpen(false)
+        setSortMenuOpen(false)
       }
     }
     document.addEventListener('mousedown', handlePointerDown)
@@ -75,7 +157,7 @@ export function Sidebar({
       document.removeEventListener('mousedown', handlePointerDown)
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [logoutConfirmOpen])
+  }, [logoutConfirmOpen, sortMenuOpen])
 
   const filterCounts = useMemo(() => {
     const counts = new Map<AuditStatus, number>()
@@ -85,10 +167,36 @@ export function Sidebar({
     return counts
   }, [audits])
 
-  const filteredAudits = useMemo(() => {
-    if (statusFilter === 'all') return audits
-    return audits.filter((a) => a.status === statusFilter)
-  }, [audits, statusFilter])
+  const selectedStatuses = useMemo(() => {
+    if (Array.isArray(filters.status)) return new Set<AuditStatus>(filters.status)
+    if (filters.status === 'open') {
+      return new Set<AuditStatus>(
+        SIDEBAR_STATUS_ORDER.map((o) => o.key).filter((k) => !isAuditClosed(k))
+      )
+    }
+    if (filters.status === 'closed') {
+      return new Set<AuditStatus>(
+        SIDEBAR_STATUS_ORDER.map((o) => o.key).filter((k) => isAuditClosed(k))
+      )
+    }
+    if (filters.status !== 'all') {
+      return new Set<AuditStatus>([filters.status])
+    }
+    return new Set<AuditStatus>()
+  }, [filters.status])
+
+  const isAllSelected = selectedStatuses.size === 0
+
+  function handleToggleStatusPill(key: AuditStatus) {
+    const next = new Set(selectedStatuses)
+    if (next.has(key)) {
+      next.delete(key)
+    } else {
+      next.add(key)
+    }
+    const nextList = Array.from(next)
+    onChangeFilters({ status: nextList.length === 0 ? 'all' : nextList })
+  }
 
   function renderNavBody(isCompact: boolean, isMobileDrawer: boolean) {
     const handleNav = (section: NavSection) => {
@@ -145,7 +253,7 @@ export function Sidebar({
             )}
           </button>
 
-          {isMobileDrawer ? (
+          {isMobileDrawer && (
             <button
               type="button"
               onClick={onCloseMobile}
@@ -154,18 +262,6 @@ export function Sidebar({
             >
               <X className="h-4 w-4" />
             </button>
-          ) : (
-            !isCompact && (
-              <button
-                type="button"
-                onClick={onToggleCollapse}
-                title="Collapse sidebar"
-                aria-label="Collapse sidebar"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
-              >
-                <PanelLeftClose className="h-4 w-4" />
-              </button>
-            )
           )}
         </div>
 
@@ -234,13 +330,96 @@ export function Sidebar({
               </span>
             </div>
 
-            {/* Status Filter Pills */}
+            {/* Search Bar + Custom Icon-only Sort Menu */}
+            <div className="flex shrink-0 items-center gap-1.5 px-2.5 pb-2">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={filters.search}
+                  onChange={(e) => onChangeFilters({ search: e.target.value })}
+                  placeholder="Search projects..."
+                  aria-label="Search projects"
+                  className="h-7.5 w-full rounded-lg border border-slate-200 bg-slate-50/80 pr-6 pl-7 text-[11.5px] text-slate-900 placeholder:text-slate-400 transition-colors focus:border-slate-900 focus:bg-white focus:ring-2 focus:ring-slate-900/10 focus:outline-none"
+                />
+                {filters.search && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeFilters({ search: '' })}
+                    aria-label="Clear search"
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className="relative shrink-0" ref={sortMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setSortMenuOpen((prev) => !prev)}
+                  aria-expanded={sortMenuOpen}
+                  aria-label="Sort projects"
+                  title={
+                    filters.sort === 'created_desc'
+                      ? 'Sort: Recently Created'
+                      : 'Sort: Recently Updated'
+                  }
+                  className={`flex h-7.5 w-7.5 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                    sortMenuOpen
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  <ArrowUpDown className="h-3.5 w-3.5" />
+                </button>
+
+                {sortMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Sort projects"
+                    className="absolute right-0 z-30 mt-1.5 w-44 rounded-xl border border-slate-200 bg-white p-1 shadow-xl"
+                  >
+                    {(
+                      [
+                        { value: 'updated_desc', label: 'Recently Updated' },
+                        { value: 'created_desc', label: 'Recently Created' },
+                      ] as Array<{ value: ProjectSort; label: string }>
+                    ).map((opt) => {
+                      const active = filters.sort === opt.value
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          onClick={() => {
+                            onChangeFilters({ sort: opt.value })
+                            setSortMenuOpen(false)
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-slate-900 font-semibold text-white'
+                              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Status Filter Pills (Multiselect) */}
             <div className="flex shrink-0 flex-wrap gap-1 px-2.5 pb-2">
               <button
                 type="button"
-                onClick={() => setStatusFilter('all')}
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
-                  statusFilter === 'all'
+                onClick={() => onChangeFilters({ status: 'all' })}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                  isAllSelected
                     ? 'bg-slate-900 text-white'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
                 }`}
@@ -251,14 +430,15 @@ export function Sidebar({
 
               {SIDEBAR_STATUS_ORDER.map((opt) => {
                 const count = filterCounts.get(opt.key) ?? 0
-                if (count === 0) return null
-                const active = statusFilter === opt.key
+                if (count === 0 && opt.key !== 'approved') return null
+                const active = selectedStatuses.has(opt.key)
                 return (
                   <button
                     key={opt.key}
                     type="button"
-                    onClick={() => setStatusFilter(opt.key)}
-                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                    onClick={() => handleToggleStatusPill(opt.key)}
+                    aria-pressed={active}
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
                       active
                         ? 'bg-slate-900 text-white'
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
@@ -272,7 +452,7 @@ export function Sidebar({
               })}
             </div>
 
-            <div className="rsc-scrollbar flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-3">
+            <div className="rsc-scrollbar flex-1 divide-y divide-slate-100 overflow-y-auto px-2.5 pb-3">
               {filteredAudits.length === 0 ? (
                 <p className="px-2 py-4 text-center text-[11px] text-slate-400">
                   No projects
@@ -285,21 +465,26 @@ export function Sidebar({
                   const statusMeta = getStatusMeta(audit.status)
                   const subtitle =
                     audit.homeowner_name || audit.homeowner_phone || parsedAddr.city || ''
+                  const { completed_points } = audit.checklist_summary
+                  const total_points = getEffectiveChecklistTotal(audit.checklist_summary)
+                  const flagCount = audit.flags_summary.high
 
                   return (
                     <button
                       key={audit.audit_id}
                       type="button"
                       onClick={() => handleProjectClick(audit.audit_id)}
-                      title={`${audit.address} · ${statusMeta.label}`}
-                      className={`group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
+                      title={`${audit.address} · ${statusMeta.label} (${completed_points}/${total_points})`}
+                      className={`group flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
                         isActive
                           ? 'bg-slate-900 text-white shadow-2xs'
                           : 'text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
                       }`}
                     >
-                      <span
-                        className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${statusMeta.dotClass}`}
+                      <SidebarChecklistRing
+                        completed={completed_points}
+                        total={total_points}
+                        status={audit.status}
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1">
@@ -329,14 +514,40 @@ export function Sidebar({
                           </div>
                         )}
                       </div>
+                      {flagCount > 0 && (
+                        <span
+                          title={`${flagCount} active flag${flagCount === 1 ? '' : 's'}`}
+                          className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${
+                            isActive
+                              ? 'bg-rose-500/20 text-rose-200 ring-rose-400/30'
+                              : 'bg-rose-50 text-rose-700 ring-rose-600/20'
+                          }`}
+                        >
+                          <Flag className="h-2.5 w-2.5" />
+                          <span className="rsc-num">{flagCount}</span>
+                        </span>
+                      )}
                     </button>
                   )
                 })
               )}
             </div>
 
-            {userPhone && onLogout && (
-              <div ref={logoutMenuRef} className="relative shrink-0 border-t border-slate-200/90 p-2.5">
+            <div className="shrink-0 space-y-2 border-t border-slate-200/90 p-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onCreateNewAudit()
+                  if (isMobileDrawer) onCloseMobile()
+                }}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-slate-800 active:bg-slate-950"
+              >
+                <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
+                <span>New Audit</span>
+              </button>
+
+              {userPhone && onLogout && (
+                <div ref={logoutMenuRef} className="relative">
                 {logoutConfirmOpen && (
                   <div
                     role="dialog"
@@ -379,6 +590,7 @@ export function Sidebar({
                 </button>
               </div>
             )}
+            </div>
           </div>
         ) : (
           <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 border-t border-slate-100 p-2.5">
@@ -447,8 +659,8 @@ export function Sidebar({
     <>
       {/* Desktop Rail */}
       <aside
-        className={`hidden shrink-0 border-r border-slate-200/90 transition-[width] duration-150 ease-out lg:block ${
-          collapsed ? 'w-[68px]' : 'w-60'
+        className={`hidden shrink-0 border-r border-slate-200/90 transition-[width] duration-150 ease-out md:block ${
+          collapsed ? 'w-[68px]' : 'w-72'
         }`}
       >
         {renderNavBody(collapsed, false)}
@@ -456,13 +668,13 @@ export function Sidebar({
 
       {/* Mobile Drawer */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden" role="dialog" aria-modal="true">
+        <div className="fixed inset-0 z-40 flex md:hidden" role="dialog" aria-modal="true">
           <div
             className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <div className="relative z-10 flex w-64 max-w-[85vw] flex-col border-r border-slate-200 bg-white shadow-xl">
+          <div className="relative z-10 flex w-72 max-w-[85vw] flex-col border-r border-slate-200 bg-white shadow-xl">
             {renderNavBody(false, true)}
           </div>
         </div>

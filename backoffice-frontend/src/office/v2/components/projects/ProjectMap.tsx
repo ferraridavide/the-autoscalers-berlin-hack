@@ -7,13 +7,10 @@ import {
   BellRing,
   Camera,
   Check,
-  Clock,
-  Layers,
   Loader2,
-  MapPin,
   Maximize2,
   MessageSquare,
-  ScanSearch,
+  Satellite,
   Sun,
   X,
 } from 'lucide-react'
@@ -24,14 +21,13 @@ import type {
   ProjectNavigationIntent,
 } from '../../types'
 import {
-  computeReadinessScore,
   extractCityOrStreet,
-  formatDeadlineCountdown,
+  getEffectiveChecklistTotal,
   getStatusMeta,
   isAuditClosed,
 } from '../../utils/formatters'
 
-export type MapTileStyle = 'light' | 'streets' | 'satellite'
+export type MapTileStyle = 'light' | 'satellite'
 
 export interface MappedProject {
   audit: AuditSummary
@@ -72,13 +68,6 @@ const TILE_LAYERS: Record<MapTileStyle, TileConfig> = {
     maxZoom: 19,
     maxNativeZoom: 16,
   },
-  streets: {
-    label: 'Streets',
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
-    attribution: 'Tiles &copy; Esri',
-    maxZoom: 19,
-    maxNativeZoom: 18,
-  },
   satellite: {
     label: 'Satellite',
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -114,7 +103,6 @@ interface PointFeatureProps {
 
 interface ClusterAccProps {
   maxUrgency: number
-  overdueCount: number
   onlineCount: number
   highRiskCount: number
 }
@@ -136,18 +124,10 @@ function getAuditUrgencyRank(audit: AuditSummary): number {
   if (closed) {
     return audit.status === 'visit' ? 2 : 0
   }
-  const countdown = formatDeadlineCountdown(audit.deadline_at, audit.is_overdue)
-  if (
-    countdown.urgency === 'overdue' ||
-    audit.flags_summary.needs_site_visit ||
-    audit.flags_summary.high > 0 ||
-    audit.mismatch.score >= 3
-  ) {
+  if (audit.flags_summary.needs_site_visit || audit.flags_summary.high > 0) {
     return 3
   }
   if (
-    countdown.urgency === 'critical' ||
-    countdown.urgency === 'soon' ||
     audit.status === 'submitted' ||
     audit.status === 'more_requested' ||
     audit.checklist_summary.pending_retakes > 0
@@ -173,21 +153,10 @@ function getPinPalette(audit: AuditSummary): {
     return { fill: '#e11d48', stroke: '#ffffff', ring: 'rgba(225, 29, 72, 0.25)' }
   }
 
-  const countdown = formatDeadlineCountdown(audit.deadline_at, audit.is_overdue)
-  if (
-    countdown.urgency === 'overdue' ||
-    audit.flags_summary.needs_site_visit ||
-    audit.flags_summary.high > 0 ||
-    audit.mismatch.score >= 3
-  ) {
+  if (audit.flags_summary.needs_site_visit || audit.flags_summary.high > 0) {
     return { fill: '#e11d48', stroke: '#ffffff', ring: 'rgba(225, 29, 72, 0.28)' }
   }
-  if (
-    countdown.urgency === 'critical' ||
-    countdown.urgency === 'soon' ||
-    audit.status === 'submitted' ||
-    audit.status === 'more_requested'
-  ) {
+  if (audit.status === 'submitted' || audit.status === 'more_requested') {
     return { fill: '#d97706', stroke: '#ffffff', ring: 'rgba(217, 119, 6, 0.28)' }
   }
   if (audit.status === 'in_progress') {
@@ -305,39 +274,6 @@ function createPinIcon(
   })
 }
 
-function resolvePreviewSuggestion(audit: AuditSummary): {
-  label: string
-  cls: string
-} {
-  if (audit.mismatch.suggestion === 'visit') {
-    return {
-      label: 'Site Visit',
-      cls: 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20',
-    }
-  }
-  if (audit.mismatch.suggestion === 'call') {
-    return {
-      label: 'Call',
-      cls: 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20',
-    }
-  }
-  const { total_points, completed_points } = audit.checklist_summary
-  const canSuggestApprove =
-    audit.status !== 'approved' &&
-    total_points > 0 &&
-    completed_points >= total_points
-  if (canSuggestApprove) {
-    return {
-      label: 'Approve',
-      cls: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20',
-    }
-  }
-  return {
-    label: 'Mismatch',
-    cls: 'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-500/15',
-  }
-}
-
 interface PinMarkerRecord {
   marker: L.Marker
   audit: AuditSummary
@@ -420,13 +356,11 @@ export function ProjectMap({
       minPoints: 2,
       map: (props) => ({
         maxUrgency: props.urgencyRank,
-        overdueCount: props.urgencyRank === 3 ? 1 : 0,
         onlineCount: props.online ? 1 : 0,
         highRiskCount: props.hasHighRisk ? 1 : 0,
       }),
       reduce: (acc, props) => {
         acc.maxUrgency = Math.max(acc.maxUrgency, props.maxUrgency)
-        acc.overdueCount += props.overdueCount
         acc.onlineCount += props.onlineCount
         acc.highRiskCount += props.highRiskCount
       },
@@ -440,7 +374,6 @@ export function ProjectMap({
           urgencyRank: getAuditUrgencyRank(audit),
           online: audit.session_state.homeowner_online,
           hasHighRisk:
-            audit.mismatch.score >= 3 ||
             audit.flags_summary.high > 0 ||
             audit.flags_summary.needs_site_visit,
         },
@@ -565,12 +498,22 @@ export function ProjectMap({
     tileLayerRef.current = nextLayer
   }, [tileStyle])
 
-  // Auto-fit bounds once when projects first arrive
+  // Auto-fit bounds when projects first arrive or when project set expands (e.g. clearing a filter)
+  const lastFittedCountRef = useRef<number>(0)
   useEffect(() => {
     if (projects.length === 0) return
-    if (hasAutoFittedRef.current) return
-    hasAutoFittedRef.current = true
-    fitAllProjects(false)
+    if (!hasAutoFittedRef.current) {
+      hasAutoFittedRef.current = true
+      lastFittedCountRef.current = projects.length
+      fitAllProjects(false)
+      return
+    }
+    if (projects.length > lastFittedCountRef.current && lastFittedCountRef.current <= 1) {
+      lastFittedCountRef.current = projects.length
+      fitAllProjects(true)
+    } else {
+      lastFittedCountRef.current = projects.length
+    }
   }, [projects, fitAllProjects])
 
   // Fly to explicitly focused project from card "Locate" action
@@ -769,79 +712,42 @@ export function ProjectMap({
       {/* Leaflet Canvas */}
       <div ref={containerRef} className="h-full w-full z-0" />
 
-      {/* Top-Left Floating Controls: Map Bounds Filter Toggle */}
-      <div className="pointer-events-none absolute top-3 left-3 z-[400] flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={onToggleFilterByMapBounds}
-          aria-pressed={filterByMapBounds}
-          className={`pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-sm backdrop-blur-md transition-all ${
-            filterByMapBounds
-              ? 'border-emerald-500 bg-emerald-600 text-white shadow-emerald-900/15 hover:bg-emerald-700'
-              : 'border-slate-200/90 bg-white/95 text-slate-700 hover:border-slate-300 hover:bg-white hover:text-slate-900'
-          }`}
-        >
-          <ScanSearch className="h-3.5 w-3.5" />
-          <span>Filter List by Map Area</span>
-          {filterByMapBounds && (
-            <span className="rsc-num ml-0.5 rounded-full bg-white/20 px-1.5 py-0.25 text-[10px] font-bold">
-              {visibleInBoundsCount}
-            </span>
-          )}
-        </button>
-
-        {/* Live map telemetry chip */}
-        <div className="pointer-events-auto hidden items-center gap-1.5 rounded-lg border border-slate-200/80 bg-white/90 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 shadow-xs backdrop-blur-md sm:inline-flex">
-          <MapPin className="h-3 w-3 text-emerald-600" />
-          <span className="rsc-num font-semibold text-slate-800">
-            {projects.length}
-          </span>
-          <span>project{projects.length === 1 ? '' : 's'}</span>
-          {clusterSummary.clusters > 0 && (
-            <>
-              <span className="text-slate-300">·</span>
-              <span className="rsc-num text-slate-500">
-                {clusterSummary.clusters} cluster{clusterSummary.clusters === 1 ? '' : 's'}
-              </span>
-            </>
-          )}
-        </div>
-      </div>
-
-      {/* Top-Right Floating Controls: Fit All + Tile Switcher */}
-      <div className="pointer-events-none absolute top-3 right-3 z-[400] flex items-center gap-2">
+      {/* Bottom-Right Floating Controls: Fit All + Tile Switcher (above Leaflet zoom controls) */}
+      <div className="pointer-events-none absolute right-2.5 bottom-24 z-[400] flex flex-col items-end gap-2">
         <button
           type="button"
           onClick={() => fitAllProjects(true)}
           disabled={projects.length === 0}
           title="Fit all filtered projects in view"
-          className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white/95 px-2.5 py-1.5 text-xs font-semibold text-slate-700 shadow-sm backdrop-blur-md transition-colors hover:border-slate-300 hover:bg-white hover:text-slate-900 disabled:opacity-45"
+          aria-label="Fit all projects"
+          className="pointer-events-auto inline-flex items-center justify-center rounded-lg border border-slate-200/90 bg-white/95 p-2 text-xs font-semibold text-slate-700 shadow-sm backdrop-blur-md transition-colors hover:border-slate-300 hover:bg-white hover:text-slate-900 disabled:opacity-45"
         >
           <Maximize2 className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">Fit All</span>
         </button>
 
         <div
           role="group"
           aria-label="Map tile style"
-          className="pointer-events-auto inline-flex items-center rounded-lg border border-slate-200/90 bg-white/95 p-0.5 shadow-sm backdrop-blur-md"
+          className="pointer-events-auto inline-flex flex-col items-stretch gap-0.5 rounded-lg border border-slate-200/90 bg-white/95 p-0.5 shadow-sm backdrop-blur-md"
         >
-          <Layers className="mx-1.5 h-3.5 w-3.5 text-slate-400 hidden md:block" />
           {(Object.keys(TILE_LAYERS) as MapTileStyle[]).map((styleKey) => {
             const active = tileStyle === styleKey
+            const TileIcon = styleKey === 'satellite' ? Satellite : Sun
             return (
               <button
                 key={styleKey}
                 type="button"
                 onClick={() => setTileStyle(styleKey)}
                 aria-pressed={active}
-                className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
+                aria-label={TILE_LAYERS[styleKey].label}
+                title={TILE_LAYERS[styleKey].label}
+                className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
                   active
                     ? 'bg-slate-900 text-white'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                {TILE_LAYERS[styleKey].label}
+                <TileIcon className="h-3.5 w-3.5" />
               </button>
             )
           })}
@@ -854,20 +760,14 @@ export function ProjectMap({
           {(() => {
             const { audit, point } = previewProject
             const parsed = extractCityOrStreet(audit.address)
-            const statusMeta = getStatusMeta(audit.status, audit.is_overdue)
+            const statusMeta = getStatusMeta(audit.status)
             const closed = isAuditClosed(audit.status)
-            const countdown = formatDeadlineCountdown(
-              audit.deadline_at,
-              audit.is_overdue
-            )
-            const readiness = computeReadinessScore(audit)
-            const suggestion = resolvePreviewSuggestion(audit)
             const {
               completed_points,
-              total_points,
               pending_retakes,
               conflict_points,
             } = audit.checklist_summary
+            const total_points = getEffectiveChecklistTotal(audit.checklist_summary)
             const pct =
               total_points > 0
                 ? Math.min(100, Math.round((completed_points / total_points) * 100))
@@ -890,20 +790,6 @@ export function ProjectMap({
                         />
                         {statusMeta.label}
                       </span>
-                      {!closed && (
-                        <span
-                          className={`rsc-num inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            countdown.urgency === 'overdue'
-                              ? 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20'
-                              : countdown.urgency === 'critical'
-                                ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20'
-                                : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          <Clock className="h-2.5 w-2.5" />
-                          {countdown.label}
-                        </span>
-                      )}
                     </div>
                     <h4 className="mt-1.5 truncate text-sm font-bold text-slate-900">
                       {parsed.street}
@@ -984,23 +870,15 @@ export function ProjectMap({
                   </div>
                 </div>
 
-                {/* Metric Chips */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="rsc-num inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-800">
-                    Readiness {readiness}/100
-                  </span>
-                  <span
-                    className={`rsc-num inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${suggestion.cls}`}
-                  >
-                    {suggestion.label} · {audit.mismatch.score.toFixed(1)}
-                  </span>
-                  {typeof roofKwp === 'number' && roofKwp > 0 && (
+                {/* Solar Capacity Chip */}
+                {typeof roofKwp === 'number' && roofKwp > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="rsc-num inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-600/15">
                       <Sun className="h-3 w-3 text-amber-500" />
                       {roofKwp.toFixed(1)} kWp
                     </span>
-                  )}
-                </div>
+                  </div>
+                )}
 
                 {/* CTA Footer */}
                 <div className="flex items-center gap-2 pt-0.5">
@@ -1050,32 +928,6 @@ export function ProjectMap({
               </div>
             )
           })()}
-        </div>
-      )}
-
-      {/* Bottom-Left Sleek Legend Overlay (hidden while preview card is open) */}
-      {!previewProject && (
-        <div className="pointer-events-auto absolute bottom-3.5 left-3.5 z-[400] flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-slate-200/90 bg-white/92 px-3 py-1.5 text-[11px] font-medium text-slate-600 shadow-sm backdrop-blur-md">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-rose-600" />
-            Overdue / High Risk
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-amber-600" />
-            Due Soon / Review
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-sky-600" />
-            In Progress
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />
-            Approved
-          </span>
-          <span className="hidden items-center gap-1.5 sm:inline-flex">
-            <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-            Online
-          </span>
         </div>
       )}
     </div>

@@ -11,7 +11,6 @@ import {
 } from 'lucide-react'
 import type { AuditDetail, PointCheck } from '../../../../api/contracts'
 import type { ProjectNavigationIntent } from '../../types'
-import { ReadinessScoreCard } from './ReadinessScoreCard'
 import { SolarPropertyCard } from './SolarPropertyCard'
 
 export interface ProjectOverviewTabProps {
@@ -89,16 +88,6 @@ export function ProjectOverviewTab({
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-      {/* Install Readiness Scorecard */}
-      <div className="lg:col-span-2">
-        <ReadinessScoreCard
-          audit={audit}
-          onJumpToChecklist={() => onNavigateIntent({ tab: 'checklist' })}
-          onJumpToPhotos={() => onNavigateIntent({ tab: 'photos' })}
-          onJumpToFlags={() => onNavigateIntent({ tab: 'flags' })}
-        />
-      </div>
-
       {/* Solar & Roof Intelligence Card */}
       <SolarPropertyCard
         auditId={audit.audit_id}

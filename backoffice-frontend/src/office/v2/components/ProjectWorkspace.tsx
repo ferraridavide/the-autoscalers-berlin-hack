@@ -12,7 +12,7 @@ import type { AuditDetail, PatchItemRequest } from '../../../api/contracts'
 import { JsonModal } from '../../JsonModal'
 import { HouseTourPanel } from '../../scene3d/HouseTourPanel'
 import type { ProjectNavigationIntent, ProjectTab } from '../types'
-import { getAgentStateMeta } from '../utils/formatters'
+import { getAgentStateMeta, getEffectiveChecklistTotal } from '../utils/formatters'
 import { ProjectChecklistTab } from './project-detail/ProjectChecklistTab'
 import { ProjectConversationTab } from './project-detail/ProjectConversationTab'
 import { ProjectFlagsTab } from './project-detail/ProjectFlagsTab'
@@ -37,31 +37,10 @@ export interface ProjectWorkspaceProps {
   onRevertDecision: () => Promise<void>
   onRequestMore: (pointIds: string[], note?: string) => Promise<void>
   onToggleAgentPause: (paused: boolean) => Promise<void>
-  onUpdateDeadline: (deadlineAt: string) => Promise<void>
   onUpdateNote: (note: string) => Promise<void>
   onPatchItem: (itemId: string, req: PatchItemRequest) => Promise<void>
   onSendMessage: (text: string) => Promise<void>
   onNudgeHomeowner: (customText?: string) => Promise<void>
-}
-
-const ORDERED_TABS: ProjectTab[] = [
-  'overview',
-  'checklist',
-  'photos',
-  'conversation',
-  'tour3d',
-  'flags',
-]
-
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const tag = target.tagName.toLowerCase()
-  return (
-    tag === 'input' ||
-    tag === 'textarea' ||
-    tag === 'select' ||
-    target.isContentEditable
-  )
 }
 
 export function ProjectWorkspace({
@@ -80,9 +59,8 @@ export function ProjectWorkspace({
   onRevertDecision,
   onRequestMore,
   onToggleAgentPause,
-  onUpdateDeadline,
   onUpdateNote,
-  onPatchItem,
+  onPatchItem: _onPatchItem,
   onSendMessage,
   onNudgeHomeowner,
 }: ProjectWorkspaceProps) {
@@ -143,40 +121,6 @@ export function ProjectWorkspace({
     setFocusedTurnId(null)
   }, [])
 
-  // Keyboard shortcuts: 1-6 switch tabs, J/K navigate next/prev project
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if (jsonModalOpen || document.querySelector('[role="dialog"][aria-modal="true"]')) return
-      if (e.metaKey || e.ctrlKey || e.altKey) return
-      if (isEditableElement(e.target)) return
-
-      const key = e.key.toLowerCase()
-      if (key >= '1' && key <= '6') {
-        const idx = Number(key) - 1
-        const nextTab = ORDERED_TABS[idx]
-        if (nextTab) {
-          e.preventDefault()
-          setActiveTab(nextTab)
-        }
-        return
-      }
-
-      if (key === 'j' && hasNext && onNextProject) {
-        e.preventDefault()
-        onNextProject()
-        return
-      }
-
-      if (key === 'k' && hasPrev && onPrevProject) {
-        e.preventDefault()
-        onPrevProject()
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [hasNext, hasPrev, jsonModalOpen, onNextProject, onPrevProject])
-
   // Compute live tab badges
   const tabCounts = useMemo(() => {
     if (!audit) {
@@ -195,7 +139,7 @@ export function ProjectWorkspace({
     const totalPhotos = aggregateAuditPhotos(audit).length
     const agentMeta = getAgentStateMeta(audit.session.agent.state)
     const highFlags = audit.flags.filter((f) => f.level === 'high').length
-    const totalPts = audit.checklist.total_points
+    const totalPts = getEffectiveChecklistTotal(audit.session.checklist_summary)
     const completedPts = audit.checklist.completed_points
 
     return {
@@ -242,7 +186,6 @@ export function ProjectWorkspace({
 
   const tabs: Array<{
     id: ProjectTab
-    shortcut: string
     label: string
     icon: typeof LayoutDashboard
     badge?: string | number
@@ -253,13 +196,11 @@ export function ProjectWorkspace({
   }> = [
     {
       id: 'overview',
-      shortcut: '1',
       label: 'Overview',
       icon: LayoutDashboard,
     },
     {
       id: 'checklist',
-      shortcut: '2',
       label: 'Checklist',
       icon: ClipboardList,
       badge: tabCounts.checklistLabel,
@@ -269,7 +210,6 @@ export function ProjectWorkspace({
     },
     {
       id: 'photos',
-      shortcut: '3',
       label: 'Photo Gallery',
       icon: Camera,
       badge: tabCounts.totalPhotos,
@@ -279,8 +219,7 @@ export function ProjectWorkspace({
     },
     {
       id: 'conversation',
-      shortcut: '4',
-      label: 'Agent Conversation',
+      label: 'Chat',
       icon: MessageSquare,
       badge: tabCounts.messageCount,
       badgeClass: 'bg-slate-100 text-slate-600',
@@ -288,7 +227,6 @@ export function ProjectWorkspace({
     },
     {
       id: 'tour3d',
-      shortcut: '5',
       label: '3D Site Tour',
       icon: Box,
       badge: '3DGS',
@@ -296,7 +234,6 @@ export function ProjectWorkspace({
     },
     {
       id: 'flags',
-      shortcut: '6',
       label: 'Flags & Audit',
       icon: FlagIcon,
       badge: tabCounts.totalFlags,
@@ -310,27 +247,27 @@ export function ProjectWorkspace({
   ]
 
   return (
-    <div className="flex min-h-full flex-col bg-slate-50/70">
-      {/* Sticky Project Command Header */}
-      <ProjectHeader
-        audit={audit}
-        hasPrev={hasPrev}
-        hasNext={hasNext}
-        projectPositionLabel={projectPositionLabel}
-        onBackToProjects={onBackToProjects}
-        onPrevProject={onPrevProject}
-        onNextProject={onNextProject}
-        onSubmitDecision={onSubmitDecision}
-        onRevertDecision={onRevertDecision}
-        onRequestMore={onRequestMore}
-        onToggleAgentPause={onToggleAgentPause}
-        onUpdateDeadline={onUpdateDeadline}
-        onNudgeHomeowner={onNudgeHomeowner}
-        onOpenJsonModal={() => setJsonModalOpen(true)}
-      />
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-50/70">
+      {/* Project Command Header */}
+      <div className="shrink-0">
+        <ProjectHeader
+          audit={audit}
+          hasPrev={hasPrev}
+          hasNext={hasNext}
+          projectPositionLabel={projectPositionLabel}
+          onBackToProjects={onBackToProjects}
+          onPrevProject={onPrevProject}
+          onNextProject={onNextProject}
+          onOpenOnMap={onOpenOnMap}
+          onSubmitDecision={onSubmitDecision}
+          onRevertDecision={onRevertDecision}
+          onRequestMore={onRequestMore}
+          onOpenJsonModal={() => setJsonModalOpen(true)}
+        />
+      </div>
 
       {/* Tab Navigation Strip */}
-      <div className="border-b border-slate-200/90 bg-white">
+      <div className="shrink-0 border-b border-slate-200/90 bg-white">
         <div className="mx-auto max-w-[1440px] px-5">
           <nav
             className="flex items-center gap-1 overflow-x-auto py-1.5"
@@ -355,7 +292,7 @@ export function ProjectWorkspace({
                 >
                   <Icon
                     className={`h-3.5 w-3.5 shrink-0 ${
-                      active ? 'text-emerald-400' : 'text-slate-400 group-hover:text-slate-600'
+                      active ? 'text-white' : 'text-slate-400 group-hover:text-slate-600'
                     }`}
                   />
                   <span>{tab.label}</span>
@@ -386,16 +323,6 @@ export function ProjectWorkspace({
                       {tab.extraBadge}
                     </span>
                   )}
-
-                  <kbd
-                    className={`hidden rounded border px-1 font-mono text-[9px] xl:inline ${
-                      active
-                        ? 'border-white/20 bg-white/10 text-white/70'
-                        : 'border-slate-200 bg-slate-50 text-slate-400'
-                    }`}
-                  >
-                    {tab.shortcut}
-                  </kbd>
                 </button>
               )
             })}
@@ -403,15 +330,14 @@ export function ProjectWorkspace({
         </div>
       </div>
 
-      {/* Active Tab Content */}
-      <div className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-5">
-        {activeTab === 'overview' && (
+      {/* Active Tab Content (independently scrollable with stable gutter) */}
+      <div className="rsc-scrollbar min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+        <div className="mx-auto w-full max-w-[1440px] px-5 py-5">
+          {activeTab === 'overview' && (
           <ProjectOverviewTab
             audit={audit}
             onUpdateNote={onUpdateNote}
             onNavigateIntent={handleNavigateIntent}
-            onOpenOnMap={onOpenOnMap}
-            onRevertDecision={onRevertDecision}
           />
         )}
 
@@ -420,9 +346,6 @@ export function ProjectWorkspace({
             audit={audit}
             focusedPointId={focusedPointId}
             onClearFocus={handleClearFocus}
-            onPatchItem={onPatchItem}
-            onRequestMore={onRequestMore}
-            onNavigateIntent={handleNavigateIntent}
           />
         )}
 
@@ -475,6 +398,7 @@ export function ProjectWorkspace({
             onRevertDecision={onRevertDecision}
           />
         )}
+        </div>
       </div>
 
       {/* Existing Raw JSON Inspector Modal */}
