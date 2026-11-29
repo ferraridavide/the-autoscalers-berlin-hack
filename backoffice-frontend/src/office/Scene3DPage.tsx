@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { AlertTriangle, ArrowLeft, Cpu, Layers, Ruler } from 'lucide-react'
+import { ArrowLeft, Cpu, Layers, Ruler } from 'lucide-react'
 import { fixtureSubmitted } from '../lib/fixtures'
 import { HouseTourPanel } from './scene3d/HouseTourPanel'
 
@@ -16,7 +16,7 @@ export function Scene3DPage() {
             <Link to="/office" className="text-slate-600 hover:text-slate-900">
               Queue &amp; Review
             </Link>
-            <Link to="/office/3d" className="font-semibold text-emerald-700">
+            <Link to="/office/3d" className="font-semibold text-slate-900">
               3D House Tour
             </Link>
             <Link to="/office/eval" className="text-slate-600 hover:text-slate-900">
@@ -54,13 +54,6 @@ export function Scene3DPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
-            <div className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-rose-800 font-semibold">
-              <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
-              <span>Mismatch: {check.mismatch.score.toFixed(1)}</span>
-              <span className="uppercase text-[11px] bg-white border border-rose-200 rounded-full px-2 py-0.5">
-                {check.mismatch.suggestion}
-              </span>
-            </div>
             <span className="text-slate-500">
               {check.completed_points}/{check.total_points} checklist points complete
             </span>
@@ -73,7 +66,7 @@ export function Scene3DPage() {
         {/* Technical pipeline summary cards */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-1.5">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-emerald-700">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-slate-600">
               <Cpu className="w-4 h-4" />
               <span>Cloud Run GPU · NVIDIA L4</span>
             </div>
@@ -86,7 +79,7 @@ export function Scene3DPage() {
           </div>
 
           <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-1.5">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-emerald-700">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-slate-600">
               <Layers className="w-4 h-4" />
               <span>Compact .spz Delivery</span>
             </div>
@@ -99,7 +92,7 @@ export function Scene3DPage() {
           </div>
 
           <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-1.5">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-emerald-700">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase text-slate-600">
               <Ruler className="w-4 h-4" />
               <span>Remote Clearance Verification</span>
             </div>

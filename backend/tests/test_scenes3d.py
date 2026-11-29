@@ -350,3 +350,285 @@ def test_asset_path_traversal_protection(
         # Non-existent valid filename returns 404
         missing = client.get(f"/api/v1/scenes3d/jobs/{DEMO_JOB_ID}/asset/does_not_exist.spz")
         assert missing.status_code == 404
+
+
+def test_realtime_progress_polling_and_sse_local_demo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_gcp_env(monkeypatch)
+    video_bytes = _create_tiny_test_video(tmp_path / "progress_walkthrough.avi")
+
+    with _make_client(tmp_path, demo_step_delay=0.06) as client:
+        create_resp = client.post(
+            "/api/v1/audits/audit-progress-01/scenes3d/upload-url",
+            json={
+                "zone_name": "Utility Basement",
+                "filename": "progress_walkthrough.avi",
+                "content_type": "video/x-msvideo",
+                "preset": "quality",
+            },
+        )
+        assert create_resp.status_code == 200
+        job_id = create_resp.json()["job_id"]
+        assert client.put(create_resp.json()["upload_url"], content=video_bytes).status_code == 200
+        assert client.post(f"/api/v1/scenes3d/jobs/{job_id}/start").status_code == 200
+
+        # Poll dedicated /progress endpoint and capture granular updates
+        seen_statuses: list[str] = []
+        seen_steps: list[int] = []
+        last_snap = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            p_resp = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress")
+            assert p_resp.status_code == 200
+            snap = p_resp.json()
+            last_snap = snap
+            if snap["status"] not in seen_statuses:
+                seen_statuses.append(snap["status"])
+            detail = snap.get("progress_detail") or {}
+            if isinstance(detail.get("current_step"), int):
+                seen_steps.append(detail["current_step"])
+            if snap["is_terminal"]:
+                break
+            time.sleep(0.03)
+
+        assert last_snap is not None
+        assert last_snap["status"] == "ready"
+        assert last_snap["is_terminal"] is True
+        assert last_snap["progress_pct"] == 100
+        assert last_snap["progress_detail"]["substage"] == "complete"
+        assert last_snap["progress_detail"]["source"] == "local_demo"
+        assert last_snap["scene_url"] == f"/api/v1/scenes3d/jobs/{job_id}/asset/scene.spz"
+        assert len(seen_steps) >= 1
+
+        # SSE /events on a completed job immediately streams a terminal ready event and closes
+        with client.stream("GET", f"/api/v1/scenes3d/jobs/{job_id}/events?poll_interval=0.1") as sse:
+            assert sse.status_code == 200
+            assert sse.headers["content-type"].startswith("text/event-stream")
+            body = "".join(sse.iter_text())
+        assert "event: ready" in body
+        assert '"progress_pct": 100' in body
+
+
+def test_gcp_gcs_progress_json_and_cloud_run_fallback_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+    from datetime import datetime, timezone
+
+    _clear_gcp_env(monkeypatch)
+    monkeypatch.setenv("GCP_PROJECT_ID", "demo-proj")
+    monkeypatch.setenv("GCP_3DGS_RAW_BUCKET", "demo-raw")
+    monkeypatch.setenv("GCP_3DGS_SCENES_BUCKET", "demo-scenes")
+
+    class _FakeBlob:
+        def __init__(self, store: dict[str, str], name: str) -> None:
+            self._store = store
+            self._name = name
+
+        def exists(self) -> bool:
+            return self._name in self._store
+
+        def download_as_text(self, encoding: str = "utf-8") -> str:
+            return self._store[self._name]
+
+    class _FakeBucket:
+        def __init__(self, store: dict[str, str]) -> None:
+            self._store = store
+
+        def blob(self, name: str) -> _FakeBlob:
+            return _FakeBlob(self._store, name)
+
+    class _FakeClient:
+        def __init__(self, store: dict[str, str]) -> None:
+            self._store = store
+
+        def bucket(self, _name: str) -> _FakeBucket:
+            return _FakeBucket(self._store)
+
+    gcs_store: dict[str, str] = {}
+    cloud_run_state: dict[str, object] = {
+        "runningCount": 0,
+        "failedCount": 0,
+        "cancelledCount": 0,
+        "createTime": datetime.now(timezone.utc).isoformat(),
+    }
+
+    with _make_client(tmp_path) as client:
+        service: Scene3DService = client.app.state.scene3d_service
+        monkeypatch.setattr(service, "_get_gcs_client", lambda: _FakeClient(gcs_store))
+        monkeypatch.setattr(service, "_fetch_cloud_run_execution_status", lambda _name: dict(cloud_run_state))
+        monkeypatch.setattr(
+            service,
+            "_sign_gcs_url",
+            lambda bucket, blob, **_kw: f"https://signed.example/{bucket}/{blob}",
+        )
+
+        # Create GCP job and simulate Cloud Run dispatch
+        create_resp = client.post(
+            "/api/v1/audits/audit-gcp-01/scenes3d/upload-url",
+            json={"zone_name": "Boiler Room L4", "filename": "tour.mp4", "preset": "quality"},
+        )
+        assert create_resp.status_code == 200
+        job_id = create_resp.json()["job_id"]
+        service._update_job(
+            job_id,
+            status="queued",
+            progress_pct=15,
+            stage_message="Dispatched Cloud Run GPU job.",
+            gcp_execution_name="projects/demo-proj/locations/europe-west4/jobs/sitecheck-3dgs-worker/executions/exec-001",
+        )
+
+        # 1. Before progress.json exists -> Cloud Run provisioning state surfaced
+        p1 = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress").json()
+        assert p1["status"] == "queued"
+        assert p1["progress_detail"]["source"] == "cloud_run"
+        assert p1["progress_detail"]["cloud_run_state"] == "provisioning"
+
+        # 2. Container starts running (reset throttle for deterministic test)
+        service._cloud_run_check_ts.clear()
+        cloud_run_state["runningCount"] = 1
+        p2 = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress").json()
+        assert p2["progress_pct"] == 18
+        assert p2["progress_detail"]["cloud_run_state"] == "running"
+
+        # 3. Worker writes realtime progress.json during gsplat optimization
+        prefix = f"scenes/audit-gcp-01/{job_id}"
+        gcs_store[f"{prefix}/progress.json"] = _json.dumps(
+            {
+                "job_id": job_id,
+                "status": "reconstructing_3dgs",
+                "progress_pct": 74,
+                "stage_message": "Optimizing 3D Gaussians with gsplat (step 500/1000, L1 loss 0.0412)",
+                "substage": "gsplat_refinement",
+                "engine_used": "da3_gsplat",
+                "current_step": 500,
+                "total_steps": 1000,
+                "keyframes_extracted": 96,
+                "gaussian_count": 148200,
+                "elapsed_seconds": 52.4,
+                "eta_seconds": 18.5,
+                "metrics": {"l1_loss": 0.0412, "steps_per_sec": 34.2},
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        p3 = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress").json()
+        assert p3["status"] == "reconstructing_3dgs"
+        assert p3["progress_pct"] == 74
+        assert p3["is_terminal"] is False
+        assert p3["gaussian_count"] == 148200
+        assert p3["progress_detail"]["source"] == "worker_gcs"
+        assert p3["progress_detail"]["current_step"] == 500
+        assert p3["progress_detail"]["total_steps"] == 1000
+        assert p3["progress_detail"]["metrics"]["l1_loss"] == 0.0412
+
+        # 4. Worker finishes and writes metadata.json -> ready 100%
+        gcs_store[f"{prefix}/metadata.json"] = _json.dumps(
+            {
+                "engine_used": "da3_gsplat",
+                "gaussian_count": 148200,
+                "file_size_bytes": 2450100,
+                "metric_scale_calibrated": True,
+                "keyframes_extracted": 96,
+                "elapsed_seconds": 71.2,
+                "scene_spz_uri": f"gs://demo-scenes/{prefix}/scene.spz",
+                "thumbnail_uri": f"gs://demo-scenes/{prefix}/thumbnail.jpg",
+            }
+        )
+        p4 = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress").json()
+        assert p4["status"] == "ready"
+        assert p4["progress_pct"] == 100
+        assert p4["is_terminal"] is True
+        assert p4["progress_detail"]["substage"] == "complete"
+        assert p4["scene_url"].startswith("https://signed.example/")
+
+
+def test_gcp_cloud_run_failure_detected_without_error_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_gcp_env(monkeypatch)
+    monkeypatch.setenv("GCP_PROJECT_ID", "demo-proj")
+    monkeypatch.setenv("GCP_3DGS_RAW_BUCKET", "demo-raw")
+    monkeypatch.setenv("GCP_3DGS_SCENES_BUCKET", "demo-scenes")
+
+    class _EmptyBucket:
+        def blob(self, _name: str):
+            class _NoBlob:
+                def exists(self) -> bool:
+                    return False
+
+            return _NoBlob()
+
+    class _EmptyClient:
+        def bucket(self, _name: str) -> _EmptyBucket:
+            return _EmptyBucket()
+
+    with _make_client(tmp_path) as client:
+        service: Scene3DService = client.app.state.scene3d_service
+        monkeypatch.setattr(service, "_get_gcs_client", lambda: _EmptyClient())
+        monkeypatch.setattr(
+            service,
+            "_sign_gcs_url",
+            lambda bucket, blob, **_kw: f"https://signed.example/{bucket}/{blob}",
+        )
+        monkeypatch.setattr(
+            service,
+            "_fetch_cloud_run_execution_status",
+            lambda _name: {
+                "failedCount": 1,
+                "conditions": [{"type": "Completed", "state": "CONDITION_FAILED", "message": "Container killed (OOM)"}],
+            },
+        )
+
+        create_resp = client.post(
+            "/api/v1/audits/audit-gcp-fail/scenes3d/upload-url",
+            json={"zone_name": "Attic", "filename": "attic.mp4"},
+        )
+        job_id = create_resp.json()["job_id"]
+        service._update_job(
+            job_id,
+            status="queued",
+            progress_pct=15,
+            gcp_execution_name="projects/demo-proj/locations/europe-west4/jobs/sitecheck-3dgs-worker/executions/exec-oom",
+        )
+
+        snap = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress").json()
+        assert snap["status"] == "failed"
+        assert snap["is_terminal"] is True
+        assert "OOM" in (snap["error_message"] or "")
+        assert snap["progress_detail"]["cloud_run_state"] == "failed"
+
+
+def test_webhook_worker_header_and_progress_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_gcp_env(monkeypatch)
+    monkeypatch.setenv("GCP_3DGS_WEBHOOK_SECRET", "worker-secret-xyz")
+    with _make_client(tmp_path) as client:
+        create_resp = client.post(
+            "/api/v1/audits/audit-wh-alias/scenes3d/upload-url",
+            json={"zone_name": "Roof", "filename": "roof.mp4"},
+        )
+        job_id = create_resp.json()["job_id"]
+        resp = client.post(
+            f"/api/v1/scenes3d/jobs/{job_id}/webhook",
+            headers={"X-Scene3D-Secret": "worker-secret-xyz"},
+            json={
+                "status": "reconstructing_3dgs",
+                "progress": 67,
+                "message": "Step 200/250",
+                "substage": "gsplat_refinement",
+                "engine_used": "da3_gsplat",
+                "current_step": 200,
+                "total_steps": 250,
+                "eta_seconds": 12.0,
+                "metrics": {"l1_loss": 0.048},
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["progress_pct"] == 67
+        assert body["stage_message"] == "Step 200/250"
+        assert body["progress_detail"]["source"] == "webhook"
+        assert body["progress_detail"]["current_step"] == 200
+        assert body["progress_detail"]["metrics"]["l1_loss"] == 0.048

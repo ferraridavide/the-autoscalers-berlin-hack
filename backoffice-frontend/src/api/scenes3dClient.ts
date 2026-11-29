@@ -44,6 +44,31 @@ export interface RiskPin3D {
   checklist_item_id?: string
 }
 
+export interface MetricRuler3D {
+  id: string
+  label: string
+  start: [number, number, number]
+  end: [number, number, number]
+  distance_meters?: number | null
+  color?: string
+}
+
+export type Scene3DProgressSource = 'worker_gcs' | 'cloud_run' | 'webhook' | 'local_demo'
+
+export interface Scene3DProgressDetail {
+  substage?: string | null
+  engine_used?: string | null
+  current_step?: number | null
+  total_steps?: number | null
+  keyframes_extracted?: number | null
+  elapsed_seconds?: number | null
+  eta_seconds?: number | null
+  metrics?: Record<string, unknown>
+  source?: Scene3DProgressSource | null
+  cloud_run_state?: string | null
+  updated_at?: string | null
+}
+
 export interface Scene3DJob {
   job_id: string
   audit_id: string
@@ -52,10 +77,12 @@ export interface Scene3DJob {
   status: Scene3DStatus
   progress: number
   stage_label?: string
+  progress_detail?: Scene3DProgressDetail | null
   error?: string | null
   video_filename?: string | null
   video_url?: string | null
   scene_url?: string | null
+  thumbnail_url?: string | null
   format?: string
   gaussian_count?: number | null
   file_size_bytes?: number | null
@@ -63,11 +90,33 @@ export interface Scene3DJob {
   calibration_method?: string | null
   camera_presets: CameraPreset[]
   risk_pins: RiskPin3D[]
+  metric_rulers?: MetricRuler3D[]
+  gcp_execution_name?: string | null
   created_at: string
   updated_at: string
   estimated_seconds?: number | null
   compute_backend?: string | null
   is_demo?: boolean
+}
+
+export interface Scene3DProgressSnapshot {
+  job_id: string
+  audit_id: string
+  zone_name: string
+  preset: Scene3DPreset
+  execution_mode: 'gcp' | 'local_demo'
+  status: Scene3DStatus
+  progress_pct: number
+  stage_message: string
+  is_terminal: boolean
+  progress_detail?: Scene3DProgressDetail | null
+  gaussian_count?: number | null
+  file_size_bytes?: number | null
+  scene_url?: string | null
+  thumbnail_url?: string | null
+  error_message?: string | null
+  created_at: string
+  updated_at: string
 }
 
 export interface Scene3DPresetInfo {
@@ -275,31 +324,99 @@ function advanceDemoJob(runtime: DemoJobRuntime): Scene3DJob {
   const elapsedMs = Date.now() - startedAtMs
   const totalMs = job.preset === 'fast' ? 6500 : 9500
   const frac = Math.min(1, elapsedMs / totalMs)
+  const elapsedSec = Number((elapsedMs / 1000).toFixed(1))
+  const etaSec = Number((Math.max(0, totalMs - elapsedMs) / 1000).toFixed(1))
+  const engineUsed = job.preset === 'fast' ? 'anysplat' : 'da3_gsplat'
+  const totalSteps = job.preset === 'fast' ? 250 : 1000
   const nowIso = new Date().toISOString()
 
   if (frac < 0.14) {
     job.status = 'queued'
     job.progress = Math.round(8 + frac * 60)
-    job.stage_label = 'Queued for NVIDIA L4 GPU worker'
+    job.stage_label = 'Provisioning NVIDIA L4 GPU container on Cloud Run...'
+    job.progress_detail = {
+      substage: 'provisioning_gpu',
+      engine_used: engineUsed,
+      elapsed_seconds: elapsedSec,
+      eta_seconds: etaSec,
+      source: 'local_demo',
+      cloud_run_state: 'provisioning',
+      updated_at: nowIso,
+    }
   } else if (frac < 0.36) {
+    const subFrac = (frac - 0.14) / 0.22
+    const kfTotal = job.preset === 'fast' ? 48 : 96
+    const kfDone = Math.max(1, Math.round(subFrac * kfTotal))
     job.status = 'extracting_frames'
-    job.progress = Math.round(18 + ((frac - 0.14) / 0.22) * 22)
-    job.stage_label = 'Extracting sharp keyframes & blur filtering'
+    job.progress = Math.round(18 + subFrac * 22)
+    job.stage_label = `Extracting sharpest keyframes (${kfDone}/${kfTotal})`
+    job.progress_detail = {
+      substage: 'save_keyframes',
+      engine_used: engineUsed,
+      current_step: kfDone,
+      total_steps: kfTotal,
+      keyframes_extracted: kfDone,
+      elapsed_seconds: elapsedSec,
+      eta_seconds: etaSec,
+      source: 'local_demo',
+      cloud_run_state: 'running',
+      updated_at: nowIso,
+    }
   } else if (frac < 0.82) {
+    const subFrac = (frac - 0.36) / 0.46
+    const curStep = Math.max(1, Math.round(subFrac * totalSteps))
+    const l1Loss = Number((0.12 - subFrac * 0.088).toFixed(4))
     job.status = 'reconstructing_3dgs'
-    job.progress = Math.round(40 + ((frac - 0.36) / 0.46) * 44)
+    job.progress = Math.round(40 + subFrac * 44)
     job.stage_label =
       job.preset === 'fast'
-        ? 'Running AnySplat feed-forward 3DGS'
-        : 'Running DA3METRIC-LARGE + gsplat optimization'
+        ? `Running AnySplat feed-forward 3DGS (step ${curStep}/${totalSteps})`
+        : `Optimizing 3D Gaussians with gsplat (step ${curStep}/${totalSteps}, L1 loss ${l1Loss.toFixed(4)})`
+    job.progress_detail = {
+      substage: job.preset === 'fast' ? 'anysplat_inference' : 'gsplat_refinement',
+      engine_used: engineUsed,
+      current_step: curStep,
+      total_steps: totalSteps,
+      keyframes_extracted: job.preset === 'fast' ? 48 : 96,
+      elapsed_seconds: elapsedSec,
+      eta_seconds: etaSec,
+      metrics: { l1_loss: l1Loss },
+      source: 'local_demo',
+      cloud_run_state: 'running',
+      updated_at: nowIso,
+    }
   } else if (frac < 1.0) {
     job.status = 'compressing_spz'
     job.progress = Math.round(84 + ((frac - 0.82) / 0.18) * 14)
     job.stage_label = 'Quantizing & compressing Gaussian splats to .spz'
+    job.progress_detail = {
+      substage: 'compress_spz',
+      engine_used: engineUsed,
+      current_step: totalSteps,
+      total_steps: totalSteps,
+      keyframes_extracted: job.preset === 'fast' ? 48 : 96,
+      elapsed_seconds: elapsedSec,
+      eta_seconds: etaSec,
+      source: 'local_demo',
+      cloud_run_state: 'running',
+      updated_at: nowIso,
+    }
   } else {
     job.status = 'ready'
     job.progress = 100
     job.stage_label = 'Ready · .spz compressed'
+    job.progress_detail = {
+      substage: 'complete',
+      engine_used: engineUsed,
+      current_step: totalSteps,
+      total_steps: totalSteps,
+      keyframes_extracted: job.preset === 'fast' ? 48 : 96,
+      elapsed_seconds: elapsedSec,
+      eta_seconds: 0,
+      source: 'local_demo',
+      cloud_run_state: 'succeeded',
+      updated_at: nowIso,
+    }
     job.gaussian_count = job.preset === 'fast' ? 142_800 : 318_400
     job.file_size_bytes = job.preset === 'fast' ? 3_150_000 : 7_180_000
     job.metric_scale_calibrated = job.preset === 'quality'
@@ -526,13 +643,24 @@ function normalizeJob(raw: RawBackendJob): Scene3DJob {
 // Public API functions
 // ---------------------------------------------------------------------------
 
+type RawBackendConfig = Partial<Scene3DConfig> & {
+  project_id?: string | null
+  region?: string | null
+  job_name?: string | null
+  scenes_bucket?: string | null
+}
+
 export async function fetchScene3DConfig(): Promise<Scene3DConfig> {
   try {
-    const data = await fetchJsonOrFallback<Partial<Scene3DConfig>>('/api/v1/scenes3d/config')
+    const data = await fetchJsonOrFallback<RawBackendConfig>('/api/v1/scenes3d/config')
     return {
       ...DEMO_CONFIG,
       ...data,
       mode: data.mode === 'gcp' ? 'gcp' : 'local_demo',
+      gcp_project: data.gcp_project ?? data.project_id ?? DEMO_CONFIG.gcp_project,
+      gcp_region: data.gcp_region ?? data.region ?? DEMO_CONFIG.gcp_region,
+      cloud_run_job: data.cloud_run_job ?? data.job_name ?? DEMO_CONFIG.cloud_run_job,
+      gcs_bucket: data.gcs_bucket ?? data.scenes_bucket ?? DEMO_CONFIG.gcs_bucket,
       presets: Array.isArray(data.presets) && data.presets.length > 0 ? data.presets : DEMO_CONFIG.presets,
     }
   } catch (err) {
@@ -718,7 +846,7 @@ export async function startSceneReconstruction(jobId: string): Promise<Scene3DJo
 
   try {
     const data = await fetchJsonOrFallback<Scene3DJob | { job: Scene3DJob }>(
-      `/api/v1/scenes3d/${encodeURIComponent(jobId)}/start`,
+      `/api/v1/scenes3d/jobs/${encodeURIComponent(jobId)}/start`,
       { method: 'POST' }
     )
     const rawJob = 'job' in data && data.job ? data.job : (data as Scene3DJob)

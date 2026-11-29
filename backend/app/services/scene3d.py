@@ -18,6 +18,7 @@ import os
 import re
 import struct
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -68,12 +69,42 @@ Scene3DStatus = Literal[
     "ready",
     "failed",
 ]
+VALID_SCENE3D_STATUSES: frozenset[str] = frozenset(
+    {
+        "awaiting_upload",
+        "queued",
+        "extracting_frames",
+        "reconstructing_3dgs",
+        "compressing_spz",
+        "ready",
+        "failed",
+    }
+)
+IN_FLIGHT_SCENE3D_STATUSES: frozenset[str] = frozenset(
+    {
+        "queued",
+        "extracting_frames",
+        "reconstructing_3dgs",
+        "compressing_spz",
+    }
+)
+TERMINAL_SCENE3D_STATUSES: frozenset[str] = frozenset({"ready", "failed"})
 Scene3DPreset = Literal["fast", "quality"]
 Scene3DExecutionMode = Literal["gcp", "local_demo"]
+Scene3DProgressSource = Literal["worker_gcs", "cloud_run", "webhook", "local_demo"]
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 class Scene3DError(Exception):
@@ -101,14 +132,42 @@ class CameraPreset(BaseModel):
     label: str
     position: list[float]
     target: list[float]
+    fov: float | None = None
+    description: str | None = None
 
 
 class RiskPin3D(BaseModel):
     pin_id: str
     label: str
-    severity: Literal["high", "medium", "low"]
+    severity: Literal["high", "medium", "low", "info"]
     position: list[float]
+    camera_position: list[float] | None = None
     note: str
+    clearance_note: str | None = None
+    action_hint: str | None = None
+
+
+class MetricRuler3D(BaseModel):
+    id: str
+    label: str
+    start: list[float]
+    end: list[float]
+    distance_meters: float | None = None
+    color: str = "#38bdf8"
+
+
+class Scene3DProgressDetail(BaseModel):
+    substage: str | None = None
+    engine_used: str | None = None
+    current_step: int | None = Field(default=None, ge=0)
+    total_steps: int | None = Field(default=None, ge=0)
+    keyframes_extracted: int | None = Field(default=None, ge=0)
+    elapsed_seconds: float | None = Field(default=None, ge=0.0)
+    eta_seconds: float | None = Field(default=None, ge=0.0)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    source: Scene3DProgressSource | None = None
+    cloud_run_state: str | None = None
+    updated_at: str | None = None
 
 
 class Scene3DJob(BaseModel):
@@ -120,6 +179,7 @@ class Scene3DJob(BaseModel):
     status: Scene3DStatus
     progress_pct: int = Field(default=0, ge=0, le=100)
     stage_message: str
+    progress_detail: Scene3DProgressDetail | None = None
     video_filename: str | None = None
     scene_url: str | None = None
     scene_format: str = "spz"
@@ -129,9 +189,30 @@ class Scene3DJob(BaseModel):
     metric_scale_calibrated: bool = False
     camera_presets: list[CameraPreset] = Field(default_factory=list)
     risk_pins: list[RiskPin3D] = Field(default_factory=list)
+    metric_rulers: list[MetricRuler3D] = Field(default_factory=list)
     gcp_execution_name: str | None = None
     gcs_video_uri: str | None = None
     gcs_scene_uri: str | None = None
+    error_message: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class Scene3DProgressResponse(BaseModel):
+    job_id: str
+    audit_id: str
+    zone_name: str
+    preset: Scene3DPreset
+    execution_mode: Scene3DExecutionMode
+    status: Scene3DStatus
+    progress_pct: int = Field(default=0, ge=0, le=100)
+    stage_message: str
+    is_terminal: bool = False
+    progress_detail: Scene3DProgressDetail | None = None
+    gaussian_count: int | None = None
+    file_size_bytes: int | None = None
+    scene_url: str | None = None
+    thumbnail_url: str | None = None
     error_message: str | None = None
     created_at: str
     updated_at: str
@@ -167,18 +248,32 @@ class Scene3DUploadUrlResponse(BaseModel):
 class Scene3DWebhookPayload(BaseModel):
     status: Scene3DStatus | None = None
     progress_pct: int | None = Field(default=None, ge=0, le=100)
+    progress: int | None = Field(default=None, ge=0, le=100)
     stage_message: str | None = None
+    message: str | None = None
+    substage: str | None = None
+    engine_used: str | None = None
+    current_step: int | None = Field(default=None, ge=0)
+    total_steps: int | None = Field(default=None, ge=0)
+    keyframes_extracted: int | None = Field(default=None, ge=0)
+    elapsed_seconds: float | None = Field(default=None, ge=0.0)
+    eta_seconds: float | None = Field(default=None, ge=0.0)
+    metrics: dict[str, Any] | None = None
     scene_url: str | None = None
     scene_format: str | None = None
     thumbnail_url: str | None = None
     gcs_scene_uri: str | None = None
+    scene_spz_uri: str | None = None
     gcs_thumbnail_uri: str | None = None
+    thumbnail_uri: str | None = None
     gaussian_count: int | None = Field(default=None, ge=0)
     file_size_bytes: int | None = Field(default=None, ge=0)
     metric_scale_calibrated: bool | None = None
-    camera_presets: list[CameraPreset] | None = None
+    camera_presets: list[dict[str, Any]] | None = None
     risk_pins: list[RiskPin3D] | None = None
     error_message: str | None = None
+    error: str | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class Scene3DListResponse(BaseModel):
@@ -1141,6 +1236,10 @@ class Scene3DService:
         self.demo_step_delay = demo_step_delay
         self._lock = threading.Lock()
         self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._gcs_client: Any = None
+        self._gcs_client_project: str | None = None
+        self._gcp_credentials: Any = None
+        self._cloud_run_check_ts: dict[str, float] = {}
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
@@ -1148,13 +1247,18 @@ class Scene3DService:
     # ------------------------------------------------------------------
 
     def _gcp_env(self) -> dict[str, str]:
+        project_id = os.getenv("GCP_PROJECT_ID", "").strip()
+        default_signing_sa = (
+            f"sitecheck-3dgs-worker@{project_id}.iam.gserviceaccount.com" if project_id else ""
+        )
         return {
-            "project_id": os.getenv("GCP_PROJECT_ID", "").strip(),
+            "project_id": project_id,
             "region": os.getenv("GCP_REGION", "europe-west4").strip() or "europe-west4",
             "raw_bucket": os.getenv("GCP_3DGS_RAW_BUCKET", "").strip(),
             "scenes_bucket": os.getenv("GCP_3DGS_SCENES_BUCKET", "").strip(),
             "job_name": os.getenv("GCP_3DGS_JOB_NAME", "sitecheck-3dgs-worker").strip()
             or "sitecheck-3dgs-worker",
+            "signing_sa": os.getenv("GCP_3DGS_SIGNING_SA", default_signing_sa).strip(),
             "webhook_url": os.getenv("GCP_3DGS_WEBHOOK_URL", "").strip(),
             "webhook_secret": os.getenv("GCP_3DGS_WEBHOOK_SECRET", "").strip(),
             "gpu_type": os.getenv("GCP_3DGS_GPU_TYPE", "nvidia-l4").strip() or "nvidia-l4",
@@ -1208,7 +1312,11 @@ class Scene3DService:
             ) from exc
 
         try:
-            client = storage.Client(project=self._gcp_env()["project_id"] or None)
+            import google.auth  # type: ignore[import-not-found]
+            from google.auth.transport.requests import Request as GoogleAuthRequest  # type: ignore[import-not-found]
+
+            env = self._gcp_env()
+            client = storage.Client(project=env["project_id"] or None)
             bucket = client.bucket(bucket_name)
             blob = bucket.blob(blob_name)
             kwargs: dict[str, Any] = {
@@ -1218,6 +1326,17 @@ class Scene3DService:
             }
             if content_type and method.upper() == "PUT":
                 kwargs["content_type"] = content_type
+
+            # Support both Service Account private-key signing and User ADC IAM signBlob
+            creds = client._credentials  # noqa: SLF001
+            if not hasattr(creds, "sign_bytes"):
+                signing_sa = env["signing_sa"]
+                if not signing_sa:
+                    raise RuntimeError("No local signing key or GCP_3DGS_SIGNING_SA configured")
+                if not getattr(creds, "token", None) or not getattr(creds, "valid", False):
+                    creds.refresh(GoogleAuthRequest())
+                kwargs["service_account_email"] = signing_sa
+                kwargs["access_token"] = creds.token
             return str(blob.generate_signed_url(**kwargs))
         except Exception as exc:
             raise Scene3DUnavailableError(
@@ -1225,6 +1344,352 @@ class Scene3DService:
                 "Service Account Token Creator / signing permissions are configured, "
                 f"or switch to local_demo mode. Underlying error: {exc}"
             ) from exc
+
+    def _upload_bytes_to_gcs(self, gcs_uri: str, data: bytes, content_type: str) -> None:
+        parsed = self._parse_gcs_uri(gcs_uri)
+        if parsed is None:
+            raise Scene3DValidationError(f"Invalid GCS URI: {gcs_uri}")
+        try:
+            from google.cloud import storage  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise Scene3DUnavailableError("`google-cloud-storage` is not installed.") from exc
+        client = storage.Client(project=self._gcp_env()["project_id"] or None)
+        blob = client.bucket(parsed[0]).blob(parsed[1])
+        blob.upload_from_string(data, content_type=content_type)
+
+    def _get_gcs_client(self) -> Any:
+        from google.cloud import storage  # type: ignore[import-not-found]
+
+        project_id = self._gcp_env()["project_id"] or None
+        if self._gcs_client is None or self._gcs_client_project != project_id:
+            self._gcs_client = storage.Client(project=project_id)
+            self._gcs_client_project = project_id
+        return self._gcs_client
+
+    def _get_gcp_access_token(self) -> str | None:
+        try:
+            import google.auth  # type: ignore[import-not-found]
+            from google.auth.transport.requests import Request as GoogleAuthRequest  # type: ignore[import-not-found]
+
+            if self._gcp_credentials is None:
+                self._gcp_credentials, _ = google.auth.default(
+                    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+                )
+            if not getattr(self._gcp_credentials, "valid", False) or not getattr(
+                self._gcp_credentials, "token", None
+            ):
+                self._gcp_credentials.refresh(GoogleAuthRequest())
+            token = getattr(self._gcp_credentials, "token", None)
+            return str(token) if token else None
+        except Exception as exc:
+            logger.debug("Unable to obtain GCP access token for polling: %s", exc)
+            return None
+
+    def _fetch_cloud_run_execution_status(self, execution_name: str) -> dict[str, Any] | None:
+        """Query Cloud Run Jobs v2 Executions API for container provisioning / crash status."""
+        if not execution_name or execution_name.endswith("/pending"):
+            return None
+        token = self._get_gcp_access_token()
+        if not token:
+            return None
+        url = f"https://run.googleapis.com/v2/{execution_name.lstrip('/')}"
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.get(url, headers={"Authorization": f"Bearer {token}"})
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+            logger.debug("Cloud Run execution poll %s returned HTTP %d", execution_name, resp.status_code)
+        except Exception as exc:
+            logger.debug("Cloud Run execution poll failed for %s: %s", execution_name, exc)
+        return None
+
+    def _extract_cloud_run_failure_reason(self, exec_data: dict[str, Any]) -> str:
+        conditions = exec_data.get("conditions")
+        if isinstance(conditions, list):
+            for cond in conditions:
+                if not isinstance(cond, dict):
+                    continue
+                if cond.get("state") == "CONDITION_FAILED" or cond.get("type") == "Completed":
+                    msg = cond.get("message") or cond.get("reason")
+                    if msg:
+                        return str(msg)
+        if int(exec_data.get("cancelledCount") or 0) > 0:
+            return "Cloud Run GPU execution was cancelled."
+        return "Cloud Run L4 GPU execution exited with an error."
+
+    def _sync_gcp_job_from_cloud_run(
+        self,
+        job: Scene3DJob,
+        *,
+        has_worker_progress: bool,
+    ) -> Scene3DJob:
+        if not job.gcp_execution_name:
+            return job
+        now_mono = time.monotonic()
+        last_check = self._cloud_run_check_ts.get(job.job_id, 0.0)
+        if (now_mono - last_check) < 4.0:
+            return job
+        self._cloud_run_check_ts[job.job_id] = now_mono
+
+        exec_data = self._fetch_cloud_run_execution_status(job.gcp_execution_name)
+        if not exec_data:
+            return job
+
+        failed_count = int(exec_data.get("failedCount") or 0)
+        cancelled_count = int(exec_data.get("cancelledCount") or 0)
+        running_count = int(exec_data.get("runningCount") or 0)
+
+        started_dt = (
+            _parse_iso_dt(exec_data.get("startTime"))
+            or _parse_iso_dt(exec_data.get("createTime"))
+            or _parse_iso_dt(job.created_at)
+        )
+        elapsed_seconds = (
+            round(max(0.0, (datetime.now(timezone.utc) - started_dt).total_seconds()), 1)
+            if started_dt is not None
+            else None
+        )
+
+        if failed_count > 0 or cancelled_count > 0:
+            reason = self._extract_cloud_run_failure_reason(exec_data)
+            state_label = "cancelled" if cancelled_count > 0 else "failed"
+            return self._update_job(
+                job.job_id,
+                status="failed",
+                stage_message="Cloud Run L4 reconstruction failed.",
+                error_message=reason,
+                progress_detail=Scene3DProgressDetail(
+                    substage="failed",
+                    elapsed_seconds=elapsed_seconds,
+                    source="cloud_run",
+                    cloud_run_state=state_label,
+                    updated_at=_utc_now_iso(),
+                ),
+            )
+
+        if has_worker_progress:
+            return job
+
+        if running_count > 0:
+            new_pct = max(job.progress_pct, 18)
+            new_msg = "NVIDIA L4 GPU container running — starting reconstruction worker..."
+            new_detail = Scene3DProgressDetail(
+                substage="container_starting",
+                elapsed_seconds=elapsed_seconds,
+                source="cloud_run",
+                cloud_run_state="running",
+                updated_at=_utc_now_iso(),
+            )
+        else:
+            new_pct = max(job.progress_pct, 15)
+            new_msg = "Provisioning NVIDIA L4 GPU container on Cloud Run..."
+            new_detail = Scene3DProgressDetail(
+                substage="provisioning_gpu",
+                elapsed_seconds=elapsed_seconds,
+                source="cloud_run",
+                cloud_run_state="provisioning",
+                updated_at=_utc_now_iso(),
+            )
+
+        return self._update_job(
+            job.job_id,
+            progress_pct=new_pct,
+            stage_message=new_msg,
+            progress_detail=new_detail,
+        )
+
+    def _sync_gcp_job_from_gcs(self, job: Scene3DJob) -> Scene3DJob:
+        """
+        Poll GCS output prefix (`metadata.json`, `error.json`, and realtime `progress.json`)
+        plus Cloud Run Executions API so localhost FastAPI surfaces live GPU progress
+        automatically even without a public webhook tunnel.
+        """
+        if job.execution_mode != "gcp" or job.status not in IN_FLIGHT_SCENE3D_STATUSES:
+            return job
+        if not job.gcs_scene_uri:
+            return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
+        parsed = self._parse_gcs_uri(job.gcs_scene_uri)
+        if parsed is None:
+            return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
+
+        bucket_name, scene_blob_name = parsed
+        prefix = scene_blob_name.rsplit("/", 1)[0]
+        meta_blob_name = f"{prefix}/metadata.json"
+        err_blob_name = f"{prefix}/error.json"
+        progress_blob_name = f"{prefix}/progress.json"
+
+        try:
+            client = self._get_gcs_client()
+            bucket = client.bucket(bucket_name)
+
+            # 1. Completed scene (`metadata.json`)
+            meta_blob = bucket.blob(meta_blob_name)
+            if meta_blob.exists():
+                meta = json.loads(meta_blob.download_as_text(encoding="utf-8"))
+                return self._apply_gcs_metadata(job, meta)
+
+            # 2. Failed scene (`error.json`)
+            err_blob = bucket.blob(err_blob_name)
+            if err_blob.exists():
+                err_data = json.loads(err_blob.download_as_text(encoding="utf-8"))
+                return self._update_job(
+                    job.job_id,
+                    status="failed",
+                    stage_message="Cloud Run L4 reconstruction failed.",
+                    error_message=str(err_data.get("error") or "Worker execution failed"),
+                    progress_detail=Scene3DProgressDetail(
+                        substage="failed",
+                        source="worker_gcs",
+                        updated_at=str(err_data.get("failed_at") or _utc_now_iso()),
+                    ),
+                )
+
+            # 3. Live in-flight progress (`progress.json`)
+            progress_blob = bucket.blob(progress_blob_name)
+            if progress_blob.exists():
+                prog = json.loads(progress_blob.download_as_text(encoding="utf-8"))
+                if isinstance(prog, dict):
+                    updated_job = self._apply_gcs_progress(job, prog)
+                    # If progress.json hasn't moved in >15s, also check Cloud Run for unexpected crash/OOM
+                    prog_dt = _parse_iso_dt(str(prog.get("timestamp") or ""))
+                    if (
+                        updated_job.status in IN_FLIGHT_SCENE3D_STATUSES
+                        and prog_dt is not None
+                        and (datetime.now(timezone.utc) - prog_dt).total_seconds() > 15.0
+                    ):
+                        return self._sync_gcp_job_from_cloud_run(updated_job, has_worker_progress=True)
+                    return updated_job
+        except Exception as exc:
+            logger.debug("GCS sync check skipped for %s: %s", job.job_id, exc)
+            return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
+
+        # 4. No GCS progress file yet -> inspect Cloud Run execution provisioning/running/failure state
+        return self._sync_gcp_job_from_cloud_run(job, has_worker_progress=False)
+
+    def _apply_gcs_progress(self, job: Scene3DJob, prog: dict[str, Any]) -> Scene3DJob:
+        raw_status = prog.get("status")
+        status_val: Scene3DStatus = job.status
+        if isinstance(raw_status, str) and raw_status in VALID_SCENE3D_STATUSES:
+            # Don't jump to ready before metadata.json is readable; cap at compressing_spz 99%
+            if raw_status == "ready":
+                status_val = "compressing_spz"
+            else:
+                status_val = raw_status  # type: ignore[assignment]
+
+        raw_pct = prog.get("progress_pct")
+        if raw_pct is None:
+            raw_pct = prog.get("progress")
+        if isinstance(raw_pct, (int, float)):
+            pct_val = max(0, min(99 if status_val != "ready" else 100, int(round(raw_pct))))
+        else:
+            pct_val = job.progress_pct
+
+        stage_msg = prog.get("stage_message") or prog.get("message") or job.stage_message
+        raw_metrics = prog.get("metrics")
+        metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+
+        detail = Scene3DProgressDetail(
+            substage=str(prog["substage"]) if prog.get("substage") is not None else None,
+            engine_used=str(prog["engine_used"]) if prog.get("engine_used") is not None else None,
+            current_step=int(prog["current_step"]) if isinstance(prog.get("current_step"), int) else None,
+            total_steps=int(prog["total_steps"]) if isinstance(prog.get("total_steps"), int) else None,
+            keyframes_extracted=int(prog["keyframes_extracted"])
+            if isinstance(prog.get("keyframes_extracted"), int)
+            else None,
+            elapsed_seconds=float(prog["elapsed_seconds"])
+            if isinstance(prog.get("elapsed_seconds"), (int, float))
+            else None,
+            eta_seconds=float(prog["eta_seconds"])
+            if isinstance(prog.get("eta_seconds"), (int, float))
+            else None,
+            metrics=metrics,
+            source="worker_gcs",
+            cloud_run_state="running" if status_val in IN_FLIGHT_SCENE3D_STATUSES else status_val,
+            updated_at=str(prog.get("timestamp") or _utc_now_iso()),
+        )
+
+        updates: dict[str, Any] = {
+            "status": status_val,
+            "progress_pct": pct_val,
+            "stage_message": str(stage_msg),
+            "progress_detail": detail,
+        }
+        if isinstance(prog.get("gaussian_count"), int):
+            updates["gaussian_count"] = prog["gaussian_count"]
+        thumb_uri = prog.get("thumbnail_uri")
+        if isinstance(thumb_uri, str) and thumb_uri and not job.thumbnail_url:
+            updates["thumbnail_url"] = thumb_uri
+        if status_val == "failed":
+            updates["error_message"] = str(prog.get("error") or prog.get("error_message") or "Worker failed")
+
+        # Skip disk write when identical to persisted job state
+        if (
+            job.status == updates["status"]
+            and job.progress_pct == updates["progress_pct"]
+            and job.stage_message == updates["stage_message"]
+            and job.progress_detail == updates["progress_detail"]
+            and updates.get("gaussian_count", job.gaussian_count) == job.gaussian_count
+            and updates.get("thumbnail_url", job.thumbnail_url) == job.thumbnail_url
+            and updates.get("error_message", job.error_message) == job.error_message
+        ):
+            return job
+        return self._update_job(job.job_id, **updates)
+
+    def _apply_gcs_metadata(self, job: Scene3DJob, meta: dict[str, Any]) -> Scene3DJob:
+        raw_presets = meta.get("camera_presets")
+        presets: list[CameraPreset] = []
+        if isinstance(raw_presets, list):
+            for idx, item in enumerate(raw_presets):
+                if isinstance(item, dict):
+                    presets.append(
+                        CameraPreset(
+                            id=str(item.get("id") or item.get("name") or f"cam_{idx}"),
+                            label=str(item.get("label") or item.get("name") or f"View {idx + 1}"),
+                            position=[float(v) for v in item.get("position", [0.0, 1.5, 2.5])[:3]],
+                            target=[float(v) for v in item.get("target", [0.0, 1.0, 0.0])[:3]],
+                            fov=float(item["fov"]) if isinstance(item.get("fov"), (int, float)) else None,
+                            description=str(item["description"]) if item.get("description") else None,
+                        )
+                    )
+
+        raw_qm = meta.get("quality_metrics")
+        metrics_dict = raw_qm if isinstance(raw_qm, dict) else {}
+
+        updates: dict[str, Any] = {
+            "status": "ready",
+            "progress_pct": 100,
+            "stage_message": (
+                f"3D scene ready ({meta.get('engine_used', 'gcp-l4')}, "
+                f"{meta.get('gaussian_count', 0):,} Gaussians)"
+            ),
+            "progress_detail": Scene3DProgressDetail(
+                substage="complete",
+                engine_used=str(meta.get("engine_used")) if meta.get("engine_used") else None,
+                keyframes_extracted=int(meta["keyframes_extracted"])
+                if isinstance(meta.get("keyframes_extracted"), int)
+                else None,
+                elapsed_seconds=float(meta["elapsed_seconds"])
+                if isinstance(meta.get("elapsed_seconds"), (int, float))
+                else None,
+                eta_seconds=0.0,
+                metrics=metrics_dict,
+                source="worker_gcs",
+                cloud_run_state="succeeded",
+                updated_at=str(meta.get("completed_at") or _utc_now_iso()),
+            ),
+            "scene_url": f"/api/v1/scenes3d/jobs/{job.job_id}/asset/scene.spz",
+            "thumbnail_url": meta.get("thumbnail_uri")
+            or f"/api/v1/scenes3d/jobs/{job.job_id}/asset/thumbnail.jpg",
+            "gcs_scene_uri": meta.get("scene_spz_uri") or job.gcs_scene_uri,
+            "gaussian_count": meta.get("gaussian_count"),
+            "file_size_bytes": meta.get("file_size_bytes"),
+            "metric_scale_calibrated": bool(meta.get("metric_scale_calibrated", False)),
+            "error_message": None,
+        }
+        if presets:
+            updates["camera_presets"] = presets
+        return self._update_job(job.job_id, **updates)
 
     def _hydrate_job_urls(self, job: Scene3DJob) -> Scene3DJob:
         """Sign GCS GET URLs on read when `gcs_scene_uri` (or gs:// thumbnail) is set."""
@@ -1377,7 +1842,13 @@ class Scene3DService:
             matched.append(demo.model_copy(update={"audit_id": audit_id}))
 
         matched.sort(key=lambda j: j.created_at, reverse=True)
-        return [self._hydrate_job_urls(j) for j in matched]
+        synced = [
+            self._sync_gcp_job_from_gcs(j)
+            if j.execution_mode == "gcp" and j.status in IN_FLIGHT_SCENE3D_STATUSES
+            else j
+            for j in matched
+        ]
+        return [self._hydrate_job_urls(j) for j in synced]
 
     def get_job(self, job_id: str) -> Scene3DJob:
         if job_id == DEMO_JOB_ID:
@@ -1388,7 +1859,31 @@ class Scene3DService:
             job = jobs.get(job_id)
         if job is None:
             raise Scene3DNotFoundError(f"3D scene job not found: {job_id}")
+        job = self._sync_gcp_job_from_gcs(job)
         return self._hydrate_job_urls(job)
+
+    def get_job_progress(self, job_id: str) -> Scene3DProgressResponse:
+        """Return a live-synced lightweight progress snapshot for polling / SSE clients."""
+        job = self.get_job(job_id)
+        return Scene3DProgressResponse(
+            job_id=job.job_id,
+            audit_id=job.audit_id,
+            zone_name=job.zone_name,
+            preset=job.preset,
+            execution_mode=job.execution_mode,
+            status=job.status,
+            progress_pct=job.progress_pct,
+            stage_message=job.stage_message,
+            is_terminal=job.status in TERMINAL_SCENE3D_STATUSES,
+            progress_detail=job.progress_detail,
+            gaussian_count=job.gaussian_count,
+            file_size_bytes=job.file_size_bytes,
+            scene_url=job.scene_url if job.status == "ready" else None,
+            thumbnail_url=job.thumbnail_url,
+            error_message=job.error_message,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+        )
 
     def create_upload_session(
         self,
@@ -1410,13 +1905,20 @@ class Scene3DService:
             scenes_bucket = env["scenes_bucket"]
             video_blob = f"uploads/{audit_id}/{job_id}/{safe_filename}"
             scene_blob = f"scenes/{audit_id}/{job_id}/scene.spz"
-            upload_url = self._sign_gcs_url(
-                raw_bucket,
-                video_blob,
-                method="PUT",
-                content_type=content_type,
-                expiration_seconds=900,
-            )
+            try:
+                upload_url = self._sign_gcs_url(
+                    raw_bucket,
+                    video_blob,
+                    method="PUT",
+                    content_type=content_type,
+                    expiration_seconds=900,
+                )
+            except Scene3DUnavailableError as exc:
+                logger.info(
+                    "Direct GCS V4 signing unavailable (%s); using FastAPI GCS upload proxy",
+                    exc,
+                )
+                upload_url = f"/api/v1/scenes3d/jobs/{job_id}/upload"
             job = Scene3DJob(
                 job_id=job_id,
                 audit_id=audit_id,
@@ -1425,7 +1927,7 @@ class Scene3DService:
                 execution_mode="gcp",
                 status="awaiting_upload",
                 progress_pct=0,
-                stage_message="Ready for direct GCS video upload.",
+                stage_message="Ready for GCS video upload.",
                 video_filename=safe_filename,
                 gcs_video_uri=f"gs://{raw_bucket}/{video_blob}",
                 gcs_scene_uri=f"gs://{scenes_bucket}/{scene_blob}",
@@ -1483,11 +1985,16 @@ class Scene3DService:
         tmp_path.write_bytes(data)
         tmp_path.replace(video_path)
 
+        if job.execution_mode == "gcp" and job.gcs_video_uri:
+            self._upload_bytes_to_gcs(job.gcs_video_uri, data, "video/mp4")
+
         return self._update_job(
             job_id,
             video_filename=safe_name,
             progress_pct=max(job.progress_pct, 10),
-            stage_message="Walkthrough video uploaded. Ready to start 3D reconstruction.",
+            stage_message="Walkthrough video uploaded to GCS. Ready to start 3D reconstruction."
+            if job.execution_mode == "gcp"
+            else "Walkthrough video uploaded. Ready to start 3D reconstruction.",
         )
 
     async def start_reconstruction(self, job_id: str) -> Scene3DJob:
@@ -1599,12 +2106,20 @@ class Scene3DService:
             status="queued",
             progress_pct=15,
             stage_message=f"Dispatched Cloud Run GPU job ({env['gpu_type']}) in {env['region']}.",
+            progress_detail=Scene3DProgressDetail(
+                substage="provisioning_gpu",
+                elapsed_seconds=0.0,
+                source="cloud_run",
+                cloud_run_state="provisioning",
+                updated_at=_utc_now_iso(),
+            ),
             gcp_execution_name=str(execution_name),
             error_message=None,
         )
 
     async def _run_local_demo_pipeline(self, job_id: str) -> None:
         """Fast local walkthrough reconstruction pipeline producing real SPZ v2 + thumbnail."""
+        t0 = time.monotonic()
         try:
             job = self.get_job(job_id)
             job_dir = self.root_dir / job_id
@@ -1612,13 +2127,23 @@ class Scene3DService:
             video_path = job_dir / (job.video_filename or "walkthrough.mp4")
             thumb_path = job_dir / "thumbnail.jpg"
             scene_path = job_dir / "scene.spz"
+            engine_label = "da3_gsplat" if job.preset == "quality" else "anysplat"
+            total_opt_steps = 1000 if job.preset == "quality" else 250
 
             # Stage 1: Extract frames & generate thumbnail
             self._update_job(
                 job_id,
                 status="extracting_frames",
-                progress_pct=35,
-                stage_message="Extracting sharp keyframes & estimating camera poses...",
+                progress_pct=25,
+                stage_message="Extracting sharpest keyframes & estimating camera poses...",
+                progress_detail=Scene3DProgressDetail(
+                    substage="score_frames",
+                    engine_used=engine_label,
+                    elapsed_seconds=round(time.monotonic() - t0, 2),
+                    eta_seconds=round(self.demo_step_delay * 3.0, 1),
+                    source="local_demo",
+                    updated_at=_utc_now_iso(),
+                ),
             )
             seed_frames = await asyncio.to_thread(_extract_video_frames, video_path, 3)
             mid_frame = seed_frames[len(seed_frames) // 2] if seed_frames else None
@@ -1628,23 +2153,72 @@ class Scene3DService:
                 job.zone_name,
                 mid_frame,
             )
-            await asyncio.sleep(self.demo_step_delay)
-
-            # Stage 2: Reconstructing 3D Gaussian Splats
+            keyframes_count = max(len(seed_frames), 12)
             self._update_job(
                 job_id,
-                status="reconstructing_3dgs",
-                progress_pct=68,
-                stage_message="Optimizing 3D Gaussian Splats & calibrating metric room scale...",
+                status="extracting_frames",
+                progress_pct=35,
+                stage_message=f"Extracted {keyframes_count} sharp keyframes & preview thumbnail.",
+                thumbnail_url=f"/api/v1/scenes3d/jobs/{job_id}/asset/thumbnail.jpg",
+                progress_detail=Scene3DProgressDetail(
+                    substage="keyframes_ready",
+                    engine_used=engine_label,
+                    keyframes_extracted=keyframes_count,
+                    elapsed_seconds=round(time.monotonic() - t0, 2),
+                    eta_seconds=round(self.demo_step_delay * 2.2, 1),
+                    source="local_demo",
+                    updated_at=_utc_now_iso(),
+                ),
             )
-            await asyncio.sleep(self.demo_step_delay * 1.2)
+            await asyncio.sleep(self.demo_step_delay * 0.6)
+
+            # Stage 2: Reconstructing 3D Gaussian Splats (granular sub-steps for live polling)
+            opt_checkpoints = (
+                (48, 0.25, 0.089),
+                (62, 0.55, 0.056),
+                (76, 0.85, 0.039),
+                (82, 1.0, 0.031),
+            )
+            sub_delay = (self.demo_step_delay * 1.2) / len(opt_checkpoints)
+            for pct, frac, loss in opt_checkpoints:
+                cur_step = int(round(total_opt_steps * frac))
+                self._update_job(
+                    job_id,
+                    status="reconstructing_3dgs",
+                    progress_pct=pct,
+                    stage_message=(
+                        f"Optimizing 3D Gaussian Splats (step {cur_step}/{total_opt_steps}, L1 loss {loss:.3f})..."
+                    ),
+                    progress_detail=Scene3DProgressDetail(
+                        substage="gsplat_refinement",
+                        engine_used=engine_label,
+                        current_step=cur_step,
+                        total_steps=total_opt_steps,
+                        keyframes_extracted=keyframes_count,
+                        elapsed_seconds=round(time.monotonic() - t0, 2),
+                        eta_seconds=round(max(0.2, (1.0 - frac) * self.demo_step_delay * 1.6), 1),
+                        metrics={"l1_loss": loss},
+                        source="local_demo",
+                        updated_at=_utc_now_iso(),
+                    ),
+                )
+                await asyncio.sleep(sub_delay)
 
             # Stage 3: Compressing Niantic SPZ v2 binary
             self._update_job(
                 job_id,
                 status="compressing_spz",
-                progress_pct=88,
+                progress_pct=90,
                 stage_message="Compressing Niantic SPZ v2 binary splat cloud...",
+                progress_detail=Scene3DProgressDetail(
+                    substage="compress_spz",
+                    engine_used=engine_label,
+                    keyframes_extracted=keyframes_count,
+                    elapsed_seconds=round(time.monotonic() - t0, 2),
+                    eta_seconds=round(self.demo_step_delay * 0.5, 1),
+                    source="local_demo",
+                    updated_at=_utc_now_iso(),
+                ),
             )
             gaussian_count, file_size = await asyncio.to_thread(
                 generate_demo_room_spz,
@@ -1652,7 +2226,7 @@ class Scene3DService:
                 seed_frames if seed_frames else None,
                 job.preset,
             )
-            await asyncio.sleep(self.demo_step_delay * 0.85)
+            await asyncio.sleep(self.demo_step_delay * 0.6)
 
             # Stage 4: Ready
             self._update_job(
@@ -1660,6 +2234,17 @@ class Scene3DService:
                 status="ready",
                 progress_pct=100,
                 stage_message="3D Gaussian Splat scene ready for interactive walkthrough.",
+                progress_detail=Scene3DProgressDetail(
+                    substage="complete",
+                    engine_used=engine_label,
+                    current_step=total_opt_steps,
+                    total_steps=total_opt_steps,
+                    keyframes_extracted=keyframes_count,
+                    elapsed_seconds=round(time.monotonic() - t0, 2),
+                    eta_seconds=0.0,
+                    source="local_demo",
+                    updated_at=_utc_now_iso(),
+                ),
                 scene_url=f"/api/v1/scenes3d/jobs/{job_id}/asset/scene.spz",
                 scene_format="spz",
                 thumbnail_url=f"/api/v1/scenes3d/jobs/{job_id}/asset/thumbnail.jpg",
@@ -1699,6 +2284,8 @@ class Scene3DService:
         self.get_job(job_id)
 
         updates: dict[str, Any] = {}
+        meta = payload.metadata or {}
+
         for field_name in (
             "status",
             "progress_pct",
@@ -1710,7 +2297,6 @@ class Scene3DService:
             "gaussian_count",
             "file_size_bytes",
             "metric_scale_calibrated",
-            "camera_presets",
             "risk_pins",
             "error_message",
         ):
@@ -1718,8 +2304,80 @@ class Scene3DService:
             if value is not None:
                 updates[field_name] = value
 
-        if payload.gcs_thumbnail_uri is not None and "thumbnail_url" not in updates:
-            updates["thumbnail_url"] = payload.gcs_thumbnail_uri
+        if "progress_pct" not in updates and payload.progress is not None:
+            updates["progress_pct"] = payload.progress
+        if "stage_message" not in updates and payload.message is not None:
+            updates["stage_message"] = payload.message
+        if "error_message" not in updates and payload.error is not None:
+            updates["error_message"] = payload.error
+
+        # Build / merge live progress_detail from webhook fields
+        has_detail = any(
+            v is not None
+            for v in (
+                payload.substage,
+                payload.engine_used,
+                payload.current_step,
+                payload.total_steps,
+                payload.keyframes_extracted,
+                payload.elapsed_seconds,
+                payload.eta_seconds,
+                payload.metrics,
+                meta.get("engine_used"),
+                meta.get("keyframes_extracted"),
+                meta.get("elapsed_seconds"),
+            )
+        )
+        if has_detail:
+            updates["progress_detail"] = Scene3DProgressDetail(
+                substage=payload.substage,
+                engine_used=payload.engine_used or (str(meta["engine_used"]) if meta.get("engine_used") else None),
+                current_step=payload.current_step,
+                total_steps=payload.total_steps,
+                keyframes_extracted=payload.keyframes_extracted
+                if payload.keyframes_extracted is not None
+                else (int(meta["keyframes_extracted"]) if isinstance(meta.get("keyframes_extracted"), int) else None),
+                elapsed_seconds=payload.elapsed_seconds
+                if payload.elapsed_seconds is not None
+                else (float(meta["elapsed_seconds"]) if isinstance(meta.get("elapsed_seconds"), (int, float)) else None),
+                eta_seconds=payload.eta_seconds,
+                metrics=payload.metrics or {},
+                source="webhook",
+                updated_at=_utc_now_iso(),
+            )
+
+        scene_uri = payload.gcs_scene_uri or payload.scene_spz_uri or meta.get("scene_spz_uri")
+        if scene_uri is not None:
+            updates["gcs_scene_uri"] = str(scene_uri)
+
+        thumb_uri = payload.gcs_thumbnail_uri or payload.thumbnail_uri or meta.get("thumbnail_uri")
+        if thumb_uri is not None and "thumbnail_url" not in updates:
+            updates["thumbnail_url"] = str(thumb_uri)
+
+        if "gaussian_count" not in updates and isinstance(meta.get("gaussian_count"), int):
+            updates["gaussian_count"] = meta["gaussian_count"]
+        if "file_size_bytes" not in updates and isinstance(meta.get("file_size_bytes"), int):
+            updates["file_size_bytes"] = meta["file_size_bytes"]
+        if "metric_scale_calibrated" not in updates and isinstance(meta.get("metric_scale_calibrated"), bool):
+            updates["metric_scale_calibrated"] = meta["metric_scale_calibrated"]
+
+        raw_presets = payload.camera_presets or meta.get("camera_presets")
+        if isinstance(raw_presets, list) and raw_presets:
+            normalized_presets: list[CameraPreset] = []
+            for idx, item in enumerate(raw_presets):
+                if isinstance(item, CameraPreset):
+                    normalized_presets.append(item)
+                elif isinstance(item, dict):
+                    normalized_presets.append(
+                        CameraPreset(
+                            id=str(item.get("id") or item.get("name") or f"cam_{idx}"),
+                            label=str(item.get("label") or item.get("name") or f"View {idx + 1}"),
+                            position=[float(v) for v in item.get("position", [0.0, 1.5, 2.5])[:3]],
+                            target=[float(v) for v in item.get("target", [0.0, 1.0, 0.0])[:3]],
+                        )
+                    )
+            if normalized_presets:
+                updates["camera_presets"] = normalized_presets
 
         updated = self._update_job(job_id, **updates)
         return self._hydrate_job_urls(updated)
@@ -1746,6 +2404,36 @@ class Scene3DService:
         candidate = (job_dir / filename).resolve()
         if not candidate.is_relative_to(job_dir):
             raise Scene3DValidationError("Asset path escapes job directory.")
+
+        if not candidate.exists() or not candidate.is_file():
+            # For live GCP jobs, transparently pull & cache the asset from GCS if not cached locally
+            try:
+                job = self.get_job(job_id)
+            except Scene3DNotFoundError:
+                job = None
+            if job is not None and job.execution_mode == "gcp" and job.gcs_scene_uri:
+                parsed = self._parse_gcs_uri(job.gcs_scene_uri)
+                if parsed is not None:
+                    bucket_name, scene_blob = parsed
+                    prefix = scene_blob.rsplit("/", 1)[0]
+                    target_blob = f"{prefix}/{filename}"
+                    try:
+                        from google.cloud import storage  # type: ignore[import-not-found]
+
+                        client = storage.Client(project=self._gcp_env()["project_id"] or None)
+                        blob = client.bucket(bucket_name).blob(target_blob)
+                        if blob.exists():
+                            job_dir.mkdir(parents=True, exist_ok=True)
+                            tmp = candidate.with_suffix(candidate.suffix + ".tmp")
+                            blob.download_to_filename(str(tmp))
+                            tmp.replace(candidate)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to download GCS asset gs://%s/%s: %s",
+                            bucket_name,
+                            target_blob,
+                            exc,
+                        )
 
         if not candidate.exists() or not candidate.is_file():
             raise Scene3DNotFoundError(f"Asset not found: {filename}")

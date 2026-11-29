@@ -269,7 +269,7 @@ gcloud run jobs deploy "${JOB_NAME}" \
   --service-account="${SA_EMAIL}" \
   --add-volume="name=weights,type=cloud-storage,bucket=${WEIGHTS_BUCKET},readonly=true" \
   --add-volume-mount="volume=weights,mount-path=/mnt/weights" \
-  --set-env-vars="WEIGHTS_DIR=/mnt/weights,PIPELINE_PRESET=fast,BACKEND_ENGINE=auto" \
+  --set-env-vars="WEIGHTS_DIR=/mnt/weights,WEIGHTS_BUCKET=${WEIGHTS_BUCKET},PIPELINE_PRESET=fast,BACKEND_ENGINE=auto" \
   --quiet
 
 # 8. Print FastAPI backend .env configuration

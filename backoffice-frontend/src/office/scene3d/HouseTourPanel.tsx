@@ -53,10 +53,10 @@ const PIPELINE_STEPS: Array<{
   shortLabel: string
   statuses: Scene3DStatus[]
 }> = [
-  { id: 'upload', label: 'Upload to GCS', shortLabel: 'Upload', statuses: ['awaiting_upload'] },
-  { id: 'frames', label: 'Extract Sharp Keyframes', shortLabel: 'Keyframes', statuses: ['queued', 'extracting_frames'] },
-  { id: 'reconstruct', label: 'L4 GPU 3DGS Reconstruction', shortLabel: '3DGS GPU', statuses: ['reconstructing_3dgs'] },
-  { id: 'compress', label: 'Compress to .spz', shortLabel: 'Compress', statuses: ['compressing_spz'] },
+  { id: 'upload', label: 'Uploading video', shortLabel: 'Upload', statuses: ['awaiting_upload'] },
+  { id: 'frames', label: 'Analyzing video', shortLabel: 'Analyze', statuses: ['queued', 'extracting_frames'] },
+  { id: 'reconstruct', label: 'Building 3D scene', shortLabel: 'Build 3D', statuses: ['reconstructing_3dgs'] },
+  { id: 'compress', label: 'Finalizing 3D scene', shortLabel: 'Finalize', statuses: ['compressing_spz'] },
   { id: 'ready', label: 'Ready', shortLabel: 'Ready', statuses: ['ready'] },
 ]
 
@@ -94,6 +94,56 @@ function formatFileSize(bytes: number | null | undefined): string {
   return `${mb.toFixed(1)} MB`
 }
 
+function formatDurationSeconds(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return ''
+  const total = Math.round(seconds)
+  const mins = Math.floor(total / 60)
+  const secs = total % 60
+  if (mins <= 0) return `${secs}s`
+  return `${mins}m ${secs.toString().padStart(2, '0')}s`
+}
+
+function getInstallerStageLabel(job: Scene3DJob, uploading: boolean, uploadPct: number): string {
+  if (uploading) return `Uploading walkthrough video (${uploadPct}%)`
+  switch (job.status) {
+    case 'awaiting_upload':
+      return 'Waiting for walkthrough video'
+    case 'queued':
+      return 'Starting 3D scene generation…'
+    case 'extracting_frames':
+      return 'Analyzing walkthrough video…'
+    case 'reconstructing_3dgs':
+      return 'Generating 3D scene…'
+    case 'compressing_spz':
+      return 'Finalizing 3D scene…'
+    case 'ready':
+      return '3D scene ready'
+    case 'failed':
+      return '3D scene generation failed'
+  }
+}
+
+function estimateRemainingSeconds(
+  job: Scene3DJob,
+  overallPct: number,
+  elapsedSec: number | null
+): number | null {
+  if (!isProcessingStatus(job.status)) return null
+  const reportedEta = job.progress_detail?.eta_seconds
+  if (reportedEta != null && Number.isFinite(reportedEta) && reportedEta > 0) {
+    return reportedEta
+  }
+  const baselineTotal = job.estimated_seconds ?? (job.preset === 'fast' ? 45 : 180)
+  if (overallPct >= 20 && overallPct < 99 && elapsedSec != null && elapsedSec >= 3) {
+    const rateEta = (elapsedSec * (100 - overallPct)) / overallPct
+    return Math.max(1, rateEta)
+  }
+  if (elapsedSec != null) {
+    return Math.max(5, baselineTotal - elapsedSec)
+  }
+  return Math.max(5, Math.round(baselineTotal * ((100 - overallPct) / 100)))
+}
+
 export function HouseTourPanel({ auditId, compact = false, onSceneReady }: HouseTourPanelProps) {
   const [config, setConfig] = useState<Scene3DConfig | null>(null)
   const [showInfraDetails, setShowInfraDetails] = useState(false)
@@ -101,6 +151,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
   const [selectedJobId, setSelectedJobId] = useState<string>('')
   const [selectedPinId, setSelectedPinId] = useState<string | null>(null)
   const [loadingInitial, setLoadingInitial] = useState(true)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
 
   // New 3D Scan modal state
   const [modalOpen, setModalOpen] = useState(false)
@@ -114,6 +165,17 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
   const [modalError, setModalError] = useState<string | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const scenesRef = useRef<Scene3DJob[]>([])
+  const onSceneReadyRef = useRef(onSceneReady)
+  const pollInFlightRef = useRef(false)
+
+  useEffect(() => {
+    scenesRef.current = scenes
+  }, [scenes])
+
+  useEffect(() => {
+    onSceneReadyRef.current = onSceneReady
+  }, [onSceneReady])
 
   // Initial load of config + audit scenes
   useEffect(() => {
@@ -147,7 +209,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
     return activeScene.risk_pins.find((p) => p.id === selectedPinId) ?? activeScene.risk_pins[0]
   }, [activeScene, selectedPinId])
 
-  // Poll any in-flight reconstruction jobs every 2 seconds
+  // Poll any in-flight reconstruction jobs every 1.5s without resetting interval on updates
   const hasActiveJobs = useMemo(
     () => scenes.some((s) => isProcessingStatus(s.status)),
     [scenes]
@@ -156,34 +218,55 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
   useEffect(() => {
     if (!hasActiveJobs) return
 
+    let cancelled = false
+
     const poll = async () => {
-      const inFlight = scenes.filter((s) => isProcessingStatus(s.status))
+      if (cancelled || pollInFlightRef.current) return
+      const inFlight = scenesRef.current.filter((s) => isProcessingStatus(s.status))
       if (inFlight.length === 0) return
-      const updates = await Promise.all(
-        inFlight.map(async (job) => {
-          try {
-            return await getScene3DJob(job.job_id)
-          } catch {
-            return job
-          }
-        })
-      )
-      const byId = new Map(updates.map((u) => [u.job_id, u]))
-      setScenes((prev) =>
-        prev.map((s) => {
-          const updated = byId.get(s.job_id)
-          if (updated && s.status !== 'ready' && updated.status === 'ready') {
-            onSceneReady?.(updated)
-          }
-          return updated ?? s
-        })
-      )
-      setModalJob((prev) => (prev ? byId.get(prev.job_id) ?? prev : null))
+      pollInFlightRef.current = true
+      try {
+        const updates = await Promise.all(
+          inFlight.map(async (job) => {
+            try {
+              return await getScene3DJob(job.job_id)
+            } catch {
+              return job
+            }
+          })
+        )
+        if (cancelled) return
+        const byId = new Map(updates.map((u) => [u.job_id, u]))
+        setScenes((prev) =>
+          prev.map((s) => {
+            const updated = byId.get(s.job_id)
+            if (updated && s.status !== 'ready' && updated.status === 'ready') {
+              onSceneReadyRef.current?.(updated)
+            }
+            return updated ?? s
+          })
+        )
+        setModalJob((prev) => (prev ? byId.get(prev.job_id) ?? prev : null))
+      } finally {
+        pollInFlightRef.current = false
+      }
     }
 
-    const timer = window.setInterval(poll, 2000)
-    return () => window.clearInterval(timer)
-  }, [hasActiveJobs, scenes, onSceneReady])
+    // Immediate poll on activation, then steady 1.5s cadence
+    void poll()
+    const pollTimer = window.setInterval(() => {
+      void poll()
+    }, 1500)
+    const clockTimer = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 1000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(pollTimer)
+      window.clearInterval(clockTimer)
+    }
+  }, [hasActiveJobs])
 
   const handleSelectScene = (job: Scene3DJob) => {
     setSelectedJobId(job.job_id)
@@ -258,28 +341,34 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
   const renderPipelineStepper = (job: Scene3DJob, uploading: boolean, uploadPct: number) => {
     const activeIdx = getPipelineStepIndex(job.status, uploading)
     const overallPct = uploading ? Math.round(uploadPct * 0.15) : job.progress
+    const detail = job.progress_detail
+    const createdMs = job.created_at ? Date.parse(job.created_at) : NaN
+    const liveElapsedSec =
+      detail?.elapsed_seconds != null
+        ? detail.elapsed_seconds
+        : !Number.isNaN(createdMs) && isProcessingStatus(job.status)
+        ? Math.max(0, (nowMs - createdMs) / 1000)
+        : null
+    const etaSec = uploading ? null : estimateRemainingSeconds(job, overallPct, liveElapsedSec)
+    const stageText = getInstallerStageLabel(job, uploading, uploadPct)
 
     return (
       <div className="space-y-3">
-        <div className="flex items-center justify-between text-xs">
-          <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5 min-w-0">
             {job.status === 'ready' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             ) : job.status === 'failed' ? (
-              <AlertTriangle className="w-4 h-4 text-rose-600" />
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
             ) : (
-              <Loader2 className="w-4 h-4 text-emerald-600 animate-spin" />
+              <Loader2 className="w-4 h-4 text-emerald-600 animate-spin shrink-0" />
             )}
-            <span>
-              {uploading
-                ? `Uploading video to GCS (${uploadPct}%)`
-                : job.stage_label || job.status.replace(/_/g, ' ')}
-            </span>
+            <span className="truncate">{stageText}</span>
           </span>
-          <span className="font-mono font-semibold text-emerald-700">{overallPct}%</span>
+          <span className="font-mono text-sm font-bold text-emerald-700 shrink-0">{overallPct}%</span>
         </div>
 
-        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
           <div
             className={`h-full rounded-full transition-all duration-300 ${
               job.status === 'failed' ? 'bg-rose-500' : 'bg-emerald-600'
@@ -287,6 +376,30 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
             style={{ width: `${Math.max(4, overallPct)}%` }}
           />
         </div>
+
+        {/* Simple installer-facing time estimate */}
+        {!uploading && isProcessingStatus(job.status) && (
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-600">
+            <span className="font-medium text-slate-700">
+              {etaSec != null
+                ? etaSec < 10
+                  ? 'Almost done (less than 10s remaining)'
+                  : `About ${formatDurationSeconds(etaSec)} remaining`
+                : 'Estimating time remaining…'}
+            </span>
+            {liveElapsedSec != null && (
+              <span className="text-[11px] text-slate-400">
+                {formatDurationSeconds(liveElapsedSec)} elapsed
+              </span>
+            )}
+          </div>
+        )}
+
+        {job.status === 'failed' && job.error && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            {job.error}
+          </div>
+        )}
 
         <div className="grid grid-cols-5 gap-1.5">
           {PIPELINE_STEPS.map((step, idx) => {
@@ -318,9 +431,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
       <div className="border-b border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-2">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700">
-              <Box className="w-4 h-4" />
-            </span>
+            <Box className="h-4 w-4 shrink-0 text-slate-400" />
             <div>
               <h2 className="text-sm font-bold text-slate-900 leading-tight">
                 3D House Tour (Gaussian Splatting)
@@ -361,7 +472,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
           <button
             type="button"
             onClick={handleOpenModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New 3D Scan from Video</span>
@@ -433,7 +544,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                   onClick={() => handleSelectScene(job)}
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
                     selected
-                      ? 'border-emerald-500 bg-emerald-600 text-white'
+                      ? 'border-slate-900 bg-slate-900 text-white'
                       : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
                   }`}
                 >
@@ -444,14 +555,14 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                   ) : (
                     <span
                       className={`h-2 w-2 rounded-full ${
-                        selected ? 'bg-emerald-200' : 'bg-emerald-500'
+                        selected ? 'bg-emerald-400' : 'bg-emerald-500'
                       }`}
                     />
                   )}
                   <span>{job.zone_name}</span>
                   <span
                     className={`text-[10px] font-mono ${
-                      selected ? 'text-emerald-100' : 'text-slate-400'
+                      selected ? 'text-white/70' : 'text-slate-400'
                     }`}
                   >
                     {processing ? `${job.progress}%` : job.preset === 'quality' ? 'DA3' : 'Fast'}
@@ -463,13 +574,23 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
         </div>
 
         {activeScene && (
-          <div className="flex items-center gap-3 text-[11px] text-slate-500">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
             {activeScene.video_filename && (
               <span className="inline-flex items-center gap-1 font-mono">
                 <Film className="w-3 h-3" />
                 {activeScene.video_filename}
               </span>
             )}
+            {activeScene.gaussian_count ? (
+              <span className="font-mono">
+                {activeScene.gaussian_count >= 1_000_000
+                  ? `${(activeScene.gaussian_count / 1_000_000).toFixed(2)}M`
+                  : activeScene.gaussian_count >= 1_000
+                  ? `${(activeScene.gaussian_count / 1_000).toFixed(1)}k`
+                  : activeScene.gaussian_count}{' '}
+                Gaussians
+              </span>
+            ) : null}
             {activeScene.file_size_bytes ? (
               <span>{formatFileSize(activeScene.file_size_bytes)} .spz</span>
             ) : null}
@@ -484,28 +605,81 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
-                  3DGS Reconstruction In Progress
+                  Generating 3D Scene
                 </p>
                 <h3 className="text-base font-bold text-slate-900 mt-0.5">
                   {activeScene.zone_name} ·{' '}
-                  {activeScene.preset === 'quality'
-                    ? 'High Detail (DA3 Metric + gsplat)'
-                    : 'Fast Preview (AnySplat)'}
+                  {activeScene.preset === 'quality' ? 'High Detail' : 'Fast Preview'}
                 </h3>
               </div>
               <span className="inline-flex items-center gap-1.5 rounded-full bg-white border border-slate-200 px-3 py-1 text-xs text-slate-600">
                 <RefreshCw className="w-3 h-3 animate-spin text-emerald-600" />
-                Polling every 2s
+                Updating live
               </span>
             </div>
 
+            {activeScene.thumbnail_url && !activeScene.thumbnail_url.startsWith('gs://') && (
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-900 max-h-48 flex items-center justify-center">
+                <img
+                  src={activeScene.thumbnail_url}
+                  alt={`${activeScene.zone_name} keyframe preview`}
+                  className="max-h-48 w-full object-cover opacity-90"
+                  onError={(e) => {
+                    e.currentTarget.parentElement?.classList.add('hidden')
+                  }}
+                />
+              </div>
+            )}
+
+            {renderPipelineStepper(activeScene, false, 100)}
+          </div>
+        ) : activeScene && activeScene.status === 'failed' ? (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-rose-800">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-rose-700">
+                    3D Scene Generation Failed
+                  </p>
+                  <h3 className="text-base font-bold text-slate-900">{activeScene.zone_name}</h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleOpenModal}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                <Upload className="w-3.5 h-3.5" /> Start New Scan
+              </button>
+            </div>
             {renderPipelineStepper(activeScene, false, 100)}
           </div>
         ) : activeScene ? (
           <SplatViewer
+            key={activeScene.job_id}
             sceneUrl={activeScene.scene_url}
             cameraPresets={activeScene.camera_presets}
             riskPins={activeScene.risk_pins}
+            metricRulers={activeScene.metric_rulers ?? []}
+            qualityMetrics={
+              activeScene.progress_detail?.metrics
+                ? {
+                    psnr:
+                      typeof activeScene.progress_detail.metrics.final_psnr === 'number'
+                        ? activeScene.progress_detail.metrics.final_psnr
+                        : typeof activeScene.progress_detail.metrics.psnr === 'number'
+                        ? activeScene.progress_detail.metrics.psnr
+                        : undefined,
+                    ssim:
+                      typeof activeScene.progress_detail.metrics.final_ssim === 'number'
+                        ? activeScene.progress_detail.metrics.final_ssim
+                        : typeof activeScene.progress_detail.metrics.ssim === 'number'
+                        ? activeScene.progress_detail.metrics.ssim
+                        : undefined,
+                  }
+                : null
+            }
             metricScaleCalibrated={activeScene.metric_scale_calibrated}
             gaussianCount={activeScene.gaussian_count}
             selectedPinId={selectedPin?.id ?? null}
@@ -523,7 +697,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
             <button
               type="button"
               onClick={handleOpenModal}
-              className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+              className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
             >
               <Upload className="w-3.5 h-3.5" /> Upload Walkthrough Video
             </button>
@@ -541,6 +715,8 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                       ? 'bg-rose-100 text-rose-800'
                       : selectedPin.severity === 'medium'
                       ? 'bg-amber-100 text-amber-800'
+                      : selectedPin.severity === 'info'
+                      ? 'bg-sky-100 text-sky-800'
                       : 'bg-emerald-100 text-emerald-800'
                   }`}
                 >
@@ -632,7 +808,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                   onChange={(e) => setZoneName(e.target.value)}
                   placeholder="e.g. Utility & Boiler Room"
                   disabled={isUploading || Boolean(modalJob && isProcessingStatus(modalJob.status))}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-200 disabled:bg-slate-100"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15 disabled:bg-slate-100"
                 />
                 <div className="flex flex-wrap gap-1.5 pt-0.5">
                   {ZONE_QUICK_CHIPS.map((chip) => (
@@ -643,7 +819,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                       onClick={() => setZoneName(chip)}
                       className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                         zoneName === chip
-                          ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
+                          ? 'border-slate-900 bg-slate-900 text-white'
                           : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
                       }`}
                     >
@@ -665,7 +841,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                     onClick={() => setPreset('fast')}
                     className={`rounded-xl border p-3 text-left transition-all ${
                       preset === 'fast'
-                        ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-400'
+                        ? 'border-slate-900 bg-slate-50 ring-1 ring-slate-900/15'
                         : 'border-slate-200 bg-white hover:border-slate-300'
                     }`}
                   >
@@ -678,7 +854,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                         ~30s on L4
                       </span>
                     </div>
-                    <p className="text-[11px] font-semibold text-emerald-700 mt-1">
+                    <p className="text-[11px] font-semibold text-slate-700 mt-1">
                       AnySplat · Pose-free
                     </p>
                     <p className="text-[11px] text-slate-600 mt-0.5">
@@ -692,20 +868,20 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                     onClick={() => setPreset('quality')}
                     className={`rounded-xl border p-3 text-left transition-all ${
                       preset === 'quality'
-                        ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-400'
+                        ? 'border-slate-900 bg-slate-50 ring-1 ring-slate-900/15'
                         : 'border-slate-200 bg-white hover:border-slate-300'
                     }`}
                   >
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-slate-900 inline-flex items-center gap-1.5">
-                        <Cpu className="w-3.5 h-3.5 text-emerald-600" />
+                        <Cpu className="w-3.5 h-3.5 text-slate-700" />
                         High Detail
                       </span>
-                      <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
                         ~6m on L4
                       </span>
                     </div>
-                    <p className="text-[11px] font-semibold text-emerald-700 mt-1">
+                    <p className="text-[11px] font-semibold text-slate-700 mt-1">
                       DA3 Metric + gsplat
                     </p>
                     <p className="text-[11px] text-slate-600 mt-0.5">
@@ -734,9 +910,9 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                   onClick={() => fileInputRef.current?.click()}
                   className={`cursor-pointer rounded-xl border-2 border-dashed p-5 text-center transition-colors ${
                     isDragging
-                      ? 'border-emerald-500 bg-emerald-50'
+                      ? 'border-slate-900 bg-slate-100'
                       : selectedFile
-                      ? 'border-emerald-300 bg-emerald-50/40'
+                      ? 'border-slate-400 bg-slate-50'
                       : 'border-slate-300 bg-slate-50 hover:border-slate-400'
                   }`}
                 >
@@ -749,7 +925,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                   />
                   {selectedFile ? (
                     <div className="flex items-center justify-center gap-3">
-                      <Film className="w-6 h-6 text-emerald-600 shrink-0" />
+                      <Film className="w-6 h-6 text-slate-700 shrink-0" />
                       <div className="text-left">
                         <p className="text-sm font-semibold text-slate-900">{selectedFile.name}</p>
                         <p className="text-xs text-slate-500">
@@ -817,7 +993,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                   type="button"
                   disabled={!selectedFile || isUploading || Boolean(modalJob && isProcessingStatus(modalJob.status))}
                   onClick={handleStartUploadAndReconstruct}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isUploading || (modalJob && isProcessingStatus(modalJob.status)) ? (
                     <>
