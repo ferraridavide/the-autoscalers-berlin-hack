@@ -115,6 +115,7 @@ export interface UseAuditsWorkspaceResult {
     itemId: string,
     req: PatchItemRequest
   ) => Promise<AuditDetail>
+  dismissFlag: (auditId: string, flagId: string) => Promise<AuditDetail>
   uploadItemPhoto: (
     auditId: string,
     itemId: string,
@@ -875,6 +876,33 @@ export function useAuditsWorkspace(
     [applyUpdatedDetail, client, pushToast, runAction]
   )
 
+  const dismissFlag = useCallback(
+    async (auditId: string, flagId: string): Promise<AuditDetail> => {
+      return runAction(async () => {
+        try {
+          const updated = await client.dismissFlag(auditId, flagId)
+          applyUpdatedDetail(updated)
+          pushToast({
+            tone: 'success',
+            title: 'Flag dismissed',
+            detail: 'Linked checklist items marked as complete.',
+          })
+          void refreshAudits({ silent: true })
+          return updated
+        } catch (err) {
+          const message = getErrorMessage(err, 'Failed to dismiss flag')
+          pushToast({
+            tone: 'error',
+            title: 'Dismiss flag failed',
+            detail: message,
+          })
+          throw err
+        }
+      })
+    },
+    [applyUpdatedDetail, client, pushToast, refreshAudits, runAction]
+  )
+
   const uploadItemPhoto = useCallback(
     async (
       auditId: string,
@@ -1198,6 +1226,7 @@ export function useAuditsWorkspace(
     toggleAgentPause,
     updateInstallerNote,
     patchItem,
+    dismissFlag,
     uploadItemPhoto,
     requestMore,
     sendMessage,

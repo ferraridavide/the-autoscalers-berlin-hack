@@ -631,6 +631,7 @@ export interface PlatformClient {
   getAuditState(auditId: string): Promise<AuditSessionState>
   updateAudit(auditId: string, req: UpdateAuditRequest): Promise<AuditDetail>
   patchItem(auditId: string, itemId: string, req: PatchItemRequest): Promise<AuditDetail>
+  dismissFlag(auditId: string, flagId: string): Promise<AuditDetail>
   uploadItemPhoto(
     auditId: string,
     itemId: string,

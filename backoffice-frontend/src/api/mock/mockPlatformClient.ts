@@ -295,6 +295,48 @@ export class MockPlatformClient implements PlatformClient {
     return this.getAudit(auditId)
   }
 
+  async dismissFlag(auditId: string, flagId: string): Promise<AuditDetail> {
+    const now = new Date().toISOString()
+    mockStore.mutate((draft) => {
+      const a = draft.audits[auditId]
+      if (!a) throw new Error(`Audit not found: ${auditId}`)
+      const target = a.flags.find((f) => f.flag_id === flagId)
+      if (!target) throw new Error(`Flag not found: ${flagId}`)
+      a.flags = a.flags.filter((f) => f.flag_id !== flagId)
+      const flaggedItemIds = new Set(target.item_ids)
+      for (const point of Object.values(a.checklist.points)) {
+        let touched = false
+        for (const [itemId, item] of Object.entries(point.items)) {
+          if (flaggedItemIds.has(itemId)) {
+            item.status = 'complete'
+            item.source = 'installer'
+            touched = true
+          }
+        }
+        if (
+          touched &&
+          Object.values(point.items).every((it) =>
+            ['complete', 'not_applicable', 'hidden'].includes(it.status)
+          )
+        ) {
+          point.verdict = 'complete'
+          point.retake = []
+          point.conflicts = []
+          point.missing = []
+        }
+      }
+      a.session.checklist_summary = computeChecklistSummary(
+        a.checklist.points,
+        a.checklist.total_points
+      )
+      a.checklist.completed_points = a.session.checklist_summary.completed_points
+      a.session.version += 1
+      a.updated_at = now
+      a.session.updated_at = now
+    })
+    return this.getAudit(auditId)
+  }
+
   async uploadItemPhoto(
     auditId: string,
     itemId: string,

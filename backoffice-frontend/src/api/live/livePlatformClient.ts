@@ -141,6 +141,15 @@ export class LivePlatformClient implements PlatformClient {
     )
   }
 
+  async dismissFlag(auditId: string, flagId: string): Promise<AuditDetail> {
+    return this.request<AuditDetail>(
+      `/api/v1/audits/${encodeURIComponent(auditId)}/flags/${encodeURIComponent(flagId)}/dismiss`,
+      {
+        method: 'POST',
+      }
+    )
+  }
+
   async uploadItemPhoto(
     auditId: string,
     itemId: string,

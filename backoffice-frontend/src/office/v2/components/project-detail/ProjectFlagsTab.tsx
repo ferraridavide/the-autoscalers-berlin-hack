@@ -34,6 +34,7 @@ export interface ProjectFlagsTabProps {
   onExportCompleteJson?: () => Promise<void>
   allStepsComplete?: boolean
   onRevertDecision?: () => Promise<void>
+  onDismissFlag?: (flagId: string) => Promise<void>
 }
 
 type FlagFilter = 'all' | FlagLevel | 'site_visit'
@@ -78,10 +79,12 @@ export function ProjectFlagsTab({
   onExportCompleteJson,
   allStepsComplete = false,
   onRevertDecision,
+  onDismissFlag,
 }: ProjectFlagsTabProps) {
   const [filter, setFilter] = useState<FlagFilter>('all')
   const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({})
   const [confirmDismissId, setConfirmDismissId] = useState<string | null>(null)
+  const [dismissingId, setDismissingId] = useState<string | null>(null)
   const [expandedProofIds, setExpandedProofIds] = useState<Record<string, boolean>>({})
   const [reverting, setReverting] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -296,15 +299,28 @@ export function ProjectFlagsTab({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setDismissedIds((prev) => ({
-                                        ...prev,
-                                        [flag.flag_id]: true,
-                                      }))
-                                      setConfirmDismissId(null)
+                                    disabled={dismissingId === flag.flag_id}
+                                    onClick={async () => {
+                                      setDismissingId(flag.flag_id)
+                                      try {
+                                        if (onDismissFlag) {
+                                          await onDismissFlag(flag.flag_id)
+                                        } else {
+                                          setDismissedIds((prev) => ({
+                                            ...prev,
+                                            [flag.flag_id]: true,
+                                          }))
+                                        }
+                                        setConfirmDismissId(null)
+                                      } finally {
+                                        setDismissingId(null)
+                                      }
                                     }}
-                                    className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
                                   >
+                                    {dismissingId === flag.flag_id && (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    )}
                                     Dismiss
                                   </button>
                                 </div>

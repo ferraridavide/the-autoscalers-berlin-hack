@@ -1297,6 +1297,64 @@ class SQLiteStore:
             )
             return saved, updated_point
 
+    def dismiss_flag(
+        self,
+        audit_id: str,
+        flag_id: str,
+        *,
+        online_phones: set[str] | None = None,
+    ) -> tuple[AuditDetail, list[PointCheck]]:
+        """Dismiss an audit flag and mark its linked checklist items complete."""
+        with self._lock:
+            detail = self.get_installation(audit_id, online_phones=online_phones)
+            if detail is None:
+                raise KeyError(f"Installation not found: {audit_id}")
+
+            target_flag = next((f for f in detail.flags if f.flag_id == flag_id), None)
+            if target_flag is None:
+                raise LookupError(f"Flag not found: {flag_id}")
+
+            remaining_flags = [f for f in detail.flags if f.flag_id != flag_id]
+            flagged_item_ids = set(target_flag.item_ids)
+            checklist = detail.checklist.model_copy(deep=True)
+            updated_points: list[PointCheck] = []
+
+            if flagged_item_ids:
+                for point in checklist.points.values():
+                    touched = False
+                    for item_id, item in point.items.items():
+                        if item_id in flagged_item_ids:
+                            item.status = "complete"
+                            item.source = "installer"
+                            touched = True
+                    if not touched:
+                        continue
+                    if point.items and all(
+                        it.status in ("complete", "not_applicable", "hidden")
+                        for it in point.items.values()
+                    ):
+                        point.verdict = "complete"
+                        point.retake = []
+                        point.conflicts = []
+                        point.missing = []
+                    elif any(it.status == "conflict" for it in point.items.values()):
+                        point.verdict = "conflict"
+                    elif any(it.status == "needs_more" for it in point.items.values()):
+                        point.verdict = "needs_more"
+                    updated_points.append(point)
+
+            summary = compute_checklist_summary(checklist.points, checklist.total_points)
+            checklist.total_points = summary.total_points
+            checklist.completed_points = summary.completed_points
+
+            saved = self.save_installation_state(
+                audit_id=audit_id,
+                checklist=checklist,
+                flags=remaining_flags,
+                online_phones=online_phones,
+            )
+            return saved, updated_points
+
     def _row_to_audit_detail(
         self,
         row: sqlite3.Row,

@@ -40,6 +40,7 @@ export interface ProjectWorkspaceProps {
   onToggleAgentPause: (paused: boolean) => Promise<void>
   onUpdateNote: (note: string) => Promise<void>
   onPatchItem: (itemId: string, req: PatchItemRequest) => Promise<void>
+  onDismissFlag?: (flagId: string) => Promise<void>
   onUploadItemPhoto?: (itemId: string, file: File) => Promise<void>
   onSendMessage: (text: string) => Promise<void>
   onNudgeHomeowner: (customText?: string) => Promise<void>
@@ -65,6 +66,7 @@ export function ProjectWorkspace({
   onToggleAgentPause,
   onUpdateNote: _onUpdateNote,
   onPatchItem: _onPatchItem,
+  onDismissFlag,
   onUploadItemPhoto,
   onSendMessage,
   onNudgeHomeowner,
@@ -428,6 +430,7 @@ export function ProjectWorkspace({
             onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
             allStepsComplete={allStepsComplete}
             onRevertDecision={onRevertDecision}
+            onDismissFlag={onDismissFlag}
           />
         )}
         </div>

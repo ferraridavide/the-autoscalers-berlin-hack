@@ -526,6 +526,65 @@ async def patch_audit_item(
     return updated
 
 
+@router.post("/api/v1/audits/{audit_id}/flags/{flag_id}/dismiss", response_model=AuditDetail)
+async def dismiss_audit_flag(
+    audit_id: str,
+    flag_id: str,
+    _user: UserRecord | None = Depends(require_backoffice_user),
+    container: AppContainer = Depends(get_container),
+) -> AuditDetail:
+    """Dismiss a flag and mark its linked checklist items as complete."""
+    try:
+        updated, updated_points = container.store.dismiss_flag(
+            audit_id,
+            flag_id,
+            online_phones=container.hub.online_phones(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    for point in updated_points:
+        await container.hub.broadcast_platform(
+            "checklist.point_updated",
+            {
+                "audit_id": audit_id,
+                "point_id": point.point_id,
+                "point_check": point.model_dump(mode="json"),
+                "checklist_summary": updated.session.checklist_summary.model_dump(mode="json"),
+            },
+            audit_id=audit_id,
+        )
+    await container.hub.broadcast_platform(
+        "audit.flags_updated",
+        {
+            "audit_id": audit_id,
+            "flags": [f.model_dump(mode="json") for f in updated.flags],
+        },
+        audit_id=audit_id,
+    )
+    await container.hub.broadcast_platform(
+        "audit.state_changed",
+        {"state": updated.session.model_dump(mode="json")},
+        audit_id=audit_id,
+    )
+    thread = to_thread_summary(
+        updated, installer_company=container.store.get_installer_name(audit_id)
+    )
+    await container.hub.send_to_phone(
+        updated.homeowner_phone,
+        "thread.updated",
+        WsThreadUpdatedPayload(
+            thread_id=updated.thread_id,
+            status=thread.status,
+            completed_points=updated.checklist.completed_points,
+            total_points=updated.checklist.total_points,
+        ),
+    )
+    return updated
+
+
 @router.post("/api/v1/audits/{audit_id}/items/{item_id}/photo", response_model=AuditDetail)
 async def upload_audit_item_photo(
     audit_id: str,

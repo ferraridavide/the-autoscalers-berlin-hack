@@ -475,6 +475,9 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
                 onPatchItem={async (itemId, req) => {
                   await workspace.patchItem(routeAuditId, itemId, req)
                 }}
+                onDismissFlag={async (flagId) => {
+                  await workspace.dismissFlag(routeAuditId, flagId)
+                }}
                 onUploadItemPhoto={async (itemId, file) => {
                   await workspace.uploadItemPhoto(routeAuditId, itemId, file)
                 }}
