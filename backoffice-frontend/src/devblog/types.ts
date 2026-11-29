@@ -26,7 +26,7 @@ export interface FlowchartEdge {
   to: string
   label?: string
   dashed?: boolean
-  tone?: 'slate' | 'emerald' | 'rose' | 'amber' | 'sky'
+  tone?: 'slate' | 'emerald' | 'rose' | 'amber' | 'sky' | 'indigo'
 }
 
 export interface FlowchartSpec {
@@ -67,6 +67,10 @@ export interface DevBlogPost {
   summary: string
   tags: string[]
   readingTimeMinutes: number
+  /** Marks posts superseded by major architecture rewrites or removed assumptions. */
+  deprecated?: boolean
+  deprecatedReason?: string
+  supersededBySlug?: string
   coverScreenshot: PostScreenshot
   relatedFiles: string[]
   sections: {

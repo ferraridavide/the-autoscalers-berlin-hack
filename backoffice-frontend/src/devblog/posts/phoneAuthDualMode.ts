@@ -8,6 +8,10 @@ export const phoneAuthDualModePost: DevBlogPost = {
     'Passwordless E.164 SMS 2FA with Vonage Verify v2, rate limits, revocable bearer tokens, global 401 expiry events, and a factory-switched live/mock frontend transport layer.',
   tags: ['auth', 'security', 'frontend'],
   readingTimeMinutes: 5,
+  deprecated: true,
+  deprecatedReason:
+    'Outdated after commit a8c35df: auth now issues HttpOnly SameSite=Lax session cookies (_set_session_cookie), auto-upgrades Bearer sessions on /me for WS/media requests, and emits ClickHouse security events.',
+  supersededBySlug: 'hybrid-oltp-clickhouse-olap-and-live-observability',
   coverScreenshot: {
     src: '/devblog/screenshots/login-otp.png',
     alt: 'Phone-only Sign in screen with Vonage 2FA input and Live/Mock mode toggle',

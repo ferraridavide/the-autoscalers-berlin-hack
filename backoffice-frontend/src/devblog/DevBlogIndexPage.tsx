@@ -1,6 +1,16 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowRight, Calendar, Clock, GitBranch, Layers, Search, Tag, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  Calendar,
+  Clock,
+  GitBranch,
+  Layers,
+  Search,
+  Tag,
+  X,
+} from 'lucide-react'
 import { DevBlogLayout } from './DevBlogLayout'
 import { DEVBLOG_POSTS } from './posts'
 import { usePageMeta } from './usePageMeta'
@@ -24,6 +34,12 @@ export function DevBlogIndexPage() {
 
   const [selectedTag, setSelectedTag] = useState<string | null>(null)
   const [query, setQuery] = useState('')
+
+  const activeCount = useMemo(
+    () => DEVBLOG_POSTS.filter((p) => !p.deprecated).length,
+    []
+  )
+  const deprecatedCount = DEVBLOG_POSTS.length - activeCount
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>()
@@ -60,8 +76,14 @@ export function DevBlogIndexPage() {
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
             <Layers className="h-3.5 w-3.5" />
-            <span className="rsc-num">{DEVBLOG_POSTS.length} architecture notes</span>
+            <span className="rsc-num">{activeCount} active notes</span>
           </span>
+          {deprecatedCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-rose-700 ring-1 ring-inset ring-rose-600/20">
+              <AlertTriangle className="h-3 w-3" />
+              <span className="rsc-num">{deprecatedCount} deprecated</span>
+            </span>
+          )}
         </div>
 
         <h1 className="mt-4 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
@@ -154,7 +176,11 @@ export function DevBlogIndexPage() {
           {filteredPosts.map((post) => (
             <article
               key={post.slug}
-              className="group overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs transition-all hover:border-slate-300 hover:shadow-md"
+              className={`group overflow-hidden rounded-2xl border bg-white shadow-2xs transition-all hover:shadow-md ${
+                post.deprecated
+                  ? 'border-amber-200/90 bg-slate-50/40 hover:border-amber-300'
+                  : 'border-slate-200 hover:border-slate-300'
+              }`}
             >
               <Link
                 to={`/devblog/${post.slug}`}
@@ -166,8 +192,16 @@ export function DevBlogIndexPage() {
                     src={post.coverScreenshot.src}
                     alt={post.coverScreenshot.alt}
                     loading="lazy"
-                    className="h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.02]"
+                    className={`h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.02] ${
+                      post.deprecated ? 'opacity-80 grayscale-[20%]' : ''
+                    }`}
                   />
+                  {post.deprecated && (
+                    <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-full bg-rose-600 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white shadow-sm ring-1 ring-inset ring-rose-500/40">
+                      <AlertTriangle className="h-3 w-3" />
+                      <span>Deprecated</span>
+                    </span>
+                  )}
                   {post.coverScreenshot.routeHint && (
                     <span className="absolute bottom-2.5 left-2.5 rounded-md bg-slate-900/80 px-2 py-0.5 font-mono text-[10px] font-medium text-white backdrop-blur-xs">
                       {post.coverScreenshot.routeHint}
@@ -178,7 +212,13 @@ export function DevBlogIndexPage() {
                 {/* Metadata + Summary */}
                 <div className="flex flex-col justify-between p-5 sm:p-6">
                   <div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-500">
+                      {post.deprecated && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-rose-700 ring-1 ring-inset ring-rose-600/25">
+                          <AlertTriangle className="h-3 w-3 text-rose-600" />
+                          <span>Deprecated</span>
+                        </span>
+                      )}
                       <span className="inline-flex items-center gap-1">
                         <Calendar className="h-3.5 w-3.5 text-slate-400" />
                         <time dateTime={post.date}>{formatPostDate(post.date)}</time>
@@ -189,11 +229,24 @@ export function DevBlogIndexPage() {
                       </span>
                     </div>
 
-                    <h2 className="mt-2 text-lg font-bold tracking-tight text-slate-900 transition-colors group-hover:text-slate-700 sm:text-xl">
+                    <h2
+                      className={`mt-2 text-lg font-bold tracking-tight transition-colors sm:text-xl ${
+                        post.deprecated
+                          ? 'text-slate-600 group-hover:text-slate-900'
+                          : 'text-slate-900 group-hover:text-slate-700'
+                      }`}
+                    >
                       {post.title}
                     </h2>
 
                     <p className="mt-2 text-sm leading-6 text-slate-600">{post.summary}</p>
+
+                    {post.deprecated && post.deprecatedReason && (
+                      <p className="mt-2.5 rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-1.5 text-xs text-amber-900">
+                        <strong className="font-semibold">Superseded:</strong>{' '}
+                        {post.deprecatedReason}
+                      </p>
+                    )}
                   </div>
 
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">

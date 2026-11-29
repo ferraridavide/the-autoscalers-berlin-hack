@@ -26,6 +26,7 @@ const EDGE_COLOR: Record<NonNullable<FlowchartEdge['tone']>, string> = {
   rose: '#e11d48',
   amber: '#d97706',
   sky: '#0284c7',
+  indigo: '#4f46e5',
 }
 
 interface BoxGeometry {
@@ -126,7 +127,7 @@ export function FlowchartDiagram({ spec }: { spec: FlowchartSpec }) {
           aria-label={`${spec.title}: ${spec.caption}`}
         >
           <defs>
-            {(['slate', 'emerald', 'rose', 'amber', 'sky'] as const).map((tone) => (
+            {(['slate', 'emerald', 'rose', 'amber', 'sky', 'indigo'] as const).map((tone) => (
               <marker
                 key={tone}
                 id={`arrow-${spec.id}-${tone}`}

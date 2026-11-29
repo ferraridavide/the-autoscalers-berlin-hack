@@ -8,6 +8,10 @@ export const telemetryAndEvalsPost: DevBlogPost = {
     'Scrubbing IBANs, German meter serials, dates of birth, and phone numbers before OTLP export to ClickHouse Cloud, paired with 22 point cases and 6 end-to-end simulated homeowner benchmarks.',
   tags: ['observability', 'privacy', 'evals'],
   readingTimeMinutes: 5,
+  deprecated: true,
+  deprecatedReason:
+    'Superseded by commits a8c35df & b4b0249: telemetry now includes ClickHouse Cloud OLAP replication (rsc_audits/rsc_flags/rsc_messages), live /api/v1/eval/latest, and the real-time ClickHouseTelemetryPanel.',
+  supersededBySlug: 'hybrid-oltp-clickhouse-olap-and-live-observability',
   coverScreenshot: {
     src: '/devblog/screenshots/eval-suite.png',
     alt: 'AI Quality Evaluations dashboard showing KPI cards, simulated homeowner table, and point-case failures',

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { ArrowUpRight, BookOpen, LayoutDashboard } from 'lucide-react'
+import { ArrowUpRight, BookOpen } from 'lucide-react'
 
 export function DevBlogLayout({ children }: { children: ReactNode }) {
   const location = useLocation()
@@ -12,9 +12,9 @@ export function DevBlogLayout({ children }: { children: ReactNode }) {
         <div className="mx-auto flex h-14 w-full max-w-5xl items-center justify-between gap-4 px-4 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <Link
-              to="/office"
+              to="/devblog"
               className="flex items-center gap-2.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30"
-              title="Back to SiteCheck Backoffice"
+              title="SiteCheck Dev Blog"
             >
               <span
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-base font-bold leading-none text-white shadow-xs"
@@ -43,14 +43,20 @@ export function DevBlogLayout({ children }: { children: ReactNode }) {
           </div>
 
           <nav aria-label="Dev Blog navigation" className="flex items-center gap-2">
-            <Link
-              to="/office"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs transition-colors hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+            <a
+              href="/"
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
             >
-              <LayoutDashboard className="h-3.5 w-3.5 text-slate-500" />
+              <span>Homeowner App</span>
+              <ArrowUpRight className="h-3 w-3 text-slate-400" />
+            </a>
+            <a
+              href="/office"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 shadow-2xs transition-colors hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900"
+            >
               <span>Backoffice</span>
               <ArrowUpRight className="h-3 w-3 text-slate-400" />
-            </Link>
+            </a>
           </nav>
         </div>
       </header>
@@ -72,12 +78,12 @@ export function DevBlogLayout({ children }: { children: ReactNode }) {
             <Link to="/devblog" className="hover:text-slate-900">
               All posts
             </Link>
-            <Link to="/office/eval" className="hover:text-slate-900">
-              AI Evals
-            </Link>
-            <Link to="/office/3d" className="hover:text-slate-900">
-              3D Studio
-            </Link>
+            <a href="/" className="hover:text-slate-900">
+              Homeowner App
+            </a>
+            <a href="/office" className="hover:text-slate-900">
+              Backoffice
+            </a>
           </div>
         </div>
       </footer>

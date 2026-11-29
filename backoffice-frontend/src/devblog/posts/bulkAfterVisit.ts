@@ -8,6 +8,10 @@ export const bulkAfterVisitPost: DevBlogPost = {
     'Ingesting an entire post-visit audio recording and batch of site photos in one shot — classifying photos across all 12 checklist points in parallel, splitting transcripts by topic, and transitioning straight to review.',
   tags: ['pipeline', 'ai', 'ux'],
   readingTimeMinutes: 5,
+  deprecated: true,
+  deprecatedReason:
+    'Substantially rewritten in commits cbcf83f & a8c35df: bulk_visit.py doubled to 1,387 lines with shared DEFAULT_VISION_MODEL, Q&A transcript routing, slot mapping fixes, and per-item on-site photo corrections.',
+  supersededBySlug: 'persistent-flag-dismissal-and-item-photo-corrections',
   coverScreenshot: {
     src: '/devblog/screenshots/bulk-upload-modal.png',
     alt: 'Create New Project modal with Bulk After-Visit Upload mode active',
