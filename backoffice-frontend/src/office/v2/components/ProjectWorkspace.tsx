@@ -4,9 +4,9 @@ import {
   Camera,
   ClipboardList,
   Flag as FlagIcon,
-  LayoutDashboard,
   Loader2,
   MessageSquare,
+  Sun,
 } from 'lucide-react'
 import type { AuditDetail, PatchItemRequest } from '../../../api/contracts'
 import { JsonModal } from '../../JsonModal'
@@ -17,8 +17,8 @@ import { ProjectChecklistTab } from './project-detail/ProjectChecklistTab'
 import { ProjectConversationTab } from './project-detail/ProjectConversationTab'
 import { ProjectFlagsTab } from './project-detail/ProjectFlagsTab'
 import { ProjectHeader } from './project-detail/ProjectHeader'
-import { ProjectOverviewTab } from './project-detail/ProjectOverviewTab'
 import { ProjectPhotoGalleryTab } from './project-detail/ProjectPhotoGalleryTab'
+import { SolarPropertyCard } from './project-detail/SolarPropertyCard'
 import { aggregateAuditPhotos } from './project-detail/gallery/photoAggregation'
 
 export interface ProjectWorkspaceProps {
@@ -59,12 +59,12 @@ export function ProjectWorkspace({
   onRevertDecision,
   onRequestMore,
   onToggleAgentPause,
-  onUpdateNote,
+  onUpdateNote: _onUpdateNote,
   onPatchItem: _onPatchItem,
   onSendMessage,
   onNudgeHomeowner,
 }: ProjectWorkspaceProps) {
-  const [activeTab, setActiveTab] = useState<ProjectTab>('overview')
+  const [activeTab, setActiveTab] = useState<ProjectTab>('checklist')
   const [focusedPointId, setFocusedPointId] = useState<string | null>(null)
   const [focusedPhotoFile, setFocusedPhotoFile] = useState<string | null>(null)
   const [focusedMessageId, setFocusedMessageId] = useState<string | null>(null)
@@ -85,7 +85,7 @@ export function ProjectWorkspace({
       setFocusedTurnId(null)
       setJsonModalOpen(false)
       if (!navigationIntent) {
-        setActiveTab('overview')
+        setActiveTab('checklist')
       }
     }
   }, [currentAuditId, navigationIntent])
@@ -131,6 +131,7 @@ export function ProjectWorkspace({
         pendingRetakes: 0,
         messageCount: 0,
         agentActive: false,
+        solarBadge: undefined as string | undefined,
         totalFlags: 0,
         highFlags: 0,
       }
@@ -141,6 +142,11 @@ export function ProjectWorkspace({
     const highFlags = audit.flags.filter((f) => f.level === 'high').length
     const totalPts = getEffectiveChecklistTotal(audit.session.checklist_summary)
     const completedPts = audit.checklist.completed_points
+    const solarKwp = audit.property_metadata?.roof?.estimated_pv_capacity_kwp
+    const solarBadge =
+      solarKwp != null && Number.isFinite(solarKwp)
+        ? `${solarKwp.toFixed(1)} kWp`
+        : undefined
 
     return {
       checklistLabel: `${completedPts}/${totalPts}`,
@@ -149,6 +155,7 @@ export function ProjectWorkspace({
       pendingRetakes: audit.session.checklist_summary.pending_retakes,
       messageCount: audit.messages.length,
       agentActive: agentMeta.pulse,
+      solarBadge,
       totalFlags: audit.flags.length,
       highFlags,
     }
@@ -157,7 +164,7 @@ export function ProjectWorkspace({
   if (loading && !audit) {
     return (
       <div className="flex min-h-[420px] flex-1 flex-col items-center justify-center gap-2.5 bg-slate-50 p-8 text-slate-500">
-        <Loader2 className="h-6 w-6 animate-spin text-emerald-600" />
+        <Loader2 className="h-6 w-6 animate-spin text-slate-900" />
         <p className="text-xs font-medium">Loading project workspace…</p>
       </div>
     )
@@ -187,18 +194,13 @@ export function ProjectWorkspace({
   const tabs: Array<{
     id: ProjectTab
     label: string
-    icon: typeof LayoutDashboard
+    icon: typeof ClipboardList
     badge?: string | number
     badgeClass?: string
     extraBadge?: string
     extraBadgeClass?: string
     liveDot?: boolean
   }> = [
-    {
-      id: 'overview',
-      label: 'Overview',
-      icon: LayoutDashboard,
-    },
     {
       id: 'checklist',
       label: 'Checklist',
@@ -224,11 +226,18 @@ export function ProjectWorkspace({
       liveDot: tabCounts.agentActive,
     },
     {
+      id: 'solar',
+      label: 'Solar & Roof',
+      icon: Sun,
+      badge: tabCounts.solarBadge,
+      badgeClass: 'bg-emerald-50 text-emerald-700',
+    },
+    {
       id: 'tour3d',
       label: '3D Site Tour',
       icon: Box,
       badge: '3DGS',
-      badgeClass: 'bg-emerald-50 text-emerald-700',
+      badgeClass: 'bg-slate-100 text-slate-600',
     },
     {
       id: 'flags',
@@ -331,14 +340,6 @@ export function ProjectWorkspace({
       {/* Active Tab Content (independently scrollable with stable gutter) */}
       <div className="rsc-scrollbar min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
         <div className="mx-auto w-full max-w-[1440px] px-5 py-5">
-          {activeTab === 'overview' && (
-          <ProjectOverviewTab
-            audit={audit}
-            onUpdateNote={onUpdateNote}
-            onNavigateIntent={handleNavigateIntent}
-          />
-        )}
-
         {activeTab === 'checklist' && (
           <ProjectChecklistTab
             audit={audit}
@@ -368,6 +369,14 @@ export function ProjectWorkspace({
             onToggleAgentPause={onToggleAgentPause}
             onNudgeHomeowner={onNudgeHomeowner}
             onNavigateIntent={handleNavigateIntent}
+          />
+        )}
+
+        {activeTab === 'solar' && (
+          <SolarPropertyCard
+            auditId={audit.audit_id}
+            metadata={audit.property_metadata}
+            address={audit.address}
           />
         )}
 

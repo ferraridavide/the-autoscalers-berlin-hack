@@ -11,7 +11,6 @@ import {
 } from 'lucide-react'
 import type { AuditDetail, PointCheck } from '../../../../api/contracts'
 import type { ProjectNavigationIntent } from '../../types'
-import { SolarPropertyCard } from './SolarPropertyCard'
 
 export interface ProjectOverviewTabProps {
   audit: AuditDetail
@@ -88,13 +87,6 @@ export function ProjectOverviewTab({
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-      {/* Solar & Roof Intelligence Card */}
-      <SolarPropertyCard
-        auditId={audit.audit_id}
-        metadata={audit.property_metadata}
-        address={audit.address}
-      />
-
       {/* Critical & Active Flags Preview */}
       <section className="flex flex-col rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs">
             <div className="flex items-center justify-between gap-2">
@@ -205,10 +197,10 @@ export function ProjectOverviewTab({
                         onNavigateIntent({ tab: 'checklist', pointId: pt.point_id })
                       }
                     }}
-                    className="group cursor-pointer rounded-lg border border-slate-200/80 bg-slate-50/50 p-2.5 transition-colors hover:border-slate-300 hover:bg-slate-100/70 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                    className="group cursor-pointer rounded-lg border border-slate-200/80 bg-slate-50/50 p-2.5 transition-colors hover:border-slate-300 hover:bg-slate-100/70 focus:outline-none focus:ring-2 focus:ring-slate-900/20"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-xs font-semibold text-slate-900 group-hover:text-emerald-700">
+                      <span className="truncate text-xs font-semibold text-slate-900">
                         {pt.title || pt.point_id}
                       </span>
                       <span
@@ -255,7 +247,7 @@ export function ProjectOverviewTab({
           </section>
 
       {/* Installer Notes Editor */}
-      <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs">
+      <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs lg:col-span-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <NotebookPen className="h-4 w-4 text-slate-400" />
@@ -274,7 +266,7 @@ export function ProjectOverviewTab({
             onChange={(e) => setNoteDraft(e.target.value)}
             rows={4}
             placeholder="Add installer notes, electrical panel remarks, or site-visit prep instructions..."
-            className="mt-3 w-full resize-y rounded-lg border border-slate-200 bg-slate-50/50 px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 transition-colors focus:border-emerald-500 focus:bg-white focus:outline-none"
+            className="mt-3 w-full resize-y rounded-lg border border-slate-200 bg-slate-50/50 px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 transition-colors focus:border-slate-900 focus:bg-white focus:outline-none"
           />
 
           <div className="mt-2.5 flex items-center justify-between gap-2">

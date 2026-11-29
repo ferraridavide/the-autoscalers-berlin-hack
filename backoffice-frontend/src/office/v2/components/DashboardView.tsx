@@ -105,27 +105,6 @@ const STATUS_META_LIST: Array<{
 
 const STATUS_META_BY_KEY = new Map(STATUS_META_LIST.map((s) => [s.key, s]))
 
-function getOpenIntent(audit: AuditSummary): ProjectNavigationIntent {
-  if (
-    audit.status === 'call' ||
-    audit.status === 'call_confirmed' ||
-    audit.status === 'call_rejected'
-  ) {
-    return { tab: 'conversation' }
-  }
-  const isClosed = audit.status === 'approved' || audit.status === 'visit'
-  if (
-    !isClosed &&
-    (audit.flags_summary.needs_site_visit || audit.flags_summary.high > 0)
-  ) {
-    return { tab: 'flags' }
-  }
-  if (audit.status === 'in_progress' || audit.status === 'more_requested') {
-    return { tab: 'conversation' }
-  }
-  return { tab: 'overview' }
-}
-
 function matchesQuery(audit: AuditSummary, q: string): boolean {
   if (!q) return true
   const needle = q.toLowerCase()
@@ -247,7 +226,7 @@ export function DashboardView({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search address or homeowner…"
-              className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/15"
+              className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
             />
             {searchQuery && (
               <button
@@ -275,7 +254,7 @@ export function DashboardView({
       {/* Empty workspace state */}
       {!loading && audits.length === 0 ? (
         <section className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-600/15">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200">
             <Sparkles className="h-5 w-5" />
           </div>
           <h2 className="mt-4 text-base font-semibold text-slate-900">No projects yet</h2>
@@ -285,7 +264,7 @@ export function DashboardView({
           <button
             type="button"
             onClick={onCreateNewAudit}
-            className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 cursor-pointer"
+            className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
             New Project
@@ -467,12 +446,12 @@ export function DashboardView({
                       <button
                         key={audit.audit_id}
                         type="button"
-                        onClick={() => onOpenProject(audit.audit_id, getOpenIntent(audit))}
+                        onClick={() => onOpenProject(audit.audit_id, { tab: 'checklist' })}
                         className="group flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition-colors hover:bg-slate-50/80 cursor-pointer"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate text-sm font-semibold text-slate-900 group-hover:text-emerald-700">
+                            <span className="truncate text-sm font-semibold text-slate-900">
                               {parsed.shortLabel}
                             </span>
                             {meta && (
@@ -565,6 +544,7 @@ export function DashboardView({
                   ) : (
                     waitingOnHomeowners.slice(0, 7).map((audit) => {
                       const parsed = extractCityOrStreet(audit.address)
+                      const meta = STATUS_META_BY_KEY.get(audit.status)
                       const { completed_points } = audit.checklist_summary
                     const total_points = getEffectiveChecklistTotal(audit.checklist_summary)
                       const pct =
@@ -580,7 +560,7 @@ export function DashboardView({
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
-                              <p className="truncate text-xs font-semibold text-slate-900 group-hover:text-emerald-700">
+                              <p className="truncate text-xs font-semibold text-slate-900">
                                 {parsed.shortLabel}
                               </p>
                               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500">
@@ -603,9 +583,12 @@ export function DashboardView({
                           </div>
 
                           <div className="flex items-center gap-2">
-                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+                            <div className="relative h-1.5 flex-1 overflow-hidden rounded-full">
                               <div
-                                className="h-full rounded-full bg-sky-500"
+                                className={`absolute inset-0 opacity-25 ${meta?.dotClass ?? 'bg-slate-400'}`}
+                              />
+                              <div
+                                className={`relative h-full rounded-full ${meta?.dotClass ?? 'bg-slate-400'}`}
                                 style={{ width: `${Math.min(100, pct)}%` }}
                               />
                             </div>
@@ -639,7 +622,7 @@ export function DashboardView({
                     <button
                       type="button"
                       onClick={() => setSelectedStatuses(new Set(['approved']))}
-                      className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                      className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:underline cursor-pointer"
                     >
                       View all
                     </button>
@@ -651,7 +634,7 @@ export function DashboardView({
                         <button
                           key={audit.audit_id}
                           type="button"
-                          onClick={() => onOpenProject(audit.audit_id, { tab: 'overview' })}
+                          onClick={() => onOpenProject(audit.audit_id, { tab: 'checklist' })}
                           className="flex w-full items-center justify-between gap-2 px-5 py-2.5 text-left transition-colors hover:bg-slate-50/80 cursor-pointer"
                         >
                           <div className="min-w-0">

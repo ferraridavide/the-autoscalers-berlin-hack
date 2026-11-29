@@ -273,7 +273,7 @@ export function buildPriorityAlerts(audits: AuditSummary[]): PriorityAlert[] {
         homeownerName: audit.homeowner_name,
         ctaLabel: 'Review & Approve',
         action: 'approve',
-        intent: { tab: 'overview' },
+        intent: { tab: 'checklist' },
         score: 68,
         _updatedMs: updatedMs,
       })
@@ -289,7 +289,7 @@ export function buildPriorityAlerts(audits: AuditSummary[]): PriorityAlert[] {
         homeownerName: audit.homeowner_name,
         ctaLabel: 'Inspect Project',
         action: 'review',
-        intent: { tab: 'overview' },
+        intent: { tab: 'checklist' },
         score: 66,
         _updatedMs: updatedMs,
       })

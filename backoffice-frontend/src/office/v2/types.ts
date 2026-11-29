@@ -11,10 +11,10 @@ import type { AuditStatus } from '../../api/contracts'
 export type NavSection = 'dashboard' | 'projects' | '3d' | 'eval'
 
 export type ProjectTab =
-  | 'overview'
   | 'checklist'
   | 'photos'
   | 'conversation'
+  | 'solar'
   | 'tour3d'
   | 'flags'
 

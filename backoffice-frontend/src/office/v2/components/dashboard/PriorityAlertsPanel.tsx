@@ -155,7 +155,7 @@ export function PriorityAlertsPanel({
       alert.action === 'flags'
         ? { tab: 'flags' }
         : alert.action === 'approve'
-          ? { tab: 'overview' }
+          ? { tab: 'checklist' }
           : undefined
     onOpenProject(alert.auditId, alert.intent ?? fallbackIntent)
   }
