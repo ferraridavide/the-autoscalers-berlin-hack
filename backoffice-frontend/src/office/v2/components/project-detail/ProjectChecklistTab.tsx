@@ -5,6 +5,8 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Code2,
+  Download,
   Loader2,
   MessageSquare,
   Mic,
@@ -32,6 +34,9 @@ export interface ProjectChecklistTabProps {
   onClearFocus?: () => void
   onUploadItemPhoto?: (itemId: string, file: File) => Promise<void>
   onRequestMore?: (pointIds: string[], note?: string) => Promise<void>
+  allStepsComplete?: boolean
+  onExportCompleteJson?: () => Promise<void>
+  onOpenJsonModal?: () => void
 }
 
 const POINT_VERDICT_BADGE: Record<PointVerdict, string> = {
@@ -98,6 +103,9 @@ export function ProjectChecklistTab({
   onClearFocus,
   onUploadItemPhoto,
   onRequestMore,
+  allStepsComplete = false,
+  onExportCompleteJson,
+  onOpenJsonModal,
 }: ProjectChecklistTabProps) {
   const isBulkUpload = audit.mode === 'bulk_upload'
   const [openPoints, setOpenPoints] = useState<Record<string, boolean>>({})
@@ -107,6 +115,7 @@ export function ProjectChecklistTab({
   const [uploadErrors, setUploadErrors] = useState<Record<string, string>>({})
   const [requestingItemIds, setRequestingItemIds] = useState<Record<string, boolean>>({})
   const [requestedItemIds, setRequestedItemIds] = useState<Record<string, boolean>>({})
+  const [exportingJson, setExportingJson] = useState(false)
   const listRef = useRef<HTMLDivElement | null>(null)
 
   const orderedPoints = useMemo<PointCheck[]>(() => {
@@ -351,8 +360,70 @@ export function ProjectChecklistTab({
   const allOpen =
     orderedPoints.length > 0 && orderedPoints.every((p) => Boolean(openPoints[p.point_id]))
 
+  const handleExportComplete = async () => {
+    if (!onExportCompleteJson || exportingJson) return
+    setExportingJson(true)
+    try {
+      await onExportCompleteJson()
+    } finally {
+      setExportingJson(false)
+    }
+  }
+
   return (
     <section className="space-y-3 pb-6">
+      {/* Audit Complete -> Export Complete JSON Banner (Self-Guided & Bulk Upload) */}
+      {allStepsComplete && (onExportCompleteJson || onOpenJsonModal) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200/90 bg-emerald-50/60 px-4 py-3 shadow-2xs">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
+              <CheckCircle2 className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  All audit steps complete
+                </h3>
+                <span className="rounded-full bg-white px-2 py-0.5 text-[10.5px] font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-200">
+                  {isBulkUpload ? 'Bulk upload' : 'Self-guided'}
+                </span>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Export the complete audit dataset as JSON, including checklist answers, photos &amp; quality checks, transcripts, property/solar analysis, flags, and 3D scene metadata.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {onOpenJsonModal && (
+              <button
+                type="button"
+                onClick={onOpenJsonModal}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 cursor-pointer"
+              >
+                <Code2 className="h-3.5 w-3.5 text-slate-500" />
+                Preview JSON
+              </button>
+            )}
+            {onExportCompleteJson && (
+              <button
+                type="button"
+                disabled={exportingJson}
+                onClick={() => void handleExportComplete()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {exportingJson ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {exportingJson ? 'Exporting…' : 'Export Complete JSON'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Immediate On-Site Action Points — Bulk Upload Only */}
       {isBulkUpload && bulkActionItems.length > 0 && (
         <div className="overflow-hidden rounded-xl border border-amber-200/90 bg-amber-50/40 shadow-2xs">

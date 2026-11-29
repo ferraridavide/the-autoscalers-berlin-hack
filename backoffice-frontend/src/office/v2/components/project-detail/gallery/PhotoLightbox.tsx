@@ -610,32 +610,34 @@ export function PhotoLightbox({
                   )}
                 </div>
 
-                <textarea
-                  ref={retakeTextareaRef}
-                  rows={1}
-                  value={retakeReason}
-                  onChange={(e) => setRetakeReason(e.target.value)}
-                  placeholder="Specify what should be clearer in the retake..."
-                  className="w-full resize-none overflow-hidden rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-                />
+                <div className="flex flex-col gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                  <textarea
+                    ref={retakeTextareaRef}
+                    rows={1}
+                    value={retakeReason}
+                    onChange={(e) => setRetakeReason(e.target.value)}
+                    placeholder="Specify what should be clearer in the retake..."
+                    className="block w-full resize-none overflow-hidden rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs leading-relaxed text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                  />
 
-                {retakeError && (
-                  <p className="text-xs font-medium text-rose-600">{retakeError}</p>
-                )}
-
-                <button
-                  type="button"
-                  disabled={!targetPointId || retakeBusy}
-                  onClick={() => void handleRequestRetake()}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {retakeBusy ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-500" />
-                  ) : (
-                    <Send className="h-3.5 w-3.5 text-slate-500" />
+                  {retakeError && (
+                    <p className="text-xs font-medium text-rose-600">{retakeError}</p>
                   )}
-                  <span>Send</span>
-                </button>
+
+                  <button
+                    type="button"
+                    disabled={!targetPointId || retakeBusy}
+                    onClick={() => void handleRequestRetake()}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {retakeBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    <span>Send</span>
+                  </button>
+                </div>
 
                 <button
                   type="button"

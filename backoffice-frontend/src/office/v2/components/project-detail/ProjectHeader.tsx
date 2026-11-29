@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Car,
   CheckCircle2,
+  Download,
   Loader2,
   MapPin,
   Phone,
@@ -33,6 +34,8 @@ export interface ProjectHeaderProps {
   onRevertDecision: () => Promise<void>
   onRequestMore?: (pointIds: string[], note?: string) => Promise<void>
   onOpenJsonModal: () => void
+  allStepsComplete?: boolean
+  onExportCompleteJson?: () => Promise<void>
 }
 
 export function ProjectHeader({
@@ -41,6 +44,8 @@ export function ProjectHeader({
   onSubmitDecision,
   onRevertDecision,
   onOpenJsonModal,
+  allStepsComplete = false,
+  onExportCompleteJson,
 }: ProjectHeaderProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null)
 
@@ -182,17 +187,34 @@ export function ProjectHeader({
               <button
                 type="button"
                 onClick={onOpenJsonModal}
-                title="Export Audit JSON"
+                title="Preview Audit JSON"
                 className="inline-flex items-center gap-1 p-0 leading-none transition-colors hover:text-slate-900 hover:underline underline-offset-2 cursor-pointer"
               >
                 <Share className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                <span>Export</span>
+                <span>JSON</span>
               </button>
             </div>
           </div>
 
           {/* Right: Decision Action Bar */}
           <div className="flex flex-wrap items-start gap-2">
+            {/* Export Complete JSON — surfaced prominently once all audit steps are complete */}
+            {allStepsComplete && onExportCompleteJson && (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void runAction('export', onExportCompleteJson)}
+                title="Download complete audit data as JSON"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-900 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                {busyAction === 'export' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                Export JSON
+              </button>
+            )}
             {/* Approve / Revert Approve */}
             <div className="flex flex-col items-center gap-0.5">
               {isApproved ? (

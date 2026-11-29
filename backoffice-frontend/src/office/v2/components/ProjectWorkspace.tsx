@@ -8,7 +8,8 @@ import {
   MessageSquare,
   Sun,
 } from 'lucide-react'
-import type { AuditDetail, PatchItemRequest } from '../../../api/contracts'
+import type { AuditDetail, AuditExportPayload, PatchItemRequest } from '../../../api/contracts'
+import { areAllAuditStepsComplete } from '../../contextJson'
 import { JsonModal } from '../../JsonModal'
 import { HouseTourPanel } from '../../scene3d/HouseTourPanel'
 import type { ProjectNavigationIntent, ProjectTab } from '../types'
@@ -42,6 +43,8 @@ export interface ProjectWorkspaceProps {
   onUploadItemPhoto?: (itemId: string, file: File) => Promise<void>
   onSendMessage: (text: string) => Promise<void>
   onNudgeHomeowner: (customText?: string) => Promise<void>
+  onFetchExportJson?: () => Promise<AuditExportPayload>
+  onExportCompleteJson?: (audit: AuditDetail) => Promise<void>
 }
 
 export function ProjectWorkspace({
@@ -65,6 +68,8 @@ export function ProjectWorkspace({
   onUploadItemPhoto,
   onSendMessage,
   onNudgeHomeowner,
+  onFetchExportJson,
+  onExportCompleteJson,
 }: ProjectWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<ProjectTab>('checklist')
   const [focusedPointId, setFocusedPointId] = useState<string | null>(null)
@@ -162,6 +167,16 @@ export function ProjectWorkspace({
       highFlags,
     }
   }, [audit])
+
+  const allStepsComplete = useMemo(
+    () => (audit ? areAllAuditStepsComplete(audit) : false),
+    [audit]
+  )
+
+  const handleExportComplete = useCallback(async () => {
+    if (!audit || !onExportCompleteJson) return
+    await onExportCompleteJson(audit)
+  }, [audit, onExportCompleteJson])
 
   if (loading && !audit) {
     return (
@@ -272,6 +287,8 @@ export function ProjectWorkspace({
           onRevertDecision={onRevertDecision}
           onRequestMore={onRequestMore}
           onOpenJsonModal={() => setJsonModalOpen(true)}
+          allStepsComplete={allStepsComplete}
+          onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
         />
       </div>
 
@@ -361,6 +378,9 @@ export function ProjectWorkspace({
             onClearFocus={handleClearFocus}
             onUploadItemPhoto={audit.mode === 'bulk_upload' ? onUploadItemPhoto : undefined}
             onRequestMore={onRequestMore}
+            allStepsComplete={allStepsComplete}
+            onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
+            onOpenJsonModal={() => setJsonModalOpen(true)}
           />
         )}
 
@@ -405,6 +425,8 @@ export function ProjectWorkspace({
             audit={audit}
             onNavigateIntent={handleNavigateIntent}
             onOpenJsonModal={() => setJsonModalOpen(true)}
+            onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
+            allStepsComplete={allStepsComplete}
             onRevertDecision={onRevertDecision}
           />
         )}
@@ -413,7 +435,11 @@ export function ProjectWorkspace({
 
       {/* Existing Raw JSON Inspector Modal */}
       {jsonModalOpen && (
-        <JsonModal audit={audit} onClose={() => setJsonModalOpen(false)} />
+        <JsonModal
+          audit={audit}
+          onFetchExportJson={onFetchExportJson}
+          onClose={() => setJsonModalOpen(false)}
+        />
       )}
     </div>
   )
