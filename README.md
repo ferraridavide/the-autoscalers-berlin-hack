@@ -13,34 +13,28 @@ SiteCheck is a pre-installation site visit copilot for solar, battery, and heat 
 | Date | November 2026 |
 | Impact model | [Financial & Efficiency Analysis](docs/FINANCIAL_IMPACT.md) |
 
-Live demo: [Back office dashboard](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/login), [Home owner app](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/)
+Live demo: [Backoffice dashboard](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/login), [Homeowner app](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/)
+
+Video: [YouTube](https://www.youtube.com/watch?v=Vprj_waeaT4)
 
 ## What it does
 
-### Homeowner capture and verification
+### Homeowner-initiated image capturing and verification
 
-- **Agent-driven checklist:** Evaluates every Reonic checklist item for photo presence and image quality (blur, brightness, framing), then cross-checks extracted values against conversation context and property records.
-- **Autonomous chat with audio and video:** Guides homeowners through the checklist in a WhatsApp-style interface supporting text messages, voice memos, spoken agent prompts, photo uploads, and room tour videos.
-- **Proactive photo-issue prompts:** Detects defective or off-target photos on upload and responds with pre-made retake instructions and reference examples in chat; installers can also trigger follow-up requests from the backoffice.
+- **Checklist verification:** Each Reonic checklist item is checked for required photos and image quality (blur, brightness, framing). Extracted values are cross-checked against the chat history and property records.
+- **Audio and video chat:** Homeowners work through the checklist in a WhatsApp-style interface using text, voice memos, spoken prompts, photos, and room tour videos.
+- **Photo retake prompts:** Bad or off-target uploads trigger retake instructions with reference examples in chat. Installers can also send follow-up requests from the backoffice.
 
-### Property, roof, and 3D inspection
+### Property and 3D inspection
 
-- **Address mapping, roof, and solar estimation:** Resolves address coordinates, roof geometry (pitch, sloped area, azimuth), building heights, orthophotos, and solar yield from multiple sources:
-  - OpenStreetMap Nominatim (geocoding)
-  - Berlin GDI ALKIS WFS (official building footprints and neighbour distances)
-  - Berlin GDI Umweltatlas WFS (laser-scanned building heights and roof shapes)
-  - German LoD2 3D building surfaces via Lodapi (measured 3D roof planes across all 16 German states)
-  - EU JRC PVGIS v5.3 (solar irradiance, optimal tilt, and annual kWh/kWp yield)
-  - Berlin GDI TrueDOP 2024 WMS (20 cm orthophotos, with Esri World Imagery fallback)
-  - Google Solar API (optional, when configured)
-- **3D annotated Gaussian splatting (beta):** Reconstructs interactive 3D scenes (`.spz`) from homeowner-uploaded room walkthrough videos for spatial and clearance assessment, while automatically identifying and annotating relevant appliances and components (such as meter cabinets, boilers, piping, and inverter zones).
+- **Address and solar data:** Pulls coordinates, building heights, orthophotos, roof geometry (pitch, sloped area, azimuth), and solar yield from sources including OpenStreetMap Nominatim and Berlin GDI ALKIS WFS.
+- **3D Gaussian splatting (beta):** Builds interactive `.spz` scenes out of room walkthrough videos for space and clearance checks. Automatically labels meter cabinets, boilers, piping, and inverter zones.
 
-### Installer review, evidence, and integration
+### Installer review and exports
 
-- **Click-to-proof on flagged items:** Flags high-risk conditions (outdated meter cabinets, possible asbestos roofs, missing hot water tanks, unknown main fuses). For any flagged item, the installer can open attached photo proofs and jump directly to the referenced point in the homeowner chat history.
-- **Online regulatory cross-checking with Tavily:** Attaches authoritative online guidance links (for example, TRGS 519 asbestos rules, VDE-AR-N 4100 meter cabinet standards, and TA Lärm heat pump noise limits) to high-severity flags via Tavily search.
-- **Canonical project JSON schema output:** Generates and exports the complete JSON schema for every project from the backoffice UI and through a per-service REST export API. Also supports one-shot bulk after-visit uploads (full visit audio plus unsorted photos).
-- **Product dev blog (`/devblog`):** Publishes architecture updates and recent engineering developments directly inside the backoffice frontend.
+- **Flagged items with proof:** High-risk issues (outdated meter cabinets, possible asbestos roofs, missing hot water tanks, unknown main fuses) are flagged automatically. Click a flag to view the attached photos or jump to that moment in the homeowner chat.
+- **Regulatory links via Tavily:** High-severity flags pull in regulatory guidance through Tavily search, such as TRGS 519 (asbestos), VDE-AR-N 4100 (meter cabinets), and TA Lärm (heat pump noise limits).
+- **Canonical JSON export and bulk uploads:** Every project exports to a canonical JSON schema via the backoffice UI or a per-service REST API. Installers can also upload a full after-visit bundle (visit audio and unsorted photos) in one shot.
 
 ## Architecture
 
@@ -78,6 +72,8 @@ graph TB
     O1 --> O3
     O1 --> O4
 ```
+
+**Dev blog (`/devblog`):** Architecture notes and engineering updates are published in the backoffice frontend.
 
 ## How the AI pipeline works
 
