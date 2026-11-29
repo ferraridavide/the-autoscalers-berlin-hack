@@ -2,7 +2,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Crosshair,
-  ShieldAlert,
   Sparkles,
   XCircle,
 } from 'lucide-react'
@@ -23,26 +22,14 @@ interface CardAnnotationOverlayProps {
  */
 export function CardAnnotationOverlay({ photo }: CardAnnotationOverlayProps) {
   const pc = photo.photoCheck
-  const roleMeta = formatPhotoRoleMeta(photo.role)
-  const slotLabel = pc?.slot_part_id ? formatSlotLabel(pc.slot_part_id) : roleMeta.shortLabel
-  const slotConfPct = pc ? Math.round(pc.slot_confidence * 100) : null
   const previewObs = photo.observations.slice(0, 2)
   const extraObsCount = Math.max(0, photo.observations.length - previewObs.length)
 
   return (
     <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-2.5">
-      {/* Top row: Slot badge + Target/Quality status */}
+      {/* Top row: Annotated/Ref badges + Retake/Off-Target status */}
       <div className="flex items-start justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1">
-          <span className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold tracking-tight text-white backdrop-blur-md">
-            <Crosshair className="h-2.5 w-2.5 text-emerald-400" />
-            <span className="max-w-[140px] truncate">{slotLabel}</span>
-            {slotConfPct !== null && (
-              <span className="font-mono text-[10px] font-medium tabular-nums text-slate-300">
-                {slotConfPct}%
-              </span>
-            )}
-          </span>
           {photo.isAnnotatedRetake && (
             <span className="rounded-md border border-indigo-400/40 bg-indigo-600/90 px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
               Annotated
@@ -55,29 +42,23 @@ export function CardAnnotationOverlay({ photo }: CardAnnotationOverlayProps) {
           )}
         </div>
 
-        {/* Status pill / quality dot */}
-        {pc ? (
+        {/* Status pill (Retake / Off-Target only; Clear hidden) */}
+        {pc && !photo.isVerifiedClear ? (
           <span
             className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-md ${
-              photo.isVerifiedClear
-                ? 'border-emerald-400/40 bg-emerald-950/75 text-emerald-200'
-                : !pc.on_target
-                  ? 'border-rose-400/50 bg-rose-950/85 text-rose-200'
-                  : 'border-amber-400/50 bg-amber-950/85 text-amber-200'
+              !pc.on_target
+                ? 'border-rose-400/50 bg-rose-950/85 text-rose-200'
+                : 'border-amber-400/50 bg-amber-950/85 text-amber-200'
             }`}
           >
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                photo.isVerifiedClear
-                  ? 'bg-emerald-400'
-                  : !pc.on_target
-                    ? 'bg-rose-400'
-                    : 'bg-amber-400'
+                !pc.on_target ? 'bg-rose-400' : 'bg-amber-400'
               }`}
             />
-            {photo.isVerifiedClear ? 'Clear' : !pc.on_target ? 'Off-Target' : 'Retake'}
+            {!pc.on_target ? 'Off-Target' : 'Retake'}
           </span>
-        ) : photo.retakeReasons.length > 0 ? (
+        ) : !pc && photo.retakeReasons.length > 0 ? (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/50 bg-amber-950/85 px-2 py-0.5 text-[10px] font-semibold text-amber-200 backdrop-blur-md">
             <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
             Retake
@@ -85,7 +66,7 @@ export function CardAnnotationOverlay({ photo }: CardAnnotationOverlayProps) {
         ) : null}
       </div>
 
-      {/* Bottom row: Observation tags + high-flag/issue warning strip */}
+      {/* Bottom row: Observation tags */}
       <div className="space-y-1.5">
         {previewObs.length > 0 && (
           <div className="flex flex-wrap gap-1">
@@ -105,25 +86,6 @@ export function CardAnnotationOverlay({ photo }: CardAnnotationOverlayProps) {
             )}
           </div>
         )}
-
-        {photo.linkedFlags.some((f) => f.level === 'high') ? (
-          <div className="flex items-center gap-1.5 rounded-md border border-rose-400/40 bg-rose-950/85 px-2 py-1 text-[10px] font-semibold text-rose-100 backdrop-blur-md">
-            <ShieldAlert className="h-3 w-3 shrink-0 text-rose-300" />
-            <span className="truncate">
-              {photo.linkedFlags.find((f) => f.level === 'high')?.text}
-            </span>
-          </div>
-        ) : pc && (!pc.clear || !pc.on_target || pc.quality.issues.length > 0) ? (
-          <div className="flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-slate-950/80 px-2 py-1 text-[10px] font-medium text-amber-200 backdrop-blur-md">
-            <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
-            <span className="truncate">
-              {pc.what_is_wrong ||
-                (pc.quality.issues.length > 0
-                  ? pc.quality.issues.map(formatIssueLabel).join(' · ')
-                  : 'Quality review needed')}
-            </span>
-          </div>
-        ) : null}
       </div>
     </div>
   )

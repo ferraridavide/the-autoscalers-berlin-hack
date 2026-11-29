@@ -4,14 +4,14 @@ import Supercluster from 'supercluster'
 import {
   AlertTriangle,
   ArrowRight,
-  BellRing,
   Camera,
-  Check,
-  Loader2,
+  MapPin,
   Maximize2,
   MessageSquare,
+  Phone,
   Satellite,
   Sun,
+  User,
   X,
 } from 'lucide-react'
 import type { AuditSummary } from '../../../../api/contracts'
@@ -169,61 +169,54 @@ function getPinPalette(audit: AuditSummary): {
 function createClusterIcon(
   count: number,
   maxUrgency: number,
-  onlineCount: number,
   highlighted: boolean
 ): L.DivIcon {
-  const size = count >= 25 ? 48 : count >= 10 ? 42 : 36
   const palette =
     maxUrgency >= 3
       ? {
-          bg: '#fff1f2',
-          text: '#be123c',
-          border: '#e11d48',
-          halo: highlighted ? 'rgba(225, 29, 72, 0.36)' : 'rgba(225, 29, 72, 0.18)',
+          fill: '#f43f5e',
+          stroke: '#ffffff',
+          ring: 'rgba(244, 63, 94, 0.28)',
         }
       : maxUrgency === 2
         ? {
-            bg: '#fffbeb',
-            text: '#b45309',
-            border: '#d97706',
-            halo: highlighted ? 'rgba(217, 119, 6, 0.36)' : 'rgba(217, 119, 6, 0.18)',
+            fill: '#f97316',
+            stroke: '#ffffff',
+            ring: 'rgba(249, 115, 22, 0.28)',
           }
-        : {
-            bg: '#ecfdf5',
-            text: '#047857',
-            border: '#059669',
-            halo: highlighted ? 'rgba(5, 150, 105, 0.36)' : 'rgba(5, 150, 105, 0.18)',
-          }
+        : maxUrgency === 1
+          ? {
+              fill: '#0ea5e9',
+              stroke: '#ffffff',
+              ring: 'rgba(14, 165, 233, 0.28)',
+            }
+          : {
+              fill: '#10b981',
+              stroke: '#ffffff',
+              ring: 'rgba(16, 185, 129, 0.25)',
+            }
 
-  const onlineBadge =
-    onlineCount > 0
-      ? `<span style="position:absolute;top:-2px;right:-2px;width:10px;height:10px;border-radius:9999px;background:#10b981;border:2px solid #ffffff;box-shadow:0 1px 2px rgba(15,23,42,0.2);"></span>`
-      : ''
+  const contourOutline = highlighted
+    ? `<path d="M15 2C8.373 2 3 7.373 3 14C3 22.25 13.4 32.5 14.3 33.36C14.69 33.74 15.31 33.74 15.7 33.36C16.6 32.5 27 22.25 27 14C27 7.373 21.627 2 15 2Z" fill="none" stroke="${palette.fill}" stroke-width="5" stroke-linejoin="round" stroke-opacity="0.55" />`
+    : ''
 
-  const ringWidth = highlighted ? 7 : 5
+  const fontSize = count >= 100 ? 8.5 : count >= 10 ? 10 : 11
 
   const html = `
-    <div class="rsc-map-cluster" style="
-      position:relative;
-      width:${size}px;
-      height:${size}px;
-      background:${palette.bg};
-      color:${palette.text};
-      border:2px solid ${palette.border};
-      box-shadow:0 0 0 ${ringWidth}px ${palette.halo}, 0 4px 12px rgba(15,23,42,0.14);
-      font-size:${count >= 100 ? 11 : 12.5}px;
-      transform:${highlighted ? 'scale(1.12)' : 'scale(1)'};
-    ">
-      <span>${count}</span>
-      ${onlineBadge}
+    <div class="rsc-map-pin ${highlighted ? 'rsc-map-pin-active' : ''}" style="position:relative;width:30px;height:36px;">
+      <svg width="30" height="36" viewBox="0 0 30 36" fill="none" xmlns="http://www.w3.org/2000/svg" style="display:block;overflow:visible;filter:drop-shadow(0 3px 5px rgba(15,23,42,0.24));">
+        ${contourOutline}
+        <path d="M15 2C8.373 2 3 7.373 3 14C3 22.25 13.4 32.5 14.3 33.36C14.69 33.74 15.31 33.74 15.7 33.36C16.6 32.5 27 22.25 27 14C27 7.373 21.627 2 15 2Z" fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="2" />
+        <text x="15" y="14" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-family="system-ui, -apple-system, sans-serif" font-size="${fontSize}" font-weight="700">${count}</text>
+      </svg>
     </div>
   `
 
   return L.divIcon({
     html,
     className: 'rsc-leaflet-icon',
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
+    iconSize: [30, 36],
+    iconAnchor: [15, 34],
   })
 }
 
@@ -232,37 +225,27 @@ function createPinIcon(
   isActive: boolean
 ): L.DivIcon {
   const palette = getPinPalette(audit)
-  const isOnline = audit.session_state.homeowner_online
   const street = extractCityOrStreet(audit.address).street
   const shortStreet = street.length > 22 ? `${street.slice(0, 21)}…` : street
-  const kwp = audit.property_metadata?.roof?.estimated_pv_capacity_kwp
-
-  const pulseHtml = isOnline
-    ? `<span class="rsc-pulse-ring" style="position:absolute;left:50%;top:14px;width:24px;height:24px;margin-left:-12px;margin-top:-12px;border-radius:9999px;background:rgba(16,185,129,0.42);pointer-events:none;"></span>`
-    : ''
+  const personName = audit.homeowner_name || 'Homeowner'
 
   const labelHtml = isActive
     ? `<div style="position:absolute;bottom:36px;left:50%;transform:translateX(-50%);white-space:nowrap;background:#0f172a;color:#ffffff;font-size:11px;font-weight:600;padding:3px 8px;border-radius:7px;box-shadow:0 6px 16px rgba(15,23,42,0.22);pointer-events:none;border:1px solid rgba(255,255,255,0.12);">
-        ${escapeHtml(shortStreet)}${typeof kwp === 'number' && kwp > 0 ? ` · <span style="color:#6ee7b7">${kwp.toFixed(1)} kWp</span>` : ''}
+        ${escapeHtml(shortStreet)} · <span style="color:#cbd5e1;font-weight:500">${escapeHtml(personName)}</span>
       </div>`
     : ''
 
-  const activeHalo = isActive
-    ? `<span style="position:absolute;left:50%;top:14px;width:30px;height:30px;margin-left:-15px;margin-top:-15px;border-radius:9999px;background:${palette.ring};border:1.5px solid ${palette.fill};pointer-events:none;"></span>`
+  const contourOutline = isActive
+    ? `<path d="M15 2C8.373 2 3 7.373 3 14C3 22.25 13.4 32.5 14.3 33.36C14.69 33.74 15.31 33.74 15.7 33.36C16.6 32.5 27 22.25 27 14C27 7.373 21.627 2 15 2Z" fill="none" stroke="${palette.fill}" stroke-width="5" stroke-linejoin="round" stroke-opacity="0.55" />`
     : ''
-
-  const onlineDot = isOnline
-    ? `<circle cx="15" cy="14" r="4.2" fill="#10b981" stroke="#ffffff" stroke-width="1.6" />`
-    : `<circle cx="15" cy="14" r="3.8" fill="#ffffff" fill-opacity="0.92" />`
 
   const html = `
     <div class="rsc-map-pin ${isActive ? 'rsc-map-pin-active' : ''}" style="position:relative;width:30px;height:36px;">
       ${labelHtml}
-      ${pulseHtml}
-      ${activeHalo}
-      <svg width="30" height="36" viewBox="0 0 30 36" fill="none" xmlns="http://www.w3.org/2000/svg" style="display:block;filter:drop-shadow(0 3px 5px rgba(15,23,42,0.24));">
+      <svg width="30" height="36" viewBox="0 0 30 36" fill="none" xmlns="http://www.w3.org/2000/svg" style="display:block;overflow:visible;filter:drop-shadow(0 3px 5px rgba(15,23,42,0.24));">
+        ${contourOutline}
         <path d="M15 2C8.373 2 3 7.373 3 14C3 22.25 13.4 32.5 14.3 33.36C14.69 33.74 15.31 33.74 15.7 33.36C16.6 32.5 27 22.25 27 14C27 7.373 21.627 2 15 2Z" fill="${palette.fill}" stroke="${palette.stroke}" stroke-width="2" />
-        ${onlineDot}
+        <circle cx="15" cy="14" r="3.8" fill="#ffffff" fill-opacity="0.92" />
       </svg>
     </div>
   `
@@ -301,7 +284,6 @@ export function ProjectMap({
   onHoverAudit,
   onSelectPin,
   onSelectProject,
-  onNudgeAudit,
   onToggleFilterByMapBounds,
   onBoundsChange,
 }: ProjectMapProps) {
@@ -330,8 +312,6 @@ export function ProjectMap({
     clusters: number
     pins: number
   }>({ clusters: 0, pins: 0 })
-  const [nudgingPreview, setNudgingPreview] = useState(false)
-  const [nudgePreviewSent, setNudgePreviewSent] = useState(false)
 
   // Stable callback refs to avoid rebuilding map listeners
   const onBoundsChangeRef = useRef(onBoundsChange)
@@ -580,7 +560,6 @@ export function ProjectMap({
         const icon = createClusterIcon(
           props.point_count,
           props.maxUrgency,
-          props.onlineCount,
           containsHovered
         )
 
@@ -675,7 +654,6 @@ export function ProjectMap({
           createClusterIcon(
             record.count,
             record.maxUrgency,
-            record.onlineCount,
             nextHighlighted
           )
         )
@@ -686,27 +664,9 @@ export function ProjectMap({
     }
   }, [hoveredAuditId, selectedAuditId])
 
-  // Reset preview nudge state when selected pin changes
-  useEffect(() => {
-    setNudgePreviewSent(false)
-    setNudgingPreview(false)
-  }, [selectedAuditId])
-
   const previewProject = selectedAuditId
     ? projectById.get(selectedAuditId) ?? null
     : null
-
-  async function handlePreviewNudge(auditId: string) {
-    if (nudgingPreview) return
-    setNudgingPreview(true)
-    try {
-      await onNudgeAudit(auditId)
-      setNudgePreviewSent(true)
-      window.setTimeout(() => setNudgePreviewSent(false), 2600)
-    } finally {
-      setNudgingPreview(false)
-    }
-  }
 
   return (
     <div className="relative isolate z-0 h-full w-full overflow-hidden bg-slate-100">
@@ -762,7 +722,6 @@ export function ProjectMap({
             const { audit, point } = previewProject
             const parsed = extractCityOrStreet(audit.address)
             const statusMeta = getStatusMeta(audit.status)
-            const closed = isAuditClosed(audit.status)
             const {
               completed_points,
               pending_retakes,
@@ -773,18 +732,22 @@ export function ProjectMap({
               total_points > 0
                 ? Math.min(100, Math.round((completed_points / total_points) * 100))
                 : 0
-            const roofKwp =
-              audit.property_metadata?.roof?.estimated_pv_capacity_kwp
-            const isOnline = audit.session_state.homeowner_online
+            const locationText =
+              [point.district, point.city ?? parsed.city]
+                .filter(Boolean)
+                .join(', ') || audit.address
 
             return (
               <div className="space-y-3">
                 {/* Header */}
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h4 className="truncate text-sm font-bold text-slate-900">
+                        {parsed.street}
+                      </h4>
                       <span
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusMeta.badgeClass}`}
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${statusMeta.badgeClass}`}
                       >
                         <span
                           className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`}
@@ -792,14 +755,21 @@ export function ProjectMap({
                         {statusMeta.label}
                       </span>
                     </div>
-                    <h4 className="mt-1.5 truncate text-sm font-bold text-slate-900">
-                      {parsed.street}
-                    </h4>
-                    <p className="truncate text-xs text-slate-500">
-                      {[point.district, point.city ?? parsed.city]
-                        .filter(Boolean)
-                        .join(', ') || audit.address}
-                    </p>
+
+                    <div className="flex flex-nowrap items-center gap-2.5 overflow-hidden text-xs leading-none text-slate-600">
+                      <span className="inline-flex min-w-0 items-center gap-1 leading-none">
+                        <User className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <span className="truncate">{audit.homeowner_name || 'Homeowner'}</span>
+                      </span>
+                      <span className="inline-flex shrink-0 items-center gap-1 leading-none">
+                        <Phone className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <span>{audit.homeowner_phone}</span>
+                      </span>
+                      <span className="inline-flex min-w-0 items-center gap-1 leading-none">
+                        <MapPin className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <span className="truncate">{locationText}</span>
+                      </span>
+                    </div>
                   </div>
 
                   <button
@@ -810,30 +780,6 @@ export function ProjectMap({
                   >
                     <X className="h-4 w-4" />
                   </button>
-                </div>
-
-                {/* Homeowner row */}
-                <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-xs">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        isOnline
-                          ? 'bg-emerald-500 animate-pulse'
-                          : 'bg-slate-300'
-                      }`}
-                    />
-                    <span className="truncate font-semibold text-slate-800">
-                      {audit.homeowner_name || 'Homeowner'}
-                    </span>
-                    <span className="truncate text-slate-500">
-                      {audit.homeowner_phone}
-                    </span>
-                  </div>
-                  {isOnline && (
-                    <span className="shrink-0 text-[10px] font-semibold text-emerald-700">
-                      Online
-                    </span>
-                  )}
                 </div>
 
                 {/* Progress bar + chips */}
@@ -859,27 +805,11 @@ export function ProjectMap({
                   </div>
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
                     <div
-                      className={`h-full rounded-full ${
-                        conflict_points > 0
-                          ? 'bg-rose-500'
-                          : pct >= 100
-                            ? 'bg-emerald-500'
-                            : 'bg-sky-500'
-                      }`}
+                      className={`h-full rounded-full ${statusMeta.dotClass}`}
                       style={{ width: `${pct}%` }}
                     />
                   </div>
                 </div>
-
-                {/* Solar Capacity Chip */}
-                {typeof roofKwp === 'number' && roofKwp > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rsc-num inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-600/15">
-                      <Sun className="h-3 w-3 text-amber-500" />
-                      {roofKwp.toFixed(1)} kWp
-                    </span>
-                  </div>
-                )}
 
                 {/* CTA Footer */}
                 <div className="flex items-center gap-2 pt-0.5">
@@ -903,28 +833,6 @@ export function ProjectMap({
                     <MessageSquare className="h-3.5 w-3.5" />
                     <span>Chat</span>
                   </button>
-
-                  {!closed && (
-                    <button
-                      type="button"
-                      disabled={nudgingPreview}
-                      onClick={() => void handlePreviewNudge(audit.audit_id)}
-                      title="Nudge homeowner"
-                      className={`inline-flex items-center justify-center rounded-lg border p-2 text-xs font-semibold transition-colors disabled:opacity-60 ${
-                        nudgePreviewSent
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                          : 'border-slate-200 bg-white text-slate-700 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-800'
-                      }`}
-                    >
-                      {nudgingPreview ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : nudgePreviewSent ? (
-                        <Check className="h-3.5 w-3.5" />
-                      ) : (
-                        <BellRing className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  )}
                 </div>
               </div>
             )

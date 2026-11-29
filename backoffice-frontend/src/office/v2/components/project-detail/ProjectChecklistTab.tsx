@@ -2,14 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Camera,
+  Check,
   CheckCircle2,
   ChevronRight,
+  Loader2,
+  MessageSquare,
   Mic,
   MinusCircle,
+  Upload,
   XCircle,
 } from 'lucide-react'
 import type {
   AuditDetail,
+  FilledItem,
   ItemStatus,
   PhotoCheck,
   PointCheck,
@@ -25,6 +30,8 @@ export interface ProjectChecklistTabProps {
   audit: AuditDetail
   focusedPointId?: string | null
   onClearFocus?: () => void
+  onUploadItemPhoto?: (itemId: string, file: File) => Promise<void>
+  onRequestMore?: (pointIds: string[], note?: string) => Promise<void>
 }
 
 const POINT_VERDICT_BADGE: Record<PointVerdict, string> = {
@@ -35,12 +42,12 @@ const POINT_VERDICT_BADGE: Record<PointVerdict, string> = {
 }
 
 const ITEM_STATUS_DOT: Record<ItemStatus, string> = {
-  complete: 'bg-emerald-500',
-  needs_more: 'bg-amber-500',
-  conflict: 'bg-rose-500',
-  installer_todo: 'bg-rose-500',
-  not_applicable: 'bg-slate-400',
-  hidden: 'bg-slate-300',
+  complete: 'bg-emerald-100',
+  needs_more: 'bg-amber-100',
+  conflict: 'bg-rose-100',
+  installer_todo: 'bg-rose-100',
+  not_applicable: 'bg-slate-100',
+  hidden: 'bg-slate-100',
 }
 
 function formatStatusLabel(status: string): string {
@@ -56,20 +63,89 @@ function formatItemValue(value: unknown, displayValue?: string | null): string {
   return String(value)
 }
 
+function isItemMissingOrFlagged(item: FilledItem): boolean {
+  return (
+    item.status === 'needs_more' ||
+    item.status === 'conflict' ||
+    item.status === 'installer_todo'
+  )
+}
+
+function isItemPhotoRelated(item: FilledItem): boolean {
+  if (Array.isArray(item.value)) return true
+  const idLow = item.item_id.toLowerCase()
+  const titleLow = item.title.toLowerCase()
+  return (
+    idLow.includes('photo') ||
+    idLow.includes('penetration') ||
+    titleLow.includes('photo')
+  )
+}
+
+function canRequestFromHomeowner(point: PointCheck, item: FilledItem): boolean {
+  if (item.status === 'needs_more' || item.status === 'conflict') return true
+  // Allow requesting homeowner follow-up on skipped/retake-capped items,
+  // but never on installer-only safety points (`*_installer`).
+  if (item.status === 'installer_todo' && !point.point_id.endsWith('_installer')) {
+    return true
+  }
+  return false
+}
+
 export function ProjectChecklistTab({
   audit,
   focusedPointId,
   onClearFocus,
+  onUploadItemPhoto,
+  onRequestMore,
 }: ProjectChecklistTabProps) {
+  const isBulkUpload = audit.mode === 'bulk_upload'
   const [openPoints, setOpenPoints] = useState<Record<string, boolean>>({})
   const [highlightedPointId, setHighlightedPointId] = useState<string | null>(null)
+  const [actionPanelOpen, setActionPanelOpen] = useState(true)
+  const [uploadingItemIds, setUploadingItemIds] = useState<Record<string, boolean>>({})
+  const [uploadErrors, setUploadErrors] = useState<Record<string, string>>({})
+  const [requestingItemIds, setRequestingItemIds] = useState<Record<string, boolean>>({})
+  const [requestedItemIds, setRequestedItemIds] = useState<Record<string, boolean>>({})
   const listRef = useRef<HTMLDivElement | null>(null)
 
-  // Default all accordions to closed when switching projects
+  const orderedPoints = useMemo<PointCheck[]>(() => {
+    const { ordered_point_ids, points } = audit.checklist
+    const seen = new Set<string>()
+    const list: PointCheck[] = []
+    for (const id of ordered_point_ids) {
+      if (points[id]) {
+        seen.add(id)
+        list.push(points[id])
+      }
+    }
+    for (const [id, pt] of Object.entries(points)) {
+      if (!seen.has(id)) list.push(pt)
+    }
+    return list
+  }, [audit.checklist])
+
+  // When switching projects, auto-open points that need attention on bulk uploads so
+  // missing items and their photo upload buttons are immediately visible on site.
   useEffect(() => {
-    setOpenPoints({})
+    if (isBulkUpload) {
+      const initialOpen: Record<string, boolean> = {}
+      for (const pt of Object.values(audit.checklist.points)) {
+        const hasMissing = Object.values(pt.items).some(isItemMissingOrFlagged)
+        if (hasMissing || pt.verdict === 'needs_more' || pt.verdict === 'conflict') {
+          initialOpen[pt.point_id] = true
+        }
+      }
+      setOpenPoints(initialOpen)
+    } else {
+      setOpenPoints({})
+    }
     setHighlightedPointId(null)
-  }, [audit.audit_id])
+    setActionPanelOpen(true)
+    setUploadErrors({})
+    setRequestedItemIds({})
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audit.audit_id, isBulkUpload])
 
   // Open, highlight, and scroll to focused point when navigating from another tab
   useEffect(() => {
@@ -97,27 +173,263 @@ export function ProjectChecklistTab({
 
   const attachmentsByKey = useMemo(() => buildImageAttachmentIndex(audit), [audit])
 
-  const orderedPoints = useMemo<PointCheck[]>(() => {
-    const { ordered_point_ids, points } = audit.checklist
-    const seen = new Set<string>()
-    const list: PointCheck[] = []
-    for (const id of ordered_point_ids) {
-      if (points[id]) {
-        seen.add(id)
-        list.push(points[id])
+  // On-Site Action Points with direct photo upload are strictly for bulk uploads.
+  const bulkActionItems = useMemo(() => {
+    if (!isBulkUpload) return []
+    const entries: Array<{
+      point: PointCheck
+      item: FilledItem
+      hasExistingPhoto: boolean
+    }> = []
+    for (const point of orderedPoints) {
+      for (const item of Object.values(point.items)) {
+        if (!isItemMissingOrFlagged(item)) continue
+        const hasExistingPhoto =
+          (Array.isArray(item.value) && item.value.length > 0) ||
+          item.evidence.some((ev) => ev.type === 'photo' && Boolean(ev.file))
+        entries.push({ point, item, hasExistingPhoto })
       }
     }
-    for (const [id, pt] of Object.entries(points)) {
-      if (!seen.has(id)) list.push(pt)
+    return entries
+  }, [isBulkUpload, orderedPoints])
+
+  const handleJumpToPoint = (pointId: string) => {
+    setOpenPoints((prev) => ({ ...prev, [pointId]: true }))
+    setHighlightedPointId(pointId)
+    window.requestAnimationFrame(() => {
+      const target = listRef.current?.querySelector<HTMLElement>(
+        `[data-point-id="${CSS.escape(pointId)}"]`
+      )
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    window.setTimeout(() => {
+      setHighlightedPointId((curr) => (curr === pointId ? null : curr))
+    }, 2200)
+  }
+
+  const handleUploadPhoto = async (itemId: string, pointId: string, file: File | null) => {
+    if (!isBulkUpload || !file || !onUploadItemPhoto) return
+    setUploadingItemIds((prev) => ({ ...prev, [itemId]: true }))
+    setUploadErrors((prev) => {
+      const next = { ...prev }
+      delete next[itemId]
+      return next
+    })
+    setOpenPoints((prev) => ({ ...prev, [pointId]: true }))
+    try {
+      await onUploadItemPhoto(itemId, file)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not upload photo'
+      setUploadErrors((prev) => ({ ...prev, [itemId]: msg }))
+    } finally {
+      setUploadingItemIds((prev) => ({ ...prev, [itemId]: false }))
     }
-    return list
-  }, [audit.checklist])
+  }
+
+  const handleRequestViaChat = async (
+    point: PointCheck,
+    item: FilledItem,
+    hasExistingPhoto: boolean
+  ) => {
+    if (isBulkUpload || !onRequestMore) return
+    setRequestingItemIds((prev) => ({ ...prev, [item.item_id]: true }))
+    setUploadErrors((prev) => {
+      const next = { ...prev }
+      delete next[item.item_id]
+      return next
+    })
+    const isPhoto = isItemPhotoRelated(item)
+    const note = isPhoto
+      ? hasExistingPhoto
+        ? `Please resubmit a clearer photograph for "${item.title}".`
+        : `Please submit a clear photograph for "${item.title}".`
+      : `Please resubmit a clear photograph or missing information for "${item.title}".`
+    try {
+      await onRequestMore([point.point_id], note)
+      setRequestedItemIds((prev) => ({ ...prev, [item.item_id]: true }))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not send chat request'
+      setUploadErrors((prev) => ({ ...prev, [item.item_id]: msg }))
+    } finally {
+      setRequestingItemIds((prev) => ({ ...prev, [item.item_id]: false }))
+    }
+  }
+
+  const renderPhotoUploadButton = (
+    itemId: string,
+    pointId: string,
+    hasExistingPhoto: boolean,
+    compact = false
+  ) => {
+    if (!isBulkUpload || !onUploadItemPhoto) return null
+    const busy = Boolean(uploadingItemIds[itemId])
+    return (
+      <label
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border font-semibold transition-colors ${
+          compact ? 'px-2.5 py-1 text-[11px]' : 'px-2.5 py-1.5 text-xs'
+        } ${
+          busy
+            ? 'cursor-wait border-slate-200 bg-slate-100 text-slate-500'
+            : 'cursor-pointer border-slate-300 bg-white text-slate-800 shadow-2xs hover:border-slate-900 hover:bg-slate-900 hover:text-white'
+        }`}
+      >
+        <input
+          type="file"
+          accept="image/*"
+          capture="environment"
+          disabled={busy}
+          className="sr-only"
+          onChange={(e) => {
+            const file = e.target.files?.[0] ?? null
+            e.target.value = ''
+            void handleUploadPhoto(itemId, pointId, file)
+          }}
+        />
+        {busy ? (
+          <>
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>Analyzing…</span>
+          </>
+        ) : (
+          <>
+            <Upload className="h-3.5 w-3.5 shrink-0" />
+            <span>{hasExistingPhoto ? 'Replace photo' : 'Upload photo'}</span>
+          </>
+        )}
+      </label>
+    )
+  }
+
+  const renderRequestViaChatButton = (
+    point: PointCheck,
+    item: FilledItem,
+    hasExistingPhoto: boolean
+  ) => {
+    if (isBulkUpload || !onRequestMore) return null
+    const busy = Boolean(requestingItemIds[item.item_id])
+    const alreadyRequested = Boolean(requestedItemIds[item.item_id])
+    const isPhoto = isItemPhotoRelated(item)
+    const label = isPhoto
+      ? hasExistingPhoto
+        ? 'Ask to resubmit photo'
+        : 'Request photo in chat'
+      : 'Request via chat'
+
+    return (
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void handleRequestViaChat(point, item, hasExistingPhoto)}
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold shadow-2xs transition-colors ${
+          busy
+            ? 'cursor-wait border-slate-200 bg-slate-100 text-slate-500'
+            : alreadyRequested
+              ? 'cursor-pointer border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+              : 'cursor-pointer border-sky-200 bg-sky-50 text-sky-800 hover:border-sky-600 hover:bg-sky-600 hover:text-white'
+        }`}
+      >
+        {busy ? (
+          <>
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>Sending…</span>
+          </>
+        ) : alreadyRequested ? (
+          <>
+            <Check className="h-3.5 w-3.5 shrink-0" />
+            <span>Requested in chat</span>
+          </>
+        ) : (
+          <>
+            <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+            <span>{label}</span>
+          </>
+        )}
+      </button>
+    )
+  }
 
   const allOpen =
     orderedPoints.length > 0 && orderedPoints.every((p) => Boolean(openPoints[p.point_id]))
 
   return (
     <section className="space-y-3 pb-6">
+      {/* Immediate On-Site Action Points — Bulk Upload Only */}
+      {isBulkUpload && bulkActionItems.length > 0 && (
+        <div className="overflow-hidden rounded-xl border border-amber-200/90 bg-amber-50/40 shadow-2xs">
+          <button
+            type="button"
+            onClick={() => setActionPanelOpen((prev) => !prev)}
+            aria-expanded={actionPanelOpen}
+            className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-amber-50/80"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-800">
+                <AlertCircle className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    On-Site Action Points
+                  </h3>
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                    {bulkActionItems.length} missing
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Missing photos or details from the bulk upload. Upload individual correction photos below to resolve immediately.
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className={`h-4 w-4 shrink-0 text-slate-500 transition-transform ${
+                actionPanelOpen ? 'rotate-90' : ''
+              }`}
+            />
+          </button>
+
+          {actionPanelOpen && (
+            <div className="divide-y divide-amber-100 border-t border-amber-200/70 bg-white">
+              {bulkActionItems.map(({ point, item, hasExistingPhoto }) => (
+                <div
+                  key={`${point.point_id}:${item.item_id}`}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleJumpToPoint(point.point_id)}
+                    className="group min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                          ITEM_STATUS_DOT[item.status]
+                        }`}
+                      />
+                      <span className="text-xs font-semibold text-slate-900 group-hover:underline">
+                        {item.title}
+                      </span>
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        {point.title || point.point_id}
+                      </span>
+                    </div>
+                    {item.note && (
+                      <p className="mt-0.5 pl-3.5 text-[11px] text-amber-800">{item.note}</p>
+                    )}
+                    {uploadErrors[item.item_id] && (
+                      <p className="mt-0.5 pl-3.5 text-[11px] font-medium text-rose-700">
+                        {uploadErrors[item.item_id]}
+                      </p>
+                    )}
+                  </button>
+
+                  {renderPhotoUploadButton(item.item_id, point.point_id, hasExistingPhoto, true)}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {orderedPoints.length > 0 && (
         <div className="flex items-center justify-end">
           <button
@@ -148,6 +460,9 @@ export function ProjectChecklistTab({
             const isPointOpen = Boolean(openPoints[point.point_id])
             const isHighlighted = highlightedPointId === point.point_id
             const hasRequiresVisit = items.some((it) => it.status === 'installer_todo')
+            const missingItemsCount = items.filter((it) =>
+              isBulkUpload ? isItemMissingOrFlagged(it) : canRequestFromHomeowner(point, it)
+            ).length
 
             const matchedChecks = new Map<string, PhotoCheck>(
               point.photo_checks.map((pc) => [pc.file, pc])
@@ -226,11 +541,28 @@ export function ProjectChecklistTab({
                       {point.title || point.point_id}
                     </span>
                   </div>
-                  <ChevronRight
-                    className={`h-4 w-4 text-slate-400 transition-transform ${
-                      isPointOpen ? 'rotate-90' : ''
-                    }`}
-                  />
+                  <div className="flex items-center gap-2">
+                    {missingItemsCount > 0 && (
+                      <span
+                        className={`text-xs font-semibold tabular-nums ${
+                          hasRequiresVisit || point.verdict === 'conflict'
+                            ? 'text-rose-800'
+                            : point.verdict === 'skipped'
+                              ? 'text-slate-600'
+                              : point.verdict === 'complete'
+                                ? 'text-emerald-800'
+                                : 'text-amber-800'
+                        }`}
+                      >
+                        {missingItemsCount}
+                      </span>
+                    )}
+                    <ChevronRight
+                      className={`h-4 w-4 text-slate-400 transition-transform ${
+                        isPointOpen ? 'rotate-90' : ''
+                      }`}
+                    />
+                  </div>
                 </button>
 
                 {isPointOpen && (
@@ -258,6 +590,8 @@ export function ProjectChecklistTab({
                           valueFiles.length > 0 &&
                           Array.isArray(item.value) &&
                           valueFiles.length === item.value.length
+
+                        const needsCorrection = isItemMissingOrFlagged(item)
 
                         const visibleEvidence = item.evidence.filter(
                           (ev) => Boolean(ev.quote) || ev.type !== 'photo'
@@ -288,25 +622,42 @@ export function ProjectChecklistTab({
 
                         return (
                           <div key={item.item_id} className="space-y-2 px-4 py-3">
-                            <div className="flex items-center gap-2">
-                              {item.status === 'not_applicable' ? (
-                                <MinusCircle
-                                  className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                                  aria-label={formatStatusLabel(item.status)}
-                                />
-                              ) : (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
                                 <span
                                   className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${
-                                    ITEM_STATUS_DOT[item.status]
+                                    !hasRequiresVisit && point.verdict === 'skipped'
+                                      ? 'bg-slate-100'
+                                      : ITEM_STATUS_DOT[item.status]
                                   }`}
                                   title={formatStatusLabel(item.status)}
                                   aria-label={formatStatusLabel(item.status)}
                                 />
-                              )}
-                              <span className="text-sm font-semibold text-slate-900">
-                                {item.title}
-                              </span>
+                                <span className="text-sm font-semibold text-slate-900">
+                                  {item.title}
+                                </span>
+                              </div>
+
+                              {isBulkUpload
+                                ? needsCorrection &&
+                                  renderPhotoUploadButton(
+                                    item.item_id,
+                                    point.point_id,
+                                    photoFiles.length > 0
+                                  )
+                                : canRequestFromHomeowner(point, item) &&
+                                  renderRequestViaChatButton(
+                                    point,
+                                    item,
+                                    photoFiles.length > 0
+                                  )}
                             </div>
+
+                            {uploadErrors[item.item_id] && (
+                              <p className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700">
+                                {uploadErrors[item.item_id]}
+                              </p>
+                            )}
 
                             {!isPhotoOnlyValue && (
                               <p className="text-sm text-slate-700">

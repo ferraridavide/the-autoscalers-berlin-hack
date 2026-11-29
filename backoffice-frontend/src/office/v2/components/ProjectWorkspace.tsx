@@ -39,6 +39,7 @@ export interface ProjectWorkspaceProps {
   onToggleAgentPause: (paused: boolean) => Promise<void>
   onUpdateNote: (note: string) => Promise<void>
   onPatchItem: (itemId: string, req: PatchItemRequest) => Promise<void>
+  onUploadItemPhoto?: (itemId: string, file: File) => Promise<void>
   onSendMessage: (text: string) => Promise<void>
   onNudgeHomeowner: (customText?: string) => Promise<void>
 }
@@ -61,6 +62,7 @@ export function ProjectWorkspace({
   onToggleAgentPause,
   onUpdateNote: _onUpdateNote,
   onPatchItem: _onPatchItem,
+  onUploadItemPhoto,
   onSendMessage,
   onNudgeHomeowner,
 }: ProjectWorkspaceProps) {
@@ -246,7 +248,7 @@ export function ProjectWorkspace({
       badge: tabCounts.totalFlags,
       badgeClass:
         tabCounts.highFlags > 0
-          ? 'bg-rose-100 text-rose-700 ring-1 ring-inset ring-rose-200'
+          ? 'bg-rose-100 text-rose-700'
           : tabCounts.totalFlags > 0
             ? 'bg-amber-100 text-amber-800'
             : 'bg-slate-100 text-slate-600',
@@ -357,6 +359,8 @@ export function ProjectWorkspace({
             audit={audit}
             focusedPointId={focusedPointId}
             onClearFocus={handleClearFocus}
+            onUploadItemPhoto={audit.mode === 'bulk_upload' ? onUploadItemPhoto : undefined}
+            onRequestMore={onRequestMore}
           />
         )}
 

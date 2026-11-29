@@ -3,18 +3,16 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
-  Crosshair,
   Filter,
   ImageOff,
   Layers,
   MessageSquare,
   RotateCcw,
   Scan,
-  Sparkles,
+  ShieldAlert,
 } from 'lucide-react'
 import type { AuditDetail } from '../../../../api/contracts'
 import type { ProjectNavigationIntent } from '../../types'
-import { CardAnnotationOverlay } from './gallery/AnnotationOverlay'
 import { PhotoLightbox } from './gallery/PhotoLightbox'
 import {
   aggregateAuditPhotos,
@@ -35,9 +33,9 @@ export interface ProjectPhotoGalleryTabProps {
 
 const FILTER_OPTIONS: Array<{ key: GalleryFilterKey; label: string }> = [
   { key: 'all', label: 'All' },
-  { key: 'needs_retake', label: 'Needs Retake / Issues' },
-  { key: 'verified_clear', label: 'Verified Clear' },
-  { key: 'off_target', label: 'Off-Target' },
+  { key: 'verified_clear', label: 'Normal' },
+  { key: 'needs_retake', label: 'Issues' },
+  { key: 'warnings', label: 'Warnings' },
 ]
 
 export function ProjectPhotoGalleryTab({
@@ -51,7 +49,6 @@ export function ProjectPhotoGalleryTab({
 
   const [activeFilter, setActiveFilter] = useState<GalleryFilterKey>('all')
   const [selectedPointId, setSelectedPointId] = useState<string>('all')
-  const [showCardAnnotations, setShowCardAnnotations] = useState(true)
   const [brokenCardUrls, setBrokenCardUrls] = useState<Record<string, boolean>>({})
 
   // Lightbox state stores the selected photo ID so list updates keep focus stable
@@ -62,6 +59,7 @@ export function ProjectPhotoGalleryTab({
   const stats = useMemo(() => {
     let verifiedClear = 0
     let needsRetake = 0
+    let warnings = 0
     let offTarget = 0
     let annotatedRetakes = 0
     let totalObservations = 0
@@ -69,6 +67,7 @@ export function ProjectPhotoGalleryTab({
     for (const p of allPhotos) {
       if (p.isVerifiedClear) verifiedClear += 1
       if (p.needsRetakeOrIssues) needsRetake += 1
+      if (p.linkedFlags.some((f) => f.level === 'high')) warnings += 1
       if (p.isOffTarget) offTarget += 1
       if (p.isAnnotatedRetake) annotatedRetakes += 1
       totalObservations += p.observations.length
@@ -78,6 +77,7 @@ export function ProjectPhotoGalleryTab({
       total: allPhotos.length,
       verifiedClear,
       needsRetake,
+      warnings,
       offTarget,
       annotatedRetakes,
       totalObservations,
@@ -118,6 +118,8 @@ export function ProjectPhotoGalleryTab({
       switch (activeFilter) {
         case 'needs_retake':
           return photo.needsRetakeOrIssues
+        case 'warnings':
+          return photo.linkedFlags.some((f) => f.level === 'high')
         case 'verified_clear':
           return photo.isVerifiedClear
         case 'off_target':
@@ -180,6 +182,8 @@ export function ProjectPhotoGalleryTab({
         return stats.total
       case 'needs_retake':
         return stats.needsRetake
+      case 'warnings':
+        return stats.warnings
       case 'verified_clear':
         return stats.verifiedClear
       case 'off_target':
@@ -191,44 +195,49 @@ export function ProjectPhotoGalleryTab({
 
   return (
     <div className="space-y-4">
-      {/* 1. Expanded Gallery Filter & View Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-4 py-3.5 shadow-2xs">
+      {/* 1. Compact Gallery Filter & View Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200/90 bg-white px-3 py-2 shadow-2xs">
         {/* Filter Pills */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {FILTER_OPTIONS.map((opt) => {
             const count = filterCountFor(opt.key)
             const active = activeFilter === opt.key
-            const isWarnHighlight = opt.key === 'needs_retake' && count > 0 && !active
+            const isIssueHighlight = opt.key === 'needs_retake' && count > 0 && !active
+            const isWarnHighlight = opt.key === 'warnings' && count > 0 && !active
             const isVerifiedHighlight = opt.key === 'verified_clear' && count > 0 && !active
             return (
               <button
                 key={opt.key}
                 type="button"
                 onClick={() => setActiveFilter(opt.key)}
-                className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-[13px] font-semibold transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                   active
                     ? 'bg-slate-900 text-white shadow-xs'
                     : isWarnHighlight
-                      ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200 hover:bg-amber-100/80'
-                      : isVerifiedHighlight
-                        ? 'bg-emerald-50/70 text-emerald-800 ring-1 ring-inset ring-emerald-200/80 hover:bg-emerald-100/70'
-                        : 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                      ? 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200 hover:bg-rose-100/80'
+                      : isIssueHighlight
+                        ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200 hover:bg-amber-100/80'
+                        : isVerifiedHighlight
+                          ? 'bg-emerald-50/70 text-emerald-800 ring-1 ring-inset ring-emerald-200/80 hover:bg-emerald-100/70'
+                          : 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
                 }`}
               >
-                {opt.key === 'all' && <Camera className="h-3.5 w-3.5 opacity-80" />}
-                {opt.key === 'needs_retake' && <AlertTriangle className="h-3.5 w-3.5 opacity-85" />}
-                {opt.key === 'verified_clear' && <CheckCircle2 className="h-3.5 w-3.5 opacity-85" />}
-                {opt.key === 'off_target' && <Crosshair className="h-3.5 w-3.5 opacity-80" />}
+                {opt.key === 'all' && <Camera className="h-3 w-3 opacity-80" />}
+                {opt.key === 'verified_clear' && <CheckCircle2 className="h-3 w-3 opacity-85" />}
+                {opt.key === 'needs_retake' && <AlertTriangle className="h-3 w-3 opacity-85" />}
+                {opt.key === 'warnings' && <ShieldAlert className="h-3 w-3 opacity-85" />}
                 <span>{opt.label}</span>
                 <span
-                  className={`rounded-full px-2 py-0.5 font-mono text-xs font-semibold tabular-nums ${
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
                     active
                       ? 'bg-white/20 text-white'
                       : isWarnHighlight
-                        ? 'bg-amber-200/75 text-amber-900'
-                        : isVerifiedHighlight
-                          ? 'bg-emerald-200/70 text-emerald-900'
-                          : 'bg-white text-slate-700'
+                        ? 'bg-rose-200/75 text-rose-900'
+                        : isIssueHighlight
+                          ? 'bg-amber-200/75 text-amber-900'
+                          : isVerifiedHighlight
+                            ? 'bg-emerald-200/70 text-emerald-900'
+                            : 'bg-white text-slate-700'
                   }`}
                 >
                   {count}
@@ -238,15 +247,15 @@ export function ProjectPhotoGalleryTab({
           })}
         </div>
 
-        {/* Right Controls: Checklist Point Select + Card Annotations Toggle */}
-        <div className="flex flex-wrap items-center gap-2.5">
+        {/* Right Controls: Checklist Point Select */}
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex items-center">
-            <Filter className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" />
+            <Filter className="pointer-events-none absolute left-2.5 h-3 w-3 text-slate-400" />
             <select
               aria-label="Filter by Checklist Point"
               value={selectedPointId}
               onChange={(e) => setSelectedPointId(e.target.value)}
-              className="rounded-xl border border-slate-200 bg-slate-50 py-2 pr-8 pl-9 text-xs font-medium text-slate-700 focus:border-slate-900 focus:bg-white focus:outline-none"
+              className="rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-7 pl-7.5 text-xs font-medium text-slate-700 focus:border-slate-900 focus:bg-white focus:outline-none"
             >
               <option value="all">All Checklist Points ({allPhotos.length})</option>
               {pointOptions.map((pt) => (
@@ -256,28 +265,6 @@ export function ProjectPhotoGalleryTab({
               ))}
             </select>
           </div>
-
-          <label className="inline-flex cursor-pointer items-center gap-2.5 select-none">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={showCardAnnotations}
-              aria-label="Annotations"
-              onClick={() => setShowCardAnnotations((prev) => !prev)}
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-slate-900/25 cursor-pointer ${
-                showCardAnnotations ? 'bg-slate-900' : 'bg-slate-300'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-                  showCardAnnotations ? 'translate-x-4.5' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
-            <span className="text-xs font-medium text-slate-700">
-              Annotations
-            </span>
-          </label>
         </div>
       </div>
 
@@ -371,19 +358,11 @@ export function ProjectPhotoGalleryTab({
                     />
                   )}
 
-                  {/* Subtle dark vignette for legibility when HUD is enabled */}
-                  {showCardAnnotations && !imgBroken && (
-                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-slate-950/45 via-transparent to-slate-950/70" />
-                  )}
-
-                  {/* Minimal Card Annotations HUD */}
-                  {showCardAnnotations && <CardAnnotationOverlay photo={photo} />}
-
                   {/* Hover Inspect Pill */}
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-950/0 transition-colors group-hover:bg-slate-950/15">
                     <span className="inline-flex translate-y-1 items-center gap-1.5 rounded-full border border-white/25 bg-slate-950/85 px-3 py-1.5 text-[11px] font-semibold text-white opacity-0 shadow-lg backdrop-blur-md transition-all group-hover:translate-y-0 group-hover:opacity-100">
                       <Scan className="h-3.5 w-3.5 text-white" />
-                      <span>Inspect HUD</span>
+                      <span>Inspect</span>
                     </span>
                   </div>
                 </div>
@@ -395,11 +374,6 @@ export function ProjectPhotoGalleryTab({
                       <h4 className="truncate text-sm font-semibold text-slate-900">
                         {photo.pointTitle}
                       </h4>
-                      <span
-                        className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleMeta.badgeClass}`}
-                      >
-                        {roleMeta.shortLabel}
-                      </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500">
@@ -415,44 +389,50 @@ export function ProjectPhotoGalleryTab({
                     </div>
                   </div>
 
-                  {/* Mini Telemetry & Counts Row */}
-                  <div className="flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px]">
-                    <div className="flex items-center gap-2.5 text-slate-600">
-                      {pc ? (
-                        <>
-                          <span
-                            className="inline-flex items-center gap-1 font-mono tabular-nums"
-                            title="Sharpness (Laplacian variance)"
-                          >
-                            <Crosshair className="h-3 w-3 text-slate-400" />
-                            {Math.round(pc.quality.blur)}
+                  {/* Pills Row */}
+                  <div
+                    className="flex flex-nowrap items-center gap-1.5 overflow-hidden whitespace-nowrap text-[11px]"
+                    style={{
+                      maskImage: 'linear-gradient(to right, black calc(100% - 18px), transparent 100%)',
+                      WebkitMaskImage: 'linear-gradient(to right, black calc(100% - 18px), transparent 100%)',
+                    }}
+                  >
+                    {photo.linkedFlags.some((f) => f.level === 'high') && (
+                      <span
+                        title={photo.linkedFlags.find((f) => f.level === 'high')?.text}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700"
+                      >
+                        <ShieldAlert className="h-2.5 w-2.5" />
+                        Warning
+                      </span>
+                    )}
+                    {photo.needsRetakeOrIssues && (
+                      <span
+                        title={pc?.what_is_wrong ?? undefined}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700"
+                      >
+                        <AlertTriangle className="h-2.5 w-2.5" />
+                        Issue
+                      </span>
+                    )}
+                    {photo.observations.length > 0 && (
+                      <>
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-700">
+                          <span className="text-slate-500">
+                            {photo.observations[0].keyLabel}:
                           </span>
-                          <span
-                            className="inline-flex items-center gap-1 font-mono tabular-nums"
-                            title="Mean luminance (0–255)"
-                          >
-                            Lum {Math.round(pc.quality.brightness)}
+                          <span className="font-semibold text-slate-700">
+                            {photo.observations[0].valueLabel}
                           </span>
-                        </>
-                      ) : (
-                        <span className="text-slate-400">Attachment</span>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      {photo.observations.length > 0 && (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-slate-700">
-                          <Sparkles className="h-2.5 w-2.5 text-slate-500" />
-                          {photo.observations.length}
                         </span>
-                      )}
-                      {photo.needsRetakeOrIssues && (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
-                          <AlertTriangle className="h-2.5 w-2.5" />
-                          Action
-                        </span>
-                      )}
-                    </div>
+                        {photo.observations.length > 1 && (
+                          <span className="inline-flex shrink-0 items-center rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-slate-700">
+                            +{photo.observations.length - 1}
+                          </span>
+                        )}
+                      </>
+                    )}
+                    {!pc && <span className="shrink-0 text-slate-400">Attachment</span>}
                   </div>
                 </div>
               </article>

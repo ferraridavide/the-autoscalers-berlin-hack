@@ -16,6 +16,7 @@ export type GalleryFilterKey =
   | 'verified_clear'
   | 'off_target'
   | 'annotated_retake'
+  | 'warnings'
 
 export interface FormattedObservation {
   id: string
@@ -397,8 +398,9 @@ export function aggregateAuditPhotos(audit: AuditDetail): GalleryPhoto[] {
   }> = []
 
   for (const msg of audit.messages) {
-    // Only include photos submitted by the homeowner; skip reference examples / retake guides we sent.
-    if (msg.sender.role !== 'homeowner') continue
+    // Include site photos submitted by the homeowner or uploaded by the installer (bulk upload / corrections);
+    // skip agent messages and reference examples / retake guides.
+    if (msg.sender.role !== 'homeowner' && msg.sender.role !== 'installer') continue
     for (const att of msg.attachments) {
       if (att.kind !== 'image') continue
       if (att.role === 'reference_example' || att.role === 'annotated_retake') continue

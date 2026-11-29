@@ -1,10 +1,6 @@
-import { AlertTriangle, Aperture, CheckCircle2, Maximize2, Sun } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Maximize2 } from 'lucide-react'
 import type { PhotoCheck } from '../../../../../api/contracts'
-import {
-  computeBlurRating,
-  computeBrightnessRating,
-  formatIssueLabel,
-} from './photoAggregation'
+import { formatIssueLabel } from './photoAggregation'
 
 interface QualityMetersProps {
   photoCheck: PhotoCheck
@@ -17,22 +13,8 @@ const TONE_TEXT = {
   rose: 'text-rose-700',
 } as const
 
-const TONE_BAR = {
-  emerald: 'bg-emerald-500',
-  amber: 'bg-amber-500',
-  rose: 'bg-rose-500',
-} as const
-
-const TONE_BADGE = {
-  emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  amber: 'bg-amber-50 text-amber-700 border-amber-200',
-  rose: 'bg-rose-50 text-rose-700 border-rose-200',
-} as const
-
 export function QualityMeters({ photoCheck, retakeReasons = [] }: QualityMetersProps) {
   const { quality } = photoCheck
-  const blurRating = computeBlurRating(quality.blur)
-  const brightnessRating = computeBrightnessRating(quality.brightness)
 
   const width = quality.width ?? null
   const height = quality.height ?? null
@@ -51,82 +33,6 @@ export function QualityMeters({ photoCheck, retakeReasons = [] }: QualityMetersP
 
   return (
     <div className="space-y-3.5">
-      {/* Sharpness / Blur Meter */}
-      <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
-            <Aperture className="h-3.5 w-3.5 text-slate-500" />
-            <span>Sharpness / Focus</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-xs font-semibold tabular-nums text-slate-900">
-              {quality.blur.toFixed(1)}
-            </span>
-            <span
-              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${TONE_BADGE[blurRating.tone]}`}
-            >
-              {blurRating.label}
-            </span>
-          </div>
-        </div>
-
-        {/* Track with threshold marker at 55 / 350 (~15.7%) */}
-        <div className="relative h-2 w-full overflow-hidden rounded-full bg-slate-200/90">
-          <div
-            className={`h-full rounded-full transition-all duration-300 ${TONE_BAR[blurRating.tone]}`}
-            style={{ width: `${blurRating.percent}%` }}
-          />
-          <div
-            className="absolute top-0 bottom-0 w-0.5 bg-slate-700/60"
-            style={{ left: '15.7%' }}
-            title="Minimum sharpness threshold (55.0)"
-          />
-        </div>
-        <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-          <span>{blurRating.detail}</span>
-          <span className="tabular-nums">Min: 55</span>
-        </div>
-      </div>
-
-      {/* Brightness / Exposure Meter */}
-      <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
-            <Sun className="h-3.5 w-3.5 text-slate-500" />
-            <span>Brightness / Exposure</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-xs font-semibold tabular-nums text-slate-900">
-              {Math.round(quality.brightness)}/255
-            </span>
-            <span
-              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${TONE_BADGE[brightnessRating.tone]}`}
-            >
-              {brightnessRating.label}
-            </span>
-          </div>
-        </div>
-
-        {/* Luminance spectrum bar with highlighted optimal window (55..232 -> 21.5%..91%) */}
-        <div className="relative h-2 w-full rounded-full bg-gradient-to-r from-slate-800 via-slate-300 to-amber-100">
-          {/* Optimal exposure zone overlay */}
-          <div
-            className="absolute top-0 bottom-0 rounded-full border border-emerald-500/40 bg-emerald-400/20"
-            style={{ left: '21.5%', width: '69.5%' }}
-            title="Optimal luminance window (55–232)"
-          />
-          {/* Live luminance marker needle */}
-          <div
-            className={`absolute top-1/2 h-3.5 w-2 -translate-x-1/2 -translate-y-1/2 rounded-sm border border-white shadow-sm ${TONE_BAR[brightnessRating.tone]}`}
-            style={{ left: `${brightnessRating.percent}%` }}
-          />
-        </div>
-        <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-          <span>{brightnessRating.detail}</span>
-          <span className="tabular-nums">Target: 55–232</span>
-        </div>
-      </div>
-
       {/* Resolution & Dimensions */}
       <div className="flex items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5">
         <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
