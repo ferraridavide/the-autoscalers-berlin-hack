@@ -148,7 +148,6 @@ export function PhotoLightbox({
 
   const pc = photo.photoCheck
   const roleMeta = formatPhotoRoleMeta(photo.role)
-  const imageBroken = !photo.fullUrl || Boolean(failedUrls[photo.fullUrl])
   const targetPointId = photo.pointId ?? fallbackPointId
 
   const width = pc?.quality.width ?? photo.width ?? null

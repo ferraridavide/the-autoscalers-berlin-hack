@@ -279,12 +279,9 @@ export function ProjectMap({
   hoveredAuditId,
   selectedAuditId,
   focusRequest,
-  filterByMapBounds,
-  visibleInBoundsCount,
   onHoverAudit,
   onSelectPin,
   onSelectProject,
-  onToggleFilterByMapBounds,
   onBoundsChange,
 }: ProjectMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -308,10 +305,6 @@ export function ProjectMap({
     bbox: [12.9, 52.3, 13.8, 52.7],
     zoom: DEFAULT_ZOOM,
   })
-  const [clusterSummary, setClusterSummary] = useState<{
-    clusters: number
-    pins: number
-  }>({ clusters: 0, pins: 0 })
 
   // Stable callback refs to avoid rebuilding map listeners
   const onBoundsChangeRef = useRef(onBoundsChange)
@@ -533,15 +526,12 @@ export function ProjectMap({
     const features = clusterIndex.getClusters(paddedBbox, viewportState.zoom)
     const currentHoverId = hoveredAuditIdRef.current
     const currentSelectedId = selectedAuditIdRef.current
-    let clusterCount = 0
-    let pinCount = 0
 
     for (const feature of features) {
       const [lng, lat] = feature.geometry.coordinates
       const props = feature.properties
 
       if ('cluster' in props) {
-        clusterCount += 1
         const clusterId = props.cluster_id
         const leafAuditIds = new Set<string>()
         try {
@@ -587,7 +577,6 @@ export function ProjectMap({
           isHighlighted: containsHovered,
         })
       } else {
-        pinCount += 1
         const mapped = projectById.get(props.auditId)
         if (!mapped) continue
         const { audit } = mapped
@@ -626,8 +615,6 @@ export function ProjectMap({
         })
       }
     }
-
-    setClusterSummary({ clusters: clusterCount, pins: pinCount })
   }, [clusterIndex, viewportState, projectById])
 
   // Update hovered/selected marker visuals in-place (no DOM teardown, preserves clicks & pulse animations)

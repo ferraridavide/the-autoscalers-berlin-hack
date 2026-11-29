@@ -17,7 +17,6 @@ import {
   formatDateShort,
   formatRelativeTime,
   getStatusMeta,
-  isAuditClosed,
 } from '../../utils/formatters'
 import { resolveAuditCoordinates } from '../../utils/geocoding'
 
@@ -77,7 +76,6 @@ export function ProjectHeader({
   const statusMeta = getStatusMeta(audit.status)
 
   const isApproved = audit.status === 'approved'
-  const isClosed = isAuditClosed(audit.status)
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     if (busyAction) return

@@ -29,8 +29,6 @@ import {
   isAuditClosed,
 } from '../utils/formatters'
 
-type SidebarFilterKey = 'all' | AuditStatus
-
 const SIDEBAR_STATUS_ORDER: Array<{ key: AuditStatus; label: string; dotClass: string }> = [
   { key: 'in_progress', label: 'In progress', dotClass: 'bg-sky-500' },
   { key: 'submitted', label: 'Awaits approval', dotClass: 'bg-teal-500' },

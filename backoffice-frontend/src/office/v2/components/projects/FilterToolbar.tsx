@@ -1,5 +1,5 @@
 import { RotateCcw, X } from 'lucide-react'
-import type { AuditSummary } from '../../../api/contracts'
+import type { AuditSummary } from '../../../../api/contracts'
 import type { ProjectFilters } from '../../types'
 
 export interface FilterToolbarProps {
