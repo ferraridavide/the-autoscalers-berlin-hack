@@ -41,6 +41,7 @@ export class LiveMessagingClient implements MessagingClient {
   private reconnectAttempt = 0
   private shouldReconnect = false
   private lastConn: { phone: string; token: string } | null = null
+  private sessionToken: string | null = null
 
   constructor(apiBase = '') {
     this.apiBase = apiBase.replace(/\/$/, '')
@@ -58,17 +59,21 @@ export class LiveMessagingClient implements MessagingClient {
   async register(phoneNumber: string, displayName?: string): Promise<RegisterMessagingResponse> {
     const res = await fetch(`${this.apiBase}/api/v1/messaging/register`, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phone_number: phoneNumber, display_name: displayName ?? null }),
     })
     if (!res.ok) throw new Error(`Register failed (${res.status}): ${await res.text()}`)
-    return (await res.json()) as RegisterMessagingResponse
+    const data = (await res.json()) as RegisterMessagingResponse
+    this.sessionToken = data.session_token
+    return data
   }
 
   connect(phoneNumber: string, sessionToken: string): void {
     this.disconnect()
     this.shouldReconnect = true
     this.reconnectAttempt = 0
+    this.sessionToken = sessionToken
     this.lastConn = { phone: phoneNumber, token: sessionToken }
     this.openSocket(phoneNumber, sessionToken)
   }
@@ -150,6 +155,10 @@ export class LiveMessagingClient implements MessagingClient {
     this.emitStatus('disconnected')
   }
 
+  private authHeaders(): Record<string, string> {
+    return this.sessionToken ? { 'X-Homeowner-Token': this.sessionToken } : {}
+  }
+
   async getMessages(
     threadId: string,
     opts?: { before?: string; limit?: number }
@@ -159,7 +168,11 @@ export class LiveMessagingClient implements MessagingClient {
     if (opts?.limit) params.set('limit', String(opts.limit))
     const qs = params.toString()
     const res = await fetch(
-      `${this.apiBase}/api/v1/messaging/threads/${encodeURIComponent(threadId)}/messages${qs ? `?${qs}` : ''}`
+      `${this.apiBase}/api/v1/messaging/threads/${encodeURIComponent(threadId)}/messages${qs ? `?${qs}` : ''}`,
+      {
+        credentials: 'same-origin',
+        headers: this.authHeaders(),
+      }
     )
     if (!res.ok) throw new Error(`Fetch messages failed (${res.status})`)
     return (await res.json()) as MessageListResponse
@@ -171,6 +184,8 @@ export class LiveMessagingClient implements MessagingClient {
     if (threadId) form.append('thread_id', threadId)
     const res = await fetch(`${this.apiBase}/api/v1/media/upload`, {
       method: 'POST',
+      credentials: 'same-origin',
+      headers: this.authHeaders(),
       body: form,
     })
     if (!res.ok) throw new Error(`Upload failed (${res.status}): ${await res.text()}`)

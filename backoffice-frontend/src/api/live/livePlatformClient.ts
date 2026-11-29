@@ -13,6 +13,7 @@ import type {
   AuditSessionState,
   ChatMessage,
   CreateAuditRequest,
+  CreateServiceApiKeyResponse,
   DecisionRequest,
   MediaUploadResponse,
   NudgeRequest,
@@ -24,6 +25,7 @@ import type {
   RequestMoreRequest,
   SenderRole,
   SendInstallerMessageRequest,
+  ServiceApiKeyListResponse,
   UpdateAuditRequest,
 } from '../contracts'
 
@@ -96,6 +98,7 @@ export class LivePlatformClient implements PlatformClient {
 
     const res = await fetch(`${this.apiBase}/api/v1/media/upload`, {
       method: 'POST',
+      credentials: 'same-origin',
       headers,
       body: form,
     })
@@ -118,6 +121,35 @@ export class LivePlatformClient implements PlatformClient {
 
   async exportAudit(auditId: string): Promise<AuditExportPayload> {
     return this.request<AuditExportPayload>(`/api/v1/audits/${encodeURIComponent(auditId)}/export`)
+  }
+
+  async listExportApiKeys(): Promise<ServiceApiKeyListResponse> {
+    return this.request<ServiceApiKeyListResponse>('/api/v1/export-api/keys')
+  }
+
+  async createExportApiKey(serviceName: string): Promise<CreateServiceApiKeyResponse> {
+    return this.request<CreateServiceApiKeyResponse>('/api/v1/export-api/keys', {
+      method: 'POST',
+      body: JSON.stringify({ service_name: serviceName }),
+    })
+  }
+
+  async rotateExportApiKey(keyId: string): Promise<CreateServiceApiKeyResponse> {
+    return this.request<CreateServiceApiKeyResponse>(
+      `/api/v1/export-api/keys/${encodeURIComponent(keyId)}/rotate`,
+      {
+        method: 'POST',
+      }
+    )
+  }
+
+  async revokeExportApiKey(keyId: string): Promise<{ ok: true; key_id: string }> {
+    return this.request<{ ok: true; key_id: string }>(
+      `/api/v1/export-api/keys/${encodeURIComponent(keyId)}`,
+      {
+        method: 'DELETE',
+      }
+    )
   }
 
   async getAuditState(auditId: string): Promise<AuditSessionState> {

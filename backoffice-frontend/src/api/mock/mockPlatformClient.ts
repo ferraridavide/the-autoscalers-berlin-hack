@@ -13,6 +13,7 @@ import type {
   ChatAttachment,
   ChatMessage,
   CreateAuditRequest,
+  CreateServiceApiKeyResponse,
   DecisionRequest,
   MediaUploadResponse,
   NudgeRequest,
@@ -24,6 +25,8 @@ import type {
   RequestMoreRequest,
   SenderRole,
   SendInstallerMessageRequest,
+  ServiceApiKeyInfo,
+  ServiceApiKeyListResponse,
   UpdateAuditRequest,
   UploadItemPhotoRequest,
 } from '../contracts'
@@ -228,9 +231,66 @@ export class MockPlatformClient implements PlatformClient {
     return structuredClone(audit)
   }
 
+  private mockServiceKeys = new Map<string, ServiceApiKeyInfo>()
+
   async exportAudit(auditId: string): Promise<AuditExportPayload> {
     const audit = await this.getAudit(auditId)
     return buildCompleteAuditExport(audit)
+  }
+
+  async listExportApiKeys(): Promise<ServiceApiKeyListResponse> {
+    return {
+      keys: Array.from(this.mockServiceKeys.values()).filter((k) => !k.revoked_at),
+      endpoint_template: '/api/v1/public/audits/{audit_id}/export',
+      header_name: 'X-API-Key',
+    }
+  }
+
+  async createExportApiKey(serviceName: string): Promise<CreateServiceApiKeyResponse> {
+    const clean = serviceName.trim()
+    if (!clean) throw new Error('Service name is required')
+    const keyId = `skey_mock_${Math.random().toString(36).slice(2, 10)}`
+    const rawKey = `rsc_svc_mock_${Math.random().toString(36).slice(2, 14)}${Date.now().toString(36)}`
+    const info: ServiceApiKeyInfo = {
+      key_id: keyId,
+      service_name: clean,
+      key_prefix: rawKey.slice(0, 16),
+      created_at: new Date().toISOString(),
+      last_used_at: null,
+      access_count: 0,
+      revoked_at: null,
+    }
+    this.mockServiceKeys.set(keyId, info)
+    return {
+      key: info,
+      api_key: rawKey,
+      header_name: 'X-API-Key',
+      endpoint_template: '/api/v1/public/audits/{audit_id}/export',
+    }
+  }
+
+  async rotateExportApiKey(keyId: string): Promise<CreateServiceApiKeyResponse> {
+    const existing = this.mockServiceKeys.get(keyId)
+    if (!existing) throw new Error(`Service API key not found: ${keyId}`)
+    const rawKey = `rsc_svc_mock_${Math.random().toString(36).slice(2, 14)}${Date.now().toString(36)}`
+    const updated: ServiceApiKeyInfo = {
+      ...existing,
+      key_prefix: rawKey.slice(0, 16),
+      last_used_at: null,
+      access_count: 0,
+    }
+    this.mockServiceKeys.set(keyId, updated)
+    return {
+      key: updated,
+      api_key: rawKey,
+      header_name: 'X-API-Key',
+      endpoint_template: '/api/v1/public/audits/{audit_id}/export',
+    }
+  }
+
+  async revokeExportApiKey(keyId: string): Promise<{ ok: true; key_id: string }> {
+    this.mockServiceKeys.delete(keyId)
+    return { ok: true, key_id: keyId }
   }
 
   async getAuditState(auditId: string): Promise<AuditSessionState> {

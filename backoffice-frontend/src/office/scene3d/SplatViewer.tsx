@@ -4,14 +4,12 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark'
 import {
   AlertTriangle,
-  Crosshair,
   Eye,
   EyeOff,
   Maximize2,
   Minimize2,
   RotateCcw,
   Ruler,
-  Sparkles,
   Trash2,
 } from 'lucide-react'
 import type {
@@ -142,13 +140,6 @@ const SEVERITY_STYLES: Record<
     pill: 'bg-slate-950/90 text-sky-100 border-sky-400/70 hover:bg-sky-950/95',
     activePill: 'bg-sky-500 text-slate-950 border-sky-100 shadow-lg shadow-sky-500/40',
   },
-}
-
-function formatGaussianCount(count: number | null | undefined): string {
-  if (!count || count <= 0) return '22.4k'
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`
-  return String(count)
 }
 
 /**
@@ -455,9 +446,7 @@ export function SplatViewer({
   cameraPresets,
   riskPins,
   metricRulers = [],
-  qualityMetrics = null,
   metricScaleCalibrated = true,
-  gaussianCount,
   onSelectPin,
   selectedPinId,
   className = '',
@@ -497,12 +486,6 @@ export function SplatViewer({
   })
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [webglError, setWebglError] = useState<string | null>(null)
-  const [splatState, setSplatState] = useState<'procedural' | 'loading' | 'loaded' | 'fallback'>(
-    sceneUrl ? 'loading' : 'procedural'
-  )
-  const [downloadPct, setDownloadPct] = useState<number>(0)
-  const [liveGaussianCount, setLiveGaussianCount] = useState<number | null>(gaussianCount ?? null)
-  const [liveShDegree, setLiveShDegree] = useState<number>(0)
 
   useEffect(() => {
     riskPinsRef.current = riskPins
@@ -522,10 +505,6 @@ export function SplatViewer({
   useEffect(() => {
     measureModeRef.current = measureMode
   }, [measureMode])
-
-  useEffect(() => {
-    setLiveGaussianCount(gaussianCount ?? null)
-  }, [gaussianCount])
 
   useEffect(() => {
     if (cameraPresets.length === 0) {
@@ -764,9 +743,6 @@ export function SplatViewer({
     let splatMesh: SplatMesh | null = null
 
     if (sceneUrl) {
-      setSplatState('loading')
-      setDownloadPct(0)
-      setLiveShDegree(0)
       try {
         sparkRenderer = new SparkRenderer({
           renderer,
@@ -784,12 +760,6 @@ export function SplatViewer({
         splatMesh = new SplatMesh({
           url: sceneUrl,
           raycastable: true,
-          onProgress: (ev) => {
-            if (disposed) return
-            if (ev.lengthComputable && ev.total > 0) {
-              setDownloadPct(Math.round((ev.loaded / ev.total) * 100))
-            }
-          },
         })
         activeSplatMeshRef.current = splatMesh
         scene.add(splatMesh)
@@ -798,13 +768,6 @@ export function SplatViewer({
           .then((loadedMesh) => {
             if (disposed) return
             procedural.visualGroup.visible = false
-            setSplatState('loaded')
-            const count = loadedMesh.packedSplats?.numSplats ?? loadedMesh.splats?.getNumSplats()
-            if (typeof count === 'number' && count > 0) {
-              setLiveGaussianCount(count)
-            }
-            const shDeg = loadedMesh.splats?.getNumSh() ?? loadedMesh.packedSplats?.getNumSh() ?? 0
-            setLiveShDegree(typeof shDeg === 'number' ? shDeg : 0)
 
             // Expand OrbitControls bounds for larger rooms and auto-frame only if
             // presets are missing or completely outside the loaded splat cloud.
@@ -832,16 +795,11 @@ export function SplatViewer({
               activeSplatMeshRef.current = null
             }
             procedural.visualGroup.visible = true
-            setSplatState('fallback')
           })
       } catch (err) {
         console.warn('SplatViewer: SparkJS initialization error, falling back to preview', err)
         procedural.visualGroup.visible = true
-        setSplatState('fallback')
       }
-    } else {
-      setSplatState('procedural')
-      setLiveShDegree(0)
     }
 
     // Raycast click handler for Metric Clearance Measure Tool
@@ -1189,53 +1147,6 @@ export function SplatViewer({
               </span>
             </span>
           ) : null}
-        </div>
-      </div>
-
-      {/* Top-Left HUD: Splat stats & format badge */}
-      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-2">
-        <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/85 px-2.5 py-1 text-[11px] font-medium text-slate-200 backdrop-blur-md">
-          <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="font-mono">{formatGaussianCount(liveGaussianCount)}</span>
-          <span className="text-slate-400">Gaussians ·</span>
-          <span className="font-mono text-emerald-300">.spz</span>
-          {liveShDegree > 0 && splatState === 'loaded' && (
-            <span className="font-mono text-[10px] text-sky-300">SH{liveShDegree}</span>
-          )}
-          {typeof qualityMetrics?.psnr === 'number' && (
-            <span className="font-mono text-[10px] text-amber-300">
-              PSNR {qualityMetrics.psnr.toFixed(1)}dB
-            </span>
-          )}
-          {typeof qualityMetrics?.ssim === 'number' && (
-            <span className="font-mono text-[10px] text-emerald-300">
-              SSIM {qualityMetrics.ssim.toFixed(3)}
-            </span>
-          )}
-          {splatState === 'procedural' || splatState === 'fallback' ? (
-            <span className="ml-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-              {splatState === 'fallback' ? 'Offline 3DGS Preview' : 'Interactive 3DGS Preview'}
-            </span>
-          ) : splatState === 'loading' ? (
-            <span className="ml-1 rounded bg-emerald-950 px-1.5 py-0.5 text-[10px] text-emerald-300">
-              Loading {downloadPct}%
-            </span>
-          ) : (
-            <span className="ml-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
-              SparkJS Live
-            </span>
-          )}
-        </div>
-
-        <div
-          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium backdrop-blur-md ${
-            metricScaleCalibrated
-              ? 'border-emerald-500/40 bg-emerald-950/75 text-emerald-200'
-              : 'border-amber-500/40 bg-amber-950/75 text-amber-200'
-          }`}
-        >
-          <Crosshair className="w-3 h-3" />
-          <span>{metricScaleCalibrated ? 'Metric Calibrated (DA3)' : 'Pose-Free Preview Scale'}</span>
         </div>
       </div>
 

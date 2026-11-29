@@ -35,6 +35,19 @@ function fmtPct(val: number): string {
   return `${Math.round(val * 100)}%`
 }
 
+function fmtEur(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '€0.00'
+  if (val > 0 && val < 0.01) return `€${val.toFixed(4)}`
+  return `€${val.toFixed(2)}`
+}
+
+function fmtBytes(val: number | null | undefined): string {
+  if (!val || val <= 0) return '0 B'
+  if (val >= 1_048_576) return `${(val / 1_048_576).toFixed(1)} MB`
+  if (val >= 1_024) return `${(val / 1_024).toFixed(0)} KB`
+  return `${val} B`
+}
+
 function fmtCompact(val: number): string {
   if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`
   if (val >= 1_000) return `${(val / 1_000).toFixed(1)}k`
@@ -260,6 +273,9 @@ export function ClickHouseTelemetryPanel() {
             <p className="mt-1 text-[11px] text-slate-600">
               p95 {fmtMs(metrics.llm.p95_ms)} · {metrics.llm.calls_total} calls ·{' '}
               {fmtCompact(totalTokens)} tok
+              {metrics.llm.estimated_cost_eur !== undefined && (
+                <> · {fmtEur(metrics.llm.estimated_cost_eur)}</>
+              )}
             </p>
           </div>
 
@@ -274,8 +290,10 @@ export function ClickHouseTelemetryPanel() {
               <span className="ml-1 text-xs font-medium text-slate-500">cache hit</span>
             </p>
             <p className="mt-1 text-[11px] text-slate-600">
-              {metrics.vision.inspections_total} photos · {fmtPct(metrics.vision.clear_rate)} clear ·
-              p50 {fmtMs(metrics.vision.p50_ms)}
+              {metrics.vision.inspections_total} photos · {fmtPct(metrics.vision.clear_rate)} clear
+              {(metrics.vision.short_circuits ?? 0) > 0
+                ? ` · ${metrics.vision.short_circuits} fast-gate`
+                : ` · p50 ${fmtMs(metrics.vision.p50_ms)}`}
             </p>
           </div>
 
@@ -292,6 +310,9 @@ export function ClickHouseTelemetryPanel() {
             <p className="mt-1 text-[11px] text-slate-600">
               {metrics.voice.stt_total} STT · {metrics.voice.tts_total} TTS ({metrics.voice.tts_cached}{' '}
               cached)
+              {metrics.voice.estimated_cost_eur !== undefined && metrics.voice.estimated_cost_eur > 0
+                ? ` · ${fmtEur(metrics.voice.estimated_cost_eur)}`
+                : ''}
             </p>
           </div>
 
@@ -332,6 +353,97 @@ export function ClickHouseTelemetryPanel() {
             </p>
           </div>
         </div>
+
+        {/* Extended Pipeline & Human-in-the-Loop Observability Strip */}
+        {(metrics.property_intel || metrics.scene3d || metrics.verify || metrics.operations) && (
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-xl border border-slate-200/80 bg-white p-3">
+              <p className="text-[11px] font-medium text-slate-500">Property Intel (ALKIS / LoD2 / PVGIS)</p>
+              <p className="mt-1 text-base font-bold text-slate-900">
+                {metrics.property_intel?.enrich_total ?? 0}{' '}
+                <span className="text-xs font-medium text-slate-500">
+                  enrichments · p50 {fmtMs(metrics.property_intel?.p50_ms)}
+                </span>
+              </p>
+              <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                {Object.keys(metrics.property_intel?.sources_hit ?? {}).length > 0
+                  ? `${Object.keys(metrics.property_intel?.sources_hit ?? {}).length} sources active · ${Object.values(metrics.property_intel?.source_errors ?? {}).reduce((a, b) => a + b, 0)} errors`
+                  : 'Nominatim · ALKIS · LoD2 · PVGIS'}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 bg-white p-3">
+              <p className="text-[11px] font-medium text-slate-500">3DGS Reconstruction &amp; Vonage 2FA</p>
+              <p className="mt-1 text-base font-bold text-slate-900">
+                {metrics.scene3d?.events?.completed ?? 0}{' '}
+                <span className="text-xs font-medium text-slate-500">
+                  3D scenes · {metrics.verify?.calls_total ?? 0} OTP API calls
+                </span>
+              </p>
+              <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                3D p50 {fmtMs(metrics.scene3d?.p50_ms)} · Verify p50 {fmtMs(metrics.verify?.p50_ms)} (
+                {metrics.verify?.errors_total ?? 0} err)
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 bg-white p-3">
+              <p className="text-[11px] font-medium text-slate-500">Human-in-the-Loop &amp; Flag Quality</p>
+              <p className="mt-1 text-base font-bold text-slate-900">
+                {metrics.operations?.flags_dismissed ?? 0}{' '}
+                <span className="text-xs font-medium text-slate-500">
+                  flags dismissed · {metrics.operations?.item_overrides ?? 0} overrides
+                </span>
+              </p>
+              <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                {Object.entries(metrics.operations?.decisions_by_choice ?? {})
+                  .map(([k, v]) => `${k}:${v}`)
+                  .join(' · ') || 'No final decisions yet'}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-slate-200/80 bg-white p-3">
+              <p className="text-[11px] font-medium text-slate-500">Exports, Media &amp; Live Presence</p>
+              <p className="mt-1 text-base font-bold text-slate-900">
+                {metrics.operations?.exports_total ?? 0}{' '}
+                <span className="text-xs font-medium text-slate-500">
+                  exports · {fmtBytes(metrics.operations?.media_bytes_total)} media
+                </span>
+              </p>
+              <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                {metrics.operations?.ws_active_homeowners ?? 0} online now ·{' '}
+                {metrics.operations?.request_more_total ?? 0} follow-ups ·{' '}
+                {metrics.operations?.nudges_total ?? 0} nudges
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* ClickHouse 24h Persistent AI Metrics Rollup (rsc_ai_metrics) */}
+        {clickhouse_sql_24h?.ai_metrics_by_subsystem &&
+          Object.keys(clickhouse_sql_24h.ai_metrics_by_subsystem).length > 0 && (
+            <div className="mt-3 rounded-xl border border-indigo-200/70 bg-indigo-50/30 p-3.5">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-indigo-950">
+                <span>ClickHouse SQL 24h AI &amp; Pipeline Metrics (rsc_ai_metrics)</span>
+                <span className="font-mono text-[11px] font-normal text-indigo-700">
+                  p50 {fmtMs(clickhouse_sql_24h.p50_ms)} · p95 {fmtMs(clickhouse_sql_24h.p95_ms)}
+                </span>
+              </div>
+              <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {Object.entries(clickhouse_sql_24h.ai_metrics_by_subsystem).map(([sub, row]) => (
+                  <div key={sub} className="rounded-lg border border-indigo-100 bg-white px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono font-semibold text-slate-800">{sub}</span>
+                      <span className="text-[11px] text-slate-500">{row.calls} calls</span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-600">
+                      p50 {fmtMs(row.p50_ms)} · {row.errors} err
+                      {row.estimated_cost_eur > 0 ? ` · ${fmtEur(row.estimated_cost_eur)}` : ''}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
       </div>
 
       {/* Hybrid SQLite -> ClickHouse OLAP Fleet & Risk Analytics */}

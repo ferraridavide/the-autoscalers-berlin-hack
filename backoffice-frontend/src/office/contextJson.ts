@@ -1,7 +1,6 @@
 import type {
   AuditDetail,
   AuditExportPayload,
-  AuditStatus,
   Evidence,
   ExportMediaItem,
   ItemStatus,
@@ -37,58 +36,53 @@ export interface ContextJsonOutput {
   }>
 }
 
-const CLOSED_AUDIT_STATUSES: ReadonlySet<AuditStatus> = new Set<AuditStatus>([
-  'approved',
-  'call',
-  'call_confirmed',
-  'visit',
-])
-
 /**
- * Returns true when every step of a self-guided (`homeowner`) or bulk-upload
- * (`bulk_upload`) audit is complete and the full dataset is ready to export.
+ * Counts remaining unanswered or unresolved checklist items across the entire audit,
+ * including installer-only fields (`installer_todo`).
  */
-export function areAllAuditStepsComplete(audit: AuditDetail): boolean {
-  if (CLOSED_AUDIT_STATUSES.has(audit.status)) return true
-
+export function countUnansweredAuditItems(audit: AuditDetail): number {
   const points = Object.values(audit.checklist.points)
-  if (audit.mode === 'bulk_upload') {
-    if (audit.status !== 'submitted' || points.length === 0) return false
-    for (const pt of points) {
-      if (pt.verdict === 'needs_more' || pt.verdict === 'conflict') return false
-      if (pt.verdict !== 'complete' && pt.retake.length > 0) return false
-      for (const item of Object.values(pt.items)) {
-        if (
-          item.status === 'needs_more' ||
-          item.status === 'conflict' ||
-          item.status === 'installer_todo'
-        ) {
-          return false
-        }
+  let count = 0
+  for (const pt of points) {
+    for (const item of Object.values(pt.items)) {
+      if (
+        item.status === 'needs_more' ||
+        item.status === 'conflict' ||
+        item.status === 'installer_todo'
+      ) {
+        count += 1
       }
     }
-    return true
   }
+  const missingPoints = Math.max(0, audit.checklist.total_points - points.length)
+  return count + missingPoints
+}
 
-  // Self-guided (homeowner) mode: all interactive steps finish when status becomes `submitted`.
-  if (audit.status === 'submitted') return true
-  if (
-    audit.status === 'pending_contact' ||
-    audit.status === 'more_requested' ||
-    audit.status === 'call_rejected'
-  ) {
+/**
+ * Returns true ONLY when every single checklist question — including installer-only
+ * fields never asked of the homeowner — has been answered/resolved.
+ */
+export function areAllAuditStepsComplete(audit: AuditDetail): boolean {
+  const points = Object.values(audit.checklist.points)
+  if (points.length === 0) return false
+  if (audit.checklist.total_points > 0 && points.length < audit.checklist.total_points) {
     return false
   }
 
-  const summary = audit.session.checklist_summary
-  const effectiveTotal = Math.max(0, summary.total_points - (summary.skipped_points ?? 0))
-  return (
-    effectiveTotal > 0 &&
-    summary.completed_points >= effectiveTotal &&
-    summary.needs_more_points === 0 &&
-    summary.conflict_points === 0 &&
-    summary.pending_retakes === 0
-  )
+  for (const pt of points) {
+    if (pt.verdict === 'needs_more' || pt.verdict === 'conflict') return false
+    if (pt.verdict !== 'complete' && pt.retake.length > 0) return false
+    for (const item of Object.values(pt.items)) {
+      if (
+        item.status === 'needs_more' ||
+        item.status === 'conflict' ||
+        item.status === 'installer_todo'
+      ) {
+        return false
+      }
+    }
+  }
+  return true
 }
 
 function mapItemStatus(status: ItemStatus): ContextJsonItem['status'] {

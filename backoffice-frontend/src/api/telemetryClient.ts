@@ -60,8 +60,10 @@ export interface TelemetryMetricsSnapshot {
   llm: {
     calls_total: number
     errors_total: number
+    error_rate?: number
     input_tokens_total: number
     output_tokens_total: number
+    estimated_cost_eur?: number
     p50_ms: number | null
     p95_ms: number | null
     by_model: Record<string, number>
@@ -73,12 +75,16 @@ export interface TelemetryMetricsSnapshot {
     cache_hit_rate: number
     clear_rate: number
     on_target_rate: number
+    short_circuits?: number
+    fallbacks?: number
+    issues_by_type?: Record<string, number>
     p50_ms: number | null
     p95_ms: number | null
   }
   voice: {
     stt_total: number
     stt_errors: number
+    stt_audio_seconds_total?: number
     stt_p50_ms: number | null
     stt_p95_ms: number | null
     tts_total: number
@@ -86,6 +92,45 @@ export interface TelemetryMetricsSnapshot {
     tts_errors: number
     tts_p50_ms: number | null
     tts_p95_ms: number | null
+    estimated_cost_eur?: number
+  }
+  property_intel?: {
+    enrich_total: number
+    by_status: Record<string, number>
+    sources_hit: Record<string, number>
+    source_errors: Record<string, number>
+    p50_ms: number | null
+    p95_ms: number | null
+  }
+  scene3d?: {
+    events: Record<string, number>
+    by_mode: Record<string, number>
+    p50_ms: number | null
+    p95_ms: number | null
+  }
+  verify?: {
+    calls_total: number
+    errors_total: number
+    by_operation: Record<string, number>
+    p50_ms: number | null
+    p95_ms: number | null
+  }
+  operations?: {
+    audits_created: number
+    decisions_by_choice: Record<string, number>
+    decision_reverts: number
+    flags_dismissed: number
+    flags_dismissed_by_id: Record<string, number>
+    item_overrides: number
+    request_more_total: number
+    nudges_total: number
+    exports_total: number
+    exports_by_channel: Record<string, number>
+    media_uploads_by_kind: Record<string, number>
+    media_bytes_total: number
+    decision_age_p50_s: number | null
+    ws_active_homeowners: number
+    ws_connections_total: number
   }
   turns: {
     samples: number
@@ -104,13 +149,26 @@ export interface TelemetryMetricsSnapshot {
   recent_events: TelemetryEventRow[]
 }
 
+export interface ClickHouseAiSubsystem24h {
+  calls: number
+  errors: number
+  cache_hits: number
+  input_tokens: number
+  output_tokens: number
+  estimated_cost_eur: number
+  p50_ms: number | null
+  p95_ms: number | null
+}
+
 export interface ClickHouseSql24hSummary {
   window: string
   total_events: number
+  non_test_events?: number
   security_events: number
   p50_ms: number | null
   p95_ms: number | null
   events_by_type: Record<string, number>
+  ai_metrics_by_subsystem?: Record<string, ClickHouseAiSubsystem24h>
   recent_events: TelemetryEventRow[]
 }
 

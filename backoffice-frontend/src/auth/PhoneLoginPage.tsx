@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Link, Navigate, useLocation, useNavigate, type Location } from 'react-router-dom'
+import { Navigate, useLocation, useNavigate, type Location } from 'react-router-dom'
 import { AlertCircle, ArrowRight, BookOpen, KeyRound, Loader2, Phone } from 'lucide-react'
 import { MOCK_OTP_CODE, type AuthOtpStartResponse } from '../api'
 import { useBackofficeAuth } from './AuthContext'
@@ -231,13 +231,13 @@ export function PhoneLoginPage() {
         )}
 
         <div className="border-t border-slate-100 pt-3 text-center">
-          <Link
-            to="/devblog"
+          <a
+            href="/devblog"
             className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 transition-colors hover:text-slate-900"
           >
             <BookOpen className="h-3.5 w-3.5" />
             <span>Read the Engineering Dev Blog</span>
-          </Link>
+          </a>
         </div>
       </div>
     </div>

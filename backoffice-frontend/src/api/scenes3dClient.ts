@@ -247,7 +247,7 @@ const DEMO_CONFIG: Scene3DConfig = {
   cloud_run_job: 'sitecheck-3dgs-l4-worker',
   gpu_type: 'NVIDIA L4 (24 GB VRAM)',
   gcs_bucket: 'gs://sitecheck-3dgs-scenes',
-  max_video_mb: 350,
+  max_video_mb: 500,
   supported_formats: ['.mp4', '.mov', '.webm'],
   presets: [
     {

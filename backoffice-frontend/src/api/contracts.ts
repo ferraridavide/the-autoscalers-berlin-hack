@@ -494,6 +494,29 @@ export interface AuditExportPayload {
   scenes3d: Array<Record<string, unknown>>
 }
 
+export interface ServiceApiKeyInfo {
+  key_id: string
+  service_name: string
+  key_prefix: string
+  created_at: string
+  last_used_at?: string | null
+  access_count: number
+  revoked_at?: string | null
+}
+
+export interface CreateServiceApiKeyResponse {
+  key: ServiceApiKeyInfo
+  api_key: string
+  header_name: string
+  endpoint_template: string
+}
+
+export interface ServiceApiKeyListResponse {
+  keys: ServiceApiKeyInfo[]
+  endpoint_template: string
+  header_name: string
+}
+
 export interface AuditListQuery {
   status?: 'open' | 'closed' | 'all' | AuditStatus
   sort?: 'updated_desc'
@@ -628,6 +651,10 @@ export interface PlatformClient {
   listOnlinePhones(): Promise<OnlinePhonesResponse>
   getAudit(auditId: string): Promise<AuditDetail>
   exportAudit(auditId: string): Promise<AuditExportPayload>
+  listExportApiKeys(): Promise<ServiceApiKeyListResponse>
+  createExportApiKey(serviceName: string): Promise<CreateServiceApiKeyResponse>
+  rotateExportApiKey(keyId: string): Promise<CreateServiceApiKeyResponse>
+  revokeExportApiKey(keyId: string): Promise<{ ok: true; key_id: string }>
   getAuditState(auditId: string): Promise<AuditSessionState>
   updateAudit(auditId: string, req: UpdateAuditRequest): Promise<AuditDetail>
   patchItem(auditId: string, itemId: string, req: PatchItemRequest): Promise<AuditDetail>

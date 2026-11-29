@@ -20,6 +20,7 @@ import { DashboardView } from './components/DashboardView'
 import { NewAuditModal } from './components/NewAuditModal'
 import { ProjectsSplitView } from './components/ProjectsSplitView'
 import { ProjectWorkspace } from './components/ProjectWorkspace'
+import { ServiceApiKeysModal } from './components/ServiceApiKeysModal'
 import { Sidebar } from './components/Sidebar'
 import { ToastStack } from './components/ToastStack'
 import {
@@ -79,6 +80,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [newAuditOpen, setNewAuditOpen] = useState(false)
+  const [apiKeysModalOpen, setApiKeysModalOpen] = useState(false)
   const [navigationIntent, setNavigationIntent] = useState<ProjectNavigationIntent | null>(null)
 
   const workspace = useAuditsWorkspace({
@@ -333,6 +335,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
         onSelectProject={handleOpenProject}
         userPhone={user?.phone_number ?? null}
         onLogout={() => void logout()}
+        onOpenApiKeys={() => setApiKeysModalOpen(true)}
       />
 
       {/* Main Content Shell */}
@@ -568,6 +571,15 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
         onClose={() => setNewAuditOpen(false)}
         onCreate={handleCreateAudit}
         onUploadMedia={workspace.uploadMedia}
+      />
+
+      <ServiceApiKeysModal
+        open={apiKeysModalOpen}
+        onClose={() => setApiKeysModalOpen(false)}
+        onListKeys={workspace.listExportApiKeys}
+        onCreateKey={workspace.createExportApiKey}
+        onRotateKey={workspace.rotateExportApiKey}
+        onRevokeKey={workspace.revokeExportApiKey}
       />
 
       <ToastStack toasts={workspace.toasts} onDismiss={workspace.dismissToast} />

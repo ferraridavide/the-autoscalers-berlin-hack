@@ -13,6 +13,7 @@ import type {
   AuditSummary,
   ChatMessage,
   CreateAuditRequest,
+  CreateServiceApiKeyResponse,
   DecisionRequest,
   FlagsSummary,
   MediaUploadResponse,
@@ -20,6 +21,7 @@ import type {
   PatchItemRequest,
   PlatformServerEvent,
   SenderRole,
+  ServiceApiKeyListResponse,
 } from '../../../api/contracts'
 import type {
   DashboardMetrics,
@@ -147,6 +149,10 @@ export interface UseAuditsWorkspaceResult {
   revertDecision: (auditId: string) => Promise<AuditDetail>
   fetchAuditExport: (auditId: string) => Promise<AuditExportPayload>
   exportAuditJson: (audit: AuditDetail) => Promise<AuditExportPayload>
+  listExportApiKeys: () => Promise<ServiceApiKeyListResponse>
+  createExportApiKey: (serviceName: string) => Promise<CreateServiceApiKeyResponse>
+  rotateExportApiKey: (keyId: string) => Promise<CreateServiceApiKeyResponse>
+  revokeExportApiKey: (keyId: string) => Promise<{ ok: true; key_id: string }>
 }
 
 function summarizeFlags(flags: AuditDetail['flags']): FlagsSummary {
@@ -1157,6 +1163,49 @@ export function useAuditsWorkspace(
     [client]
   )
 
+  const listExportApiKeys = useCallback(async (): Promise<ServiceApiKeyListResponse> => {
+    return client.listExportApiKeys()
+  }, [client])
+
+  const createExportApiKey = useCallback(
+    async (serviceName: string): Promise<CreateServiceApiKeyResponse> => {
+      const created = await client.createExportApiKey(serviceName)
+      pushToast({
+        tone: 'success',
+        title: `Service API key created`,
+        detail: `${created.key.service_name} (${created.key.key_prefix}…)`,
+      })
+      return created
+    },
+    [client, pushToast]
+  )
+
+  const rotateExportApiKey = useCallback(
+    async (keyId: string): Promise<CreateServiceApiKeyResponse> => {
+      const rotated = await client.rotateExportApiKey(keyId)
+      pushToast({
+        tone: 'success',
+        title: 'Service API key rotated',
+        detail: `${rotated.key.service_name} (${rotated.key.key_prefix}…)`,
+      })
+      return rotated
+    },
+    [client, pushToast]
+  )
+
+  const revokeExportApiKey = useCallback(
+    async (keyId: string): Promise<{ ok: true; key_id: string }> => {
+      const res = await client.revokeExportApiKey(keyId)
+      pushToast({
+        tone: 'info',
+        title: 'Service API key revoked',
+        detail: keyId,
+      })
+      return res
+    },
+    [client, pushToast]
+  )
+
   const exportAuditJson = useCallback(
     async (audit: AuditDetail): Promise<AuditExportPayload> => {
       let payload: AuditExportPayload
@@ -1235,5 +1284,9 @@ export function useAuditsWorkspace(
     revertDecision,
     fetchAuditExport,
     exportAuditJson,
+    listExportApiKeys,
+    createExportApiKey,
+    rotateExportApiKey,
+    revokeExportApiKey,
   }
 }

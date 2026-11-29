@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Code2,
   Download,
+  ImagePlus,
   Loader2,
   MessageSquare,
   Mic,
@@ -18,6 +19,7 @@ import type {
   AuditDetail,
   FilledItem,
   ItemStatus,
+  PatchItemRequest,
   PhotoCheck,
   PointCheck,
   PointVerdict,
@@ -32,6 +34,7 @@ export interface ProjectChecklistTabProps {
   audit: AuditDetail
   focusedPointId?: string | null
   onClearFocus?: () => void
+  onPatchItem?: (itemId: string, req: PatchItemRequest) => Promise<void>
   onUploadItemPhoto?: (itemId: string, file: File) => Promise<void>
   onRequestMore?: (pointIds: string[], note?: string) => Promise<void>
   allStepsComplete?: boolean
@@ -87,6 +90,28 @@ function isItemPhotoRelated(item: FilledItem): boolean {
   )
 }
 
+function isInstallerDependentItem(point: PointCheck, item: FilledItem): boolean {
+  return point.point_id.endsWith('_installer') || item.status === 'installer_todo'
+}
+
+function getInitialInstallerNote(item: FilledItem): string {
+  const note = (item.note ?? '').trim()
+  if (note && !note.startsWith('Installer-only field')) {
+    return note
+  }
+  if (!isItemPhotoRelated(item) && item.display_value && item.display_value !== '—') {
+    return item.display_value
+  }
+  if (
+    !isItemPhotoRelated(item) &&
+    typeof item.value === 'string' &&
+    item.value.trim().length > 0
+  ) {
+    return item.value.trim()
+  }
+  return ''
+}
+
 function canRequestFromHomeowner(point: PointCheck, item: FilledItem): boolean {
   if (item.status === 'needs_more' || item.status === 'conflict') return true
   // Allow requesting homeowner follow-up on skipped/retake-capped items,
@@ -101,6 +126,7 @@ export function ProjectChecklistTab({
   audit,
   focusedPointId,
   onClearFocus,
+  onPatchItem,
   onUploadItemPhoto,
   onRequestMore,
   allStepsComplete = false,
@@ -115,6 +141,9 @@ export function ProjectChecklistTab({
   const [uploadErrors, setUploadErrors] = useState<Record<string, string>>({})
   const [requestingItemIds, setRequestingItemIds] = useState<Record<string, boolean>>({})
   const [requestedItemIds, setRequestedItemIds] = useState<Record<string, boolean>>({})
+  const [installerDrafts, setInstallerDrafts] = useState<Record<string, string>>({})
+  const [savingItemIds, setSavingItemIds] = useState<Record<string, boolean>>({})
+  const [savedItemIds, setSavedItemIds] = useState<Record<string, boolean>>({})
   const [exportingJson, setExportingJson] = useState(false)
   const listRef = useRef<HTMLDivElement | null>(null)
 
@@ -153,6 +182,8 @@ export function ProjectChecklistTab({
     setActionPanelOpen(true)
     setUploadErrors({})
     setRequestedItemIds({})
+    setInstallerDrafts({})
+    setSavedItemIds({})
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audit.audit_id, isBulkUpload])
 
@@ -216,8 +247,13 @@ export function ProjectChecklistTab({
     }, 2200)
   }
 
-  const handleUploadPhoto = async (itemId: string, pointId: string, file: File | null) => {
-    if (!isBulkUpload || !file || !onUploadItemPhoto) return
+  const handleUploadPhoto = async (
+    itemId: string,
+    pointId: string,
+    file: File | null,
+    allowAnyMode = false
+  ) => {
+    if ((!isBulkUpload && !allowAnyMode) || !file || !onUploadItemPhoto) return
     setUploadingItemIds((prev) => ({ ...prev, [itemId]: true }))
     setUploadErrors((prev) => {
       const next = { ...prev }
@@ -232,6 +268,75 @@ export function ProjectChecklistTab({
       setUploadErrors((prev) => ({ ...prev, [itemId]: msg }))
     } finally {
       setUploadingItemIds((prev) => ({ ...prev, [itemId]: false }))
+    }
+  }
+
+  const handleUploadInstallerImages = async (
+    itemId: string,
+    pointId: string,
+    files: FileList | null
+  ) => {
+    if (!files || files.length === 0 || !onUploadItemPhoto) return
+    const list = Array.from(files)
+    setUploadingItemIds((prev) => ({ ...prev, [itemId]: true }))
+    setUploadErrors((prev) => {
+      const next = { ...prev }
+      delete next[itemId]
+      return next
+    })
+    setOpenPoints((prev) => ({ ...prev, [pointId]: true }))
+    try {
+      for (const file of list) {
+        await onUploadItemPhoto(itemId, file)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not upload image'
+      setUploadErrors((prev) => ({ ...prev, [itemId]: msg }))
+    } finally {
+      setUploadingItemIds((prev) => ({ ...prev, [itemId]: false }))
+    }
+  }
+
+  const handleSaveInstallerNote = async (item: FilledItem, existingPhotoFiles: string[]) => {
+    if (!onPatchItem) return
+    const draft = (installerDrafts[item.item_id] ?? getInitialInstallerNote(item)).trim()
+    if (!draft && existingPhotoFiles.length === 0) return
+
+    setSavingItemIds((prev) => ({ ...prev, [item.item_id]: true }))
+    setUploadErrors((prev) => {
+      const next = { ...prev }
+      delete next[item.item_id]
+      return next
+    })
+    try {
+      const isPhoto = isItemPhotoRelated(item)
+      const value =
+        isPhoto && existingPhotoFiles.length > 0
+          ? existingPhotoFiles
+          : draft || existingPhotoFiles
+      const displayValue =
+        isPhoto && existingPhotoFiles.length > 0
+          ? existingPhotoFiles.join(', ')
+          : draft
+      await onPatchItem(item.item_id, {
+        value,
+        display_value: displayValue,
+        status: 'complete',
+        note: draft || null,
+      })
+      setSavedItemIds((prev) => ({ ...prev, [item.item_id]: true }))
+      window.setTimeout(() => {
+        setSavedItemIds((prev) => {
+          const next = { ...prev }
+          delete next[item.item_id]
+          return next
+        })
+      }, 2000)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not save installer note'
+      setUploadErrors((prev) => ({ ...prev, [item.item_id]: msg }))
+    } finally {
+      setSavingItemIds((prev) => ({ ...prev, [item.item_id]: false }))
     }
   }
 
@@ -532,7 +637,9 @@ export function ProjectChecklistTab({
             const isHighlighted = highlightedPointId === point.point_id
             const hasRequiresVisit = items.some((it) => it.status === 'installer_todo')
             const missingItemsCount = items.filter((it) =>
-              isBulkUpload ? isItemMissingOrFlagged(it) : canRequestFromHomeowner(point, it)
+              isBulkUpload
+                ? isItemMissingOrFlagged(it)
+                : isItemMissingOrFlagged(it) || canRequestFromHomeowner(point, it)
             ).length
 
             const matchedChecks = new Map<string, PhotoCheck>(
@@ -663,6 +770,15 @@ export function ProjectChecklistTab({
                           valueFiles.length === item.value.length
 
                         const needsCorrection = isItemMissingOrFlagged(item)
+                        const isInstallerField = isInstallerDependentItem(point, item)
+                        const noteDraft =
+                          installerDrafts[item.item_id] ?? getInitialInstallerNote(item)
+                        const isSavingNote = Boolean(savingItemIds[item.item_id])
+                        const isSavedNote = Boolean(savedItemIds[item.item_id])
+                        const isUploadingInstallerImg = Boolean(uploadingItemIds[item.item_id])
+                        const isBoilerplateInstallerNote =
+                          Boolean(item.note) &&
+                          item.note!.startsWith('Installer-only field')
 
                         const visibleEvidence = item.evidence.filter(
                           (ev) => Boolean(ev.quote) || ev.type !== 'photo'
@@ -711,6 +827,7 @@ export function ProjectChecklistTab({
 
                               {isBulkUpload
                                 ? needsCorrection &&
+                                  !isInstallerField &&
                                   renderPhotoUploadButton(
                                     item.item_id,
                                     point.point_id,
@@ -781,10 +898,109 @@ export function ProjectChecklistTab({
                               </div>
                             )}
 
-                            {item.note && (
+                            {item.note && !(isInstallerField && item.status === 'complete' && isBoilerplateInstallerNote) && (
                               <p className="rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
                                 {item.note}
                               </p>
+                            )}
+
+                            {/* Installer input controls (notes text field + add images button) */}
+                            {isInstallerField && (onPatchItem || onUploadItemPhoto) && (
+                              <div className="space-y-2 rounded-xl border border-slate-200/90 bg-slate-50/70 p-3">
+                                <textarea
+                                  rows={2}
+                                  value={noteDraft}
+                                  disabled={isSavingNote}
+                                  onChange={(e) =>
+                                    setInstallerDrafts((prev) => ({
+                                      ...prev,
+                                      [item.item_id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Add installer notes, measurements, or technical answer..."
+                                  className="w-full resize-y rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+                                />
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  {onUploadItemPhoto ? (
+                                    <label
+                                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                                        isUploadingInstallerImg
+                                          ? 'cursor-wait border-slate-200 bg-slate-100 text-slate-500'
+                                          : 'cursor-pointer border-slate-300 bg-white text-slate-700 hover:border-slate-900 hover:bg-slate-900 hover:text-white'
+                                      }`}
+                                    >
+                                      <input
+                                        type="file"
+                                        accept="image/*"
+                                        multiple
+                                        disabled={isUploadingInstallerImg}
+                                        className="sr-only"
+                                        onChange={(e) => {
+                                          const files = e.target.files
+                                          void handleUploadInstallerImages(
+                                            item.item_id,
+                                            point.point_id,
+                                            files
+                                          )
+                                          e.target.value = ''
+                                        }}
+                                      />
+                                      {isUploadingInstallerImg ? (
+                                        <>
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                                          <span>Uploading…</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <ImagePlus className="h-3.5 w-3.5 shrink-0" />
+                                          <span>
+                                            {photoFiles.length > 0 ? 'Add more images' : 'Add images'}
+                                          </span>
+                                        </>
+                                      )}
+                                    </label>
+                                  ) : (
+                                    <span />
+                                  )}
+
+                                  {onPatchItem && (
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        isSavingNote ||
+                                        (!noteDraft.trim() && photoFiles.length === 0)
+                                      }
+                                      onClick={() =>
+                                        void handleSaveInstallerNote(item, photoFiles)
+                                      }
+                                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                                        isSavedNote
+                                          ? 'bg-emerald-600 text-white'
+                                          : 'bg-slate-900 text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400'
+                                      } cursor-pointer`}
+                                    >
+                                      {isSavingNote ? (
+                                        <>
+                                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                          <span>Saving…</span>
+                                        </>
+                                      ) : isSavedNote ? (
+                                        <>
+                                          <Check className="h-3.5 w-3.5" />
+                                          <span>Saved</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Check className="h-3.5 w-3.5" />
+                                          <span>
+                                            {item.status === 'complete' ? 'Update note' : 'Save answer'}
+                                          </span>
+                                        </>
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
                             )}
 
                             {visibleEvidence.length > 0 && (

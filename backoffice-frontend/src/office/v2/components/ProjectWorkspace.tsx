@@ -9,7 +9,7 @@ import {
   Sun,
 } from 'lucide-react'
 import type { AuditDetail, AuditExportPayload, PatchItemRequest } from '../../../api/contracts'
-import { areAllAuditStepsComplete } from '../../contextJson'
+import { areAllAuditStepsComplete, countUnansweredAuditItems } from '../../contextJson'
 import { JsonModal } from '../../JsonModal'
 import { HouseTourPanel } from '../../scene3d/HouseTourPanel'
 import type { ProjectNavigationIntent, ProjectTab } from '../types'
@@ -65,7 +65,7 @@ export function ProjectWorkspace({
   onRequestMore,
   onToggleAgentPause,
   onUpdateNote: _onUpdateNote,
-  onPatchItem: _onPatchItem,
+  onPatchItem,
   onDismissFlag,
   onUploadItemPhoto,
   onSendMessage,
@@ -172,6 +172,10 @@ export function ProjectWorkspace({
 
   const allStepsComplete = useMemo(
     () => (audit ? areAllAuditStepsComplete(audit) : false),
+    [audit]
+  )
+  const unansweredItemsCount = useMemo(
+    () => (audit ? countUnansweredAuditItems(audit) : 0),
     [audit]
   )
 
@@ -290,6 +294,7 @@ export function ProjectWorkspace({
           onRequestMore={onRequestMore}
           onOpenJsonModal={() => setJsonModalOpen(true)}
           allStepsComplete={allStepsComplete}
+          unansweredItemsCount={unansweredItemsCount}
           onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
         />
       </div>
@@ -378,7 +383,8 @@ export function ProjectWorkspace({
             audit={audit}
             focusedPointId={focusedPointId}
             onClearFocus={handleClearFocus}
-            onUploadItemPhoto={audit.mode === 'bulk_upload' ? onUploadItemPhoto : undefined}
+            onPatchItem={onPatchItem}
+            onUploadItemPhoto={onUploadItemPhoto}
             onRequestMore={onRequestMore}
             allStepsComplete={allStepsComplete}
             onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
@@ -429,6 +435,7 @@ export function ProjectWorkspace({
             onOpenJsonModal={() => setJsonModalOpen(true)}
             onExportCompleteJson={onExportCompleteJson ? handleExportComplete : undefined}
             allStepsComplete={allStepsComplete}
+            unansweredItemsCount={unansweredItemsCount}
             onRevertDecision={onRevertDecision}
             onDismissFlag={onDismissFlag}
           />

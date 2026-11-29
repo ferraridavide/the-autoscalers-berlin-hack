@@ -285,7 +285,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
       setModalError('Unsupported file type. Please upload an .mp4, .mov, or .webm walkthrough video.')
       return
     }
-    const maxMb = config?.max_video_mb ?? 350
+    const maxMb = config?.max_video_mb ?? 500
     if (file.size > maxMb * 1024 * 1024) {
       setModalError(`Video exceeds the ${maxMb} MB limit (${formatFileSize(file.size)}).`)
       return
@@ -944,7 +944,7 @@ export function HouseTourPanel({ auditId, compact = false, onSceneReady }: House
                         Drop walkthrough video here or click to browse
                       </p>
                       <p className="text-xs text-slate-500">
-                        Supports .mp4, .mov, .webm up to {config?.max_video_mb ?? 350} MB
+                        Supports .mp4, .mov, .webm up to {config?.max_video_mb ?? 500} MB
                       </p>
                     </div>
                   )}

@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
 import {
   Activity,
   ArrowUpDown,
-  BookOpen,
   Calendar,
   Check,
   Flag,
+  KeyRound,
   LayoutDashboard,
   List,
   LogOut,
@@ -118,6 +117,7 @@ export interface SidebarProps {
   onSelectProject: (auditId: string) => void
   userPhone?: string | null
   onLogout?: () => void
+  onOpenApiKeys?: () => void
 }
 
 export function Sidebar({
@@ -136,6 +136,7 @@ export function Sidebar({
   onSelectProject,
   userPhone = null,
   onLogout,
+  onOpenApiKeys,
 }: SidebarProps) {
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
   const [sortMenuOpen, setSortMenuOpen] = useState(false)
@@ -322,18 +323,6 @@ export function Sidebar({
             />
             {!isCompact && <span className="flex-1 truncate text-left">Telemetry &amp; Evals</span>}
           </button>
-
-          <Link
-            to="/devblog"
-            onClick={() => {
-              if (isMobileDrawer) onCloseMobile()
-            }}
-            title="Dev Blog"
-            className={navItemClass(false)}
-          >
-            <BookOpen className="h-4 w-4 shrink-0 text-slate-400 group-hover:text-slate-600" />
-            {!isCompact && <span className="flex-1 truncate text-left">Dev Blog</span>}
-          </Link>
 
           {isCompact && (
             <button
@@ -617,6 +606,21 @@ export function Sidebar({
                 <span>New Project</span>
               </button>
 
+              {onOpenApiKeys && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenApiKeys()
+                    if (isMobileDrawer) onCloseMobile()
+                  }}
+                  title="Manage service API keys for Export JSON API"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                >
+                  <KeyRound className="h-4 w-4 shrink-0 text-slate-400" />
+                  <span>API Keys</span>
+                </button>
+              )}
+
               {userPhone && onLogout && (
                 <div ref={logoutMenuRef} className="relative">
                 {logoutConfirmOpen && (
@@ -665,6 +669,17 @@ export function Sidebar({
           </div>
         ) : (
           <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 border-t border-slate-100 p-2.5">
+            {onOpenApiKeys && (
+              <button
+                type="button"
+                onClick={onOpenApiKeys}
+                title="API Keys"
+                aria-label="API Keys"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30 cursor-pointer"
+              >
+                <KeyRound className="h-4 w-4" />
+              </button>
+            )}
             {userPhone && onLogout && (
               <div ref={logoutMenuRef} className="relative">
                 {logoutConfirmOpen && (
