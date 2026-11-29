@@ -204,9 +204,7 @@ export function ProjectWorkspace({
       label: 'Checklist',
       icon: ClipboardList,
       badge: tabCounts.checklistLabel,
-      badgeClass: tabCounts.checklistComplete
-        ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200'
-        : 'bg-slate-100 text-slate-600',
+      badgeClass: 'bg-slate-100 text-slate-600',
     },
     {
       id: 'photos',

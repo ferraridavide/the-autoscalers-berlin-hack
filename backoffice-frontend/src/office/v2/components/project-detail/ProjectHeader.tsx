@@ -193,91 +193,102 @@ export function ProjectHeader({
           </div>
 
           {/* Right: Decision Action Bar */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-start gap-2">
             {/* Approve / Revert Approve */}
-            {isApproved ? (
+            <div className="flex flex-col items-center gap-0.5">
+              {isApproved ? (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction('revert', onRevertDecision)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-50"
+                >
+                  {busyAction === 'revert' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  )}
+                  Revert Approve
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction('approve', () => onSubmitDecision('approve'))}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {busyAction === 'approve' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  Approve
+                </button>
+              )}
+              {!isApproved && audit.status === 'submitted' && (
+                <span className="text-[10px] font-semibold text-emerald-700">Suggested</span>
+              )}
+            </div>
+
+            {/* Schedule Call / Revert Schedule Call */}
+            {audit.status === 'call' || audit.status === 'call_confirmed' ? (
               <button
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => void runAction('revert', onRevertDecision)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400 bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-900 transition-colors hover:bg-slate-200/70 disabled:opacity-50"
               >
                 {busyAction === 'revert' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RotateCcw className="h-3.5 w-3.5" />
                 )}
-                Revert Approve
+                Revert Schedule Call
               </button>
             ) : (
               <button
                 type="button"
                 disabled={busyAction !== null}
-                onClick={() => void runAction('approve', () => onSubmitDecision('approve'))}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
+                onClick={() => void runAction('call', () => onSubmitDecision('call'))}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50"
               >
-                {busyAction === 'approve' ? (
+                {busyAction === 'call' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <PhoneCall className="h-3.5 w-3.5" />
                 )}
-                Approve
+                Schedule Call
               </button>
             )}
 
-            {/* Schedule Call */}
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => void runAction('call', () => onSubmitDecision('call'))}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                audit.status === 'call' || audit.status === 'call_confirmed'
-                  ? 'border-slate-400 bg-slate-100 text-slate-900'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              {busyAction === 'call' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <PhoneCall className="h-3.5 w-3.5" />
-              )}
-              Schedule Call
-            </button>
-
-            {/* Site Visit */}
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => void runAction('visit', () => onSubmitDecision('visit'))}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                audit.status === 'visit'
-                  ? 'border-slate-400 bg-slate-100 text-slate-900'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              {busyAction === 'visit' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Car className="h-3.5 w-3.5" />
-              )}
-              Site Visit
-            </button>
-
-            {/* Revert Decision (for Call / Site Visit decisions) */}
-            {isClosed && !isApproved && (
+            {/* Site Visit / Revert Site Visit */}
+            {audit.status === 'visit' ? (
               <button
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => void runAction('revert', onRevertDecision)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
-                title="Revert current decision back to open review"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400 bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-900 transition-colors hover:bg-slate-200/70 disabled:opacity-50"
               >
                 {busyAction === 'revert' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RotateCcw className="h-3.5 w-3.5" />
                 )}
-                Revert Decision
+                Revert Site Visit
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void runAction('visit', () => onSubmitDecision('visit'))}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50"
+              >
+                {busyAction === 'visit' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Car className="h-3.5 w-3.5" />
+                )}
+                Site Visit
               </button>
             )}
           </div>
