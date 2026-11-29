@@ -13,6 +13,8 @@ SiteCheck is a pre-installation site visit copilot for solar, battery, and heat 
 | Date | November 2026 |
 | Impact model | [Financial & Efficiency Analysis](docs/FINANCIAL_IMPACT.md) |
 
+Live demo: [Back office dashboard](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/login), [Home owner app](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/)
+
 ## What it does
 
 ### Homeowner capture and verification
