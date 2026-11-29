@@ -226,6 +226,10 @@ Per-service keys can also be created from the backoffice UI (**Sidebar -> API Ke
 - **Geospatial coverage:** Berlin GDI layers (ALKIS, Umweltatlas, TrueDOP 20 cm) cover Berlin; LoD2 3D roof surfaces cover all 16 German states. Addresses outside Germany fall back to Esri World Imagery, EU PVGIS, and optional Google Solar API.
 - **Evaluation dataset:** Evaluation runs (`eval/`) use fictional transcripts and synthetic scenarios derived from Reonic's hackathon dataset rather than production customer visits.
 
+## Aikido analysis  
+![alt text](data/aikido.png)
+
+
 ## Data notice
 
 Reonic's fictional English example checklist, transcripts, and AI-generated images are stored locally in `data/` (git-ignored) and used exclusively for Big Berlin Hack 2026. Geospatial data uses open public sources (OpenStreetMap, Berlin GDI, German Landesvermessungsämter LoD2 `dl-de-zero-2.0`, and EU JRC PVGIS). Sensitive personal fields (dates of birth, meter numbers, bank details) are masked in telemetry logs and analytics.
