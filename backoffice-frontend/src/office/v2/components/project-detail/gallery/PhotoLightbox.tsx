@@ -292,7 +292,7 @@ export function PhotoLightbox({
             onClick={() => setHudEnabled((prev) => !prev)}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
               hudEnabled
-                ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                ? 'border-white/30 bg-white/15 text-white hover:bg-white/25'
                 : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/10 hover:text-white'
             }`}
             title="Toggle AI Annotations HUD (H)"
@@ -447,7 +447,7 @@ export function PhotoLightbox({
                     onClick={() => onChangeIndex(idx)}
                     className={`group relative h-12 w-16 shrink-0 overflow-hidden rounded-lg border transition-all ${
                       active
-                        ? 'border-emerald-400 ring-2 ring-emerald-400/40'
+                        ? 'border-white ring-2 ring-white/40'
                         : 'border-white/15 opacity-60 hover:opacity-100'
                     }`}
                     title={`${item.pointTitle} (${item.file})`}
@@ -603,7 +603,7 @@ export function PhotoLightbox({
             <section className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                  <Sparkles className="h-3.5 w-3.5 text-slate-500" />
                   <h5 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
                     Extracted Observations ({photo.observations.length})
                   </h5>
@@ -640,7 +640,7 @@ export function PhotoLightbox({
                         }
                         className={`w-full rounded-xl border p-3 text-left transition-all ${
                           isSelected
-                            ? 'border-emerald-400 bg-emerald-50/70 ring-2 ring-emerald-500/20'
+                            ? 'border-slate-900 bg-slate-50 ring-2 ring-slate-900/15'
                             : 'border-slate-200/80 bg-white hover:border-slate-300 hover:bg-slate-50/70'
                         }`}
                       >
@@ -723,7 +723,7 @@ export function PhotoLightbox({
                   value={retakeReason}
                   onChange={(e) => setRetakeReason(e.target.value)}
                   placeholder="Specify what should be clearer in the retake..."
-                  className="w-full resize-none rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                  className="w-full resize-none rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                 />
 
                 {retakeError && (

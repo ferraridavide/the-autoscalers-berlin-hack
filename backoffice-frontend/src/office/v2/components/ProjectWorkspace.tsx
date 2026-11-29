@@ -337,9 +337,21 @@ export function ProjectWorkspace({
         </div>
       </div>
 
-      {/* Active Tab Content (independently scrollable with stable gutter) */}
-      <div className="rsc-scrollbar min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
-        <div className="mx-auto w-full max-w-[1440px] px-5 py-5">
+      {/* Active Tab Content (independently scrollable with stable gutter; chat fills viewport without outer scroll) */}
+      <div
+        className={
+          activeTab === 'conversation'
+            ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+            : 'rsc-scrollbar min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]'
+        }
+      >
+        <div
+          className={
+            activeTab === 'conversation'
+              ? 'mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col px-5 py-5'
+              : 'mx-auto w-full max-w-[1440px] px-5 py-5'
+          }
+        >
         {activeTab === 'checklist' && (
           <ProjectChecklistTab
             audit={audit}
@@ -381,20 +393,7 @@ export function ProjectWorkspace({
         )}
 
         {activeTab === 'tour3d' && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Interactive 3D Site Tour &amp; Spatial Inspection
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Orbit Gaussian Splat scans, measure clearances, and inspect 3D risk pins for{' '}
-                  {audit.address}.
-                </p>
-              </div>
-            </div>
-            <HouseTourPanel auditId={audit.audit_id} compact />
-          </div>
+          <HouseTourPanel auditId={audit.audit_id} compact />
         )}
 
         {activeTab === 'flags' && (

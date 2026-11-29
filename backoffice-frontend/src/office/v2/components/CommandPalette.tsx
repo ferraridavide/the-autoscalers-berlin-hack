@@ -87,21 +87,21 @@ function renderIcon(kind: PaletteEntry['icon']) {
   const base = 'h-4 w-4 shrink-0'
   switch (kind) {
     case 'dashboard':
-      return <LayoutDashboard className={`${base} text-slate-500`} />
+      return <LayoutDashboard className={`${base} text-slate-600`} />
     case 'map':
-      return <MapPin className={`${base} text-emerald-600`} />
+      return <MapPin className={`${base} text-slate-600`} />
     case '3d':
-      return <Box className={`${base} text-indigo-600`} />
+      return <Box className={`${base} text-slate-600`} />
     case 'eval':
-      return <Activity className={`${base} text-sky-600`} />
+      return <Activity className={`${base} text-slate-600`} />
     case 'risk':
       return <AlertTriangle className={`${base} text-rose-600`} />
     case 'online':
       return <Wifi className={`${base} text-emerald-600`} />
     case 'filter':
-      return <Filter className={`${base} text-amber-600`} />
+      return <Filter className={`${base} text-slate-600`} />
     case 'new':
-      return <Plus className={`${base} text-emerald-600`} />
+      return <Plus className={`${base} text-slate-700`} />
     case 'refresh':
       return <RefreshCw className={`${base} text-slate-500`} />
     case 'homeowner':
@@ -476,7 +476,7 @@ export function CommandPalette({
                           onMouseEnter={() => setActiveIndex(flatIndex)}
                           onClick={entry.onSelect}
                           className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors ${
-                            isActive ? 'bg-emerald-50/90 text-slate-900' : 'text-slate-700 hover:bg-slate-50'
+                            isActive ? 'bg-slate-100 text-slate-900' : 'text-slate-700 hover:bg-slate-50'
                           }`}
                         >
                           <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-200/80 bg-white">
@@ -510,7 +510,7 @@ export function CommandPalette({
                                 {entry.badge}
                               </span>
                             )}
-                            {isActive && <ArrowRight className="h-3.5 w-3.5 text-emerald-600" />}
+                            {isActive && <ArrowRight className="h-3.5 w-3.5 text-slate-900" />}
                           </div>
                         </button>
                       )

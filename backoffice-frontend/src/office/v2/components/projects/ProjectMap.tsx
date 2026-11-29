@@ -142,27 +142,28 @@ function getPinPalette(audit: AuditSummary): {
   stroke: string
   ring: string
 } {
-  const closed = isAuditClosed(audit.status)
-  if (closed) {
-    if (audit.status === 'approved') {
-      return { fill: '#059669', stroke: '#ffffff', ring: 'rgba(5, 150, 105, 0.25)' }
-    }
-    if (audit.status === 'call') {
-      return { fill: '#4f46e5', stroke: '#ffffff', ring: 'rgba(79, 70, 229, 0.25)' }
-    }
-    return { fill: '#e11d48', stroke: '#ffffff', ring: 'rgba(225, 29, 72, 0.25)' }
+  if (audit.status === 'approved' || audit.status === 'call_confirmed') {
+    return { fill: '#10b981', stroke: '#ffffff', ring: 'rgba(16, 185, 129, 0.25)' }
   }
-
+  if (audit.status === 'call') {
+    return { fill: '#6366f1', stroke: '#ffffff', ring: 'rgba(99, 102, 241, 0.25)' }
+  }
+  if (audit.status === 'visit' || audit.status === 'call_rejected') {
+    return { fill: '#f43f5e', stroke: '#ffffff', ring: 'rgba(244, 63, 94, 0.25)' }
+  }
   if (audit.flags_summary.needs_site_visit || audit.flags_summary.high > 0) {
-    return { fill: '#e11d48', stroke: '#ffffff', ring: 'rgba(225, 29, 72, 0.28)' }
+    return { fill: '#f43f5e', stroke: '#ffffff', ring: 'rgba(244, 63, 94, 0.28)' }
   }
-  if (audit.status === 'submitted' || audit.status === 'more_requested') {
-    return { fill: '#d97706', stroke: '#ffffff', ring: 'rgba(217, 119, 6, 0.28)' }
+  if (audit.status === 'submitted') {
+    return { fill: '#14b8a6', stroke: '#ffffff', ring: 'rgba(20, 184, 166, 0.28)' }
+  }
+  if (audit.status === 'more_requested') {
+    return { fill: '#f97316', stroke: '#ffffff', ring: 'rgba(249, 115, 22, 0.28)' }
   }
   if (audit.status === 'in_progress') {
-    return { fill: '#0284c7', stroke: '#ffffff', ring: 'rgba(2, 132, 199, 0.28)' }
+    return { fill: '#0ea5e9', stroke: '#ffffff', ring: 'rgba(14, 165, 233, 0.28)' }
   }
-  return { fill: '#475569', stroke: '#ffffff', ring: 'rgba(71, 85, 105, 0.25)' }
+  return { fill: '#94a3b8', stroke: '#ffffff', ring: 'rgba(148, 163, 184, 0.25)' }
 }
 
 function createClusterIcon(
@@ -885,7 +886,7 @@ export function ProjectMap({
                   <button
                     type="button"
                     onClick={() => onSelectProject(audit.audit_id)}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700"
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-slate-800"
                   >
                     <span>Inspect Project</span>
                     <ArrowRight className="h-3.5 w-3.5" />

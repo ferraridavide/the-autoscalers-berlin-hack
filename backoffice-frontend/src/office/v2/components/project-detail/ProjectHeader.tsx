@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Car,
   CheckCircle2,
-  Info,
   Loader2,
   MapPin,
   Phone,
@@ -120,7 +119,7 @@ export function ProjectHeader({
                   title="Property & audit info"
                   aria-label="Property and audit info"
                 >
-                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  <MapPin className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                   <span>{locationLabel}</span>
                 </button>
 
@@ -144,7 +143,7 @@ export function ProjectHeader({
                           }}
                           className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                         >
-                          <MapPin className="h-3 w-3 text-emerald-600" />
+                          <MapPin className="h-3 w-3 text-slate-600" />
                           Map
                         </button>
                       )}
@@ -160,7 +159,7 @@ export function ProjectHeader({
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-slate-400">Mode</span>
                         <span className="text-slate-700">
-                          {audit.mode === 'consultant' ? 'Consultant guided' : 'Homeowner self-serve'}
+                          {audit.mode === 'bulk_upload' ? 'Bulk after-visit upload' : 'Homeowner self-serve'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">

@@ -278,7 +278,7 @@ export function ProjectFlagsTab({
                                       pointId: resolved?.pointId,
                                     })
                                   }
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
                                 >
                                   <span>{resolved?.itemTitle ?? itemId}</span>
                                 </button>
@@ -305,9 +305,9 @@ export function ProjectFlagsTab({
                                         photoFile: ev.file ?? undefined,
                                       })
                                     }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
                                   >
-                                    <Camera className="h-3 w-3 text-emerald-600" />
+                                    <Camera className="h-3 w-3 text-slate-500" />
                                     <span className="max-w-[180px] truncate font-mono">
                                       {ev.file}
                                     </span>
@@ -325,12 +325,12 @@ export function ProjectFlagsTab({
                                       pointId: firstPointId,
                                     })
                                   }
-                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-800"
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
                                 >
                                   {ev.type === 'voice' ? (
-                                    <Mic className="h-3 w-3 text-indigo-500" />
+                                    <Mic className="h-3 w-3 text-slate-500" />
                                   ) : (
-                                    <MessageSquare className="h-3 w-3 text-indigo-500" />
+                                    <MessageSquare className="h-3 w-3 text-slate-500" />
                                   )}
                                   <span className="max-w-[240px] truncate">
                                     {ev.quote ? `“${ev.quote}”` : ev.type.replace(/_/g, ' ')}

@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from 'react'
 import { Navigate, useLocation } from 'react-router-dom'
-import { Loader2, Sun } from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import {
   AUTH_EXPIRED_EVENT,
   clearAuthSession,
@@ -194,11 +194,14 @@ export function RequireBackofficeAuth({ children }: { children: ReactNode }) {
   if (status === 'loading') {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 text-slate-600">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-sm">
-          <Sun className="h-5 w-5" />
-        </div>
+        <span
+          className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900 text-lg font-bold leading-none text-white shadow-sm"
+          style={{ fontFamily: 'ui-rounded, "SF Pro Rounded", system-ui, sans-serif' }}
+        >
+          R
+        </span>
         <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-900" />
           <span>Verifying session…</span>
         </div>
       </div>

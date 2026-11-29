@@ -328,7 +328,7 @@ export function ProjectConversationTab({
   const isAgentWorking = audit.session.agent.state === 'analyzing_input'
 
   return (
-    <div className="flex h-[calc(100vh-14.5rem)] min-h-[560px] max-h-[880px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
       {/* 1. WhatsApp-style Teal Chat Header */}
       <AgentStatusBar
         audit={audit}

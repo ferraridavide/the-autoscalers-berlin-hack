@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpDown,
+  Calendar,
   Check,
   Flag,
   LayoutDashboard,
@@ -18,6 +19,7 @@ import type { AuditStatus, AuditSummary } from '../../../api/contracts'
 import type { NavSection, ProjectFilters, ProjectSort } from '../types'
 import {
   extractCityOrStreet,
+  formatDateShort,
   getEffectiveChecklistTotal,
   getStatusMeta,
   isAuditClosed,
@@ -233,7 +235,7 @@ export function Sidebar({
             type="button"
             onClick={() => handleNav('dashboard')}
             title="SiteCheck · Solar & Site Ops"
-            className="flex min-w-0 items-center gap-2.5 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+            className="flex min-w-0 items-center gap-2.5 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30"
           >
             <span
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-base font-bold leading-none text-white shadow-xs"
@@ -468,14 +470,15 @@ export function Sidebar({
                   const { completed_points } = audit.checklist_summary
                   const total_points = getEffectiveChecklistTotal(audit.checklist_summary)
                   const flagCount = audit.flags_summary.high
+                  const createdLabel = formatDateShort(audit.created_at)
 
                   return (
                     <button
                       key={audit.audit_id}
                       type="button"
                       onClick={() => handleProjectClick(audit.audit_id)}
-                      title={`${audit.address} · ${statusMeta.label} (${completed_points}/${total_points})`}
-                      className={`group flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
+                      title={`${audit.address} · ${statusMeta.label} (${completed_points}/${total_points})${createdLabel !== '—' ? ` · Created ${createdLabel}` : ''}`}
+                      className={`group flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30 ${
                         isActive
                           ? 'bg-slate-900 text-white shadow-2xs'
                           : 'text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
@@ -510,6 +513,18 @@ export function Sidebar({
                               }`}
                             >
                               {subtitle}
+                            </p>
+                          </div>
+                        )}
+                        {createdLabel !== '—' && (
+                          <div className="mt-0.5 flex items-center gap-1">
+                            <Calendar className="h-3 w-3 shrink-0 text-slate-400" />
+                            <p
+                              className={`rsc-num truncate text-[10.5px] leading-snug ${
+                                isActive ? 'text-white/70' : 'text-slate-400'
+                              }`}
+                            >
+                              {createdLabel}
                             </p>
                           </div>
                         )}
@@ -632,7 +647,7 @@ export function Sidebar({
                   aria-expanded={logoutConfirmOpen}
                   title="Logout"
                   aria-label="Logout"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 cursor-pointer"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30 cursor-pointer"
                 >
                   <LogOut className="h-4 w-4" />
                 </button>
@@ -644,7 +659,7 @@ export function Sidebar({
                 onClick={onToggleCollapse}
                 title="Expand sidebar"
                 aria-label="Expand sidebar"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30"
               >
                 <PanelLeftOpen className="h-4 w-4" />
               </button>

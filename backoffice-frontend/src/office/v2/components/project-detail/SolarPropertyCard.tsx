@@ -210,9 +210,9 @@ export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyC
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60"
             >
               {enriching ? (
-                <Loader2 className="h-3 w-3 animate-spin text-emerald-600" />
+                <Loader2 className="h-3 w-3 animate-spin text-slate-600" />
               ) : (
-                <RefreshCw className="h-3 w-3 text-emerald-600" />
+                <RefreshCw className="h-3 w-3 text-slate-600" />
               )}
               {enriching ? 'Analyzing...' : 'Analyze Roof'}
             </button>
@@ -220,7 +220,7 @@ export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyC
         </div>
         <div className="mt-4 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 px-4 py-5 text-center">
           <p className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
-            {enriching && <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />}
+            {enriching && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-600" />}
             {enriching
               ? 'Fetching 3D LoD2 roof geometry, orthophoto & solar yield...'
               : 'Roof geometry & solar potential analysis is pending'}
@@ -335,15 +335,6 @@ export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyC
               {formatRoofShape(roof.roof_shape)}
             </span>
           )}
-          <span
-            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-              activeMetadata.status === 'ready'
-                ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/80'
-                : 'bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/80'
-            }`}
-          >
-            {activeMetadata.status === 'ready' ? 'Modeled' : 'Partial'}
-          </span>
           {auditId && getApiMode() === 'live' && (
             <button
               type="button"
@@ -526,7 +517,7 @@ export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyC
           </div>
           <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 ring-1 ring-inset ring-slate-200/70">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 transition-all duration-500"
+              className="h-full rounded-full bg-emerald-600 transition-all duration-500"
               style={{ width: `${utilizationPct ?? 0}%` }}
             />
           </div>
@@ -562,7 +553,7 @@ export function SolarPropertyCard({ auditId, metadata, address }: SolarPropertyC
         <div className="mt-3.5 rounded-lg border border-slate-200/80 bg-slate-50/40 p-3">
           <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-slate-700">
             <span className="inline-flex items-center gap-1.5">
-              <Ruler className="h-3.5 w-3.5 text-emerald-600" />
+              <Ruler className="h-3.5 w-3.5 text-slate-500" />
               3D Roof Planes ({segments.length})
             </span>
             <span className="font-normal text-slate-400">Angle · Facing · Sloped Area</span>

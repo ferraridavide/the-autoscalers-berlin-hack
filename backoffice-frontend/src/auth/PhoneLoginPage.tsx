@@ -111,7 +111,7 @@ export function PhoneLoginPage() {
               type="button"
               onClick={() => resetToPhone('live')}
               className={`rounded-full px-2.5 py-0.5 transition-colors cursor-pointer ${
-                apiMode === 'live' ? 'bg-emerald-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                apiMode === 'live' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Live
@@ -120,7 +120,7 @@ export function PhoneLoginPage() {
               type="button"
               onClick={() => resetToPhone('mock')}
               className={`rounded-full px-2.5 py-0.5 transition-colors cursor-pointer ${
-                apiMode === 'mock' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                apiMode === 'mock' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Mock
@@ -162,14 +162,14 @@ export function PhoneLoginPage() {
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="+49 151 2345 6789"
-                className="w-full rounded-xl border border-slate-300 bg-slate-50/70 py-2.5 pr-3 pl-9 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                className="w-full rounded-xl border border-slate-300 bg-slate-50/70 py-2.5 pr-3 pl-9 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </div>
 
             <button
               type="submit"
               disabled={busy || !phone.trim()}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <span>Send code</span>}
               {!busy && <ArrowRight className="h-4 w-4" />}
@@ -178,8 +178,8 @@ export function PhoneLoginPage() {
         ) : (
           <form onSubmit={(e) => void handleVerifyOtp(e)} className="space-y-3">
             {apiMode === 'mock' && (
-              <p className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs text-indigo-800">
-                Mock code: <code className="font-mono font-bold">{MOCK_OTP_CODE}</code>
+              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700">
+                Mock code: <code className="font-mono font-bold text-slate-900">{MOCK_OTP_CODE}</code>
               </p>
             )}
 
@@ -197,14 +197,14 @@ export function PhoneLoginPage() {
                 value={code}
                 onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
                 placeholder="123456"
-                className="w-full rounded-xl border border-slate-300 bg-slate-50/70 py-2.5 pr-3 pl-9 font-mono text-base tracking-[0.3em] text-slate-900 placeholder:tracking-normal placeholder:text-slate-400 focus:border-emerald-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                className="w-full rounded-xl border border-slate-300 bg-slate-50/70 py-2.5 pr-3 pl-9 font-mono text-base tracking-[0.3em] text-slate-900 placeholder:tracking-normal placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </div>
 
             <button
               type="submit"
               disabled={busy || code.length < 4}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <span>Verify &amp; Sign in</span>}
               {!busy && <ArrowRight className="h-4 w-4" />}
@@ -222,7 +222,7 @@ export function PhoneLoginPage() {
                 type="button"
                 disabled={busy || resendSeconds > 0}
                 onClick={() => void handleStartOtp()}
-                className="font-medium text-emerald-700 hover:text-emerald-900 disabled:text-slate-400 cursor-pointer"
+                className="font-medium text-slate-900 hover:underline underline-offset-2 disabled:text-slate-400 disabled:no-underline cursor-pointer"
               >
                 {resendSeconds > 0 ? `Resend (${resendSeconds}s)` : 'Resend'}
               </button>

@@ -12,9 +12,12 @@
   --rsc-text-primary: #0f172a;
   --rsc-text-secondary: #475569;
   --rsc-text-muted: #94a3b8;
-  --rsc-brand: #059669;
-  --rsc-brand-hover: #047857;
-  --rsc-brand-soft: #ecfdf5;
+  --rsc-brand: #0f172a;
+  --rsc-brand-hover: #1e293b;
+  --rsc-brand-soft: #f1f5f9;
+  --rsc-accent-success: #059669;
+  --rsc-accent-warning: #d97706;
+  --rsc-accent-danger: #e11d48;
 }
 
 @layer base {

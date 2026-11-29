@@ -8,7 +8,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sun,
 } from 'lucide-react'
 import { normalizePhoneNumber } from '../../api'
 import type { ApiMode, CreateAuditRequest } from '../../api/contracts'
@@ -349,8 +348,11 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
             >
               <Menu className="h-4 w-4" />
             </button>
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-600 text-white">
-              <Sun className="h-3.5 w-3.5" />
+            <span
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-slate-900 text-xs font-bold leading-none text-white"
+              style={{ fontFamily: 'ui-rounded, "SF Pro Rounded", system-ui, sans-serif' }}
+            >
+              R
             </span>
             <span className="truncate text-xs font-semibold text-slate-900">{mobileTitle}</span>
           </div>
@@ -368,7 +370,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
               type="button"
               onClick={() => setNewAuditOpen(true)}
               aria-label="New audit"
-              className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-semibold text-white hover:bg-emerald-700"
+              className="inline-flex h-8 items-center gap-1 rounded-lg bg-slate-900 px-2.5 text-xs font-semibold text-white hover:bg-slate-800"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>New</span>
@@ -487,7 +489,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
             <div className="rsc-scrollbar flex-1 overflow-y-auto">
               <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200/90 bg-white/95 px-6 py-3 backdrop-blur-xs">
                 <div className="flex items-center gap-2.5">
-                  <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 ring-1 ring-inset ring-indigo-200/80">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200/80">
                     <Box className="h-4 w-4" />
                   </span>
                   <div>
@@ -499,7 +501,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
                     </p>
                   </div>
                 </div>
-                <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
+                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
                   SparkJS 3DGS
                 </span>
               </div>
@@ -513,7 +515,7 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
             <div className="rsc-scrollbar flex-1 overflow-y-auto">
               <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200/90 bg-white/95 px-6 py-3 backdrop-blur-xs">
                 <div className="flex items-center gap-2.5">
-                  <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-50 text-sky-600 ring-1 ring-inset ring-sky-200/80">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200/80">
                     <Activity className="h-4 w-4" />
                   </span>
                   <div>
@@ -554,8 +556,8 @@ export function BackofficePlatform({ basePath = '/office' }: BackofficePlatformP
       <NewAuditModal
         open={newAuditOpen}
         onClose={() => setNewAuditOpen(false)}
-        onlinePhones={workspace.onlinePhones}
         onCreate={handleCreateAudit}
+        onUploadMedia={workspace.uploadMedia}
       />
 
       <ToastStack toasts={workspace.toasts} onDismiss={workspace.dismissToast} />

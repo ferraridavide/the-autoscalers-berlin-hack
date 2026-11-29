@@ -4,7 +4,6 @@ import {
   Camera,
   CheckCircle2,
   ChevronRight,
-  ClipboardList,
   Mic,
   MinusCircle,
   XCircle,
@@ -114,20 +113,13 @@ export function ProjectChecklistTab({
     return list
   }, [audit.checklist])
 
-  const nonSkippedCount = orderedPoints.filter((p) => p.verdict !== 'skipped').length
   const allOpen =
     orderedPoints.length > 0 && orderedPoints.every((p) => Boolean(openPoints[p.point_id]))
 
   return (
     <section className="space-y-3 pb-6">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <ClipboardList className="h-4 w-4 text-slate-500" />
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            Checklist ({nonSkippedCount})
-          </h3>
-        </div>
-        {orderedPoints.length > 0 && (
+      {orderedPoints.length > 0 && (
+        <div className="flex items-center justify-end">
           <button
             type="button"
             onClick={() => {
@@ -139,8 +131,8 @@ export function ProjectChecklistTab({
           >
             {allOpen ? 'Fold all' : 'Unfold all'}
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {orderedPoints.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
@@ -188,7 +180,7 @@ export function ProjectChecklistTab({
                 key={point.point_id}
                 data-point-id={point.point_id}
                 className={`bg-white transition-colors ${
-                  isHighlighted ? 'ring-2 ring-inset ring-emerald-500/60' : ''
+                  isHighlighted ? 'ring-2 ring-inset ring-slate-900/40 bg-slate-50/60' : ''
                 }`}
               >
                 <button
