@@ -5,7 +5,9 @@ import {
   Camera,
   Car,
   CheckCircle2,
+  ChevronRight,
   Code2,
+  Download,
   ExternalLink,
   FileText,
   Flag as FlagIcon,
@@ -15,6 +17,7 @@ import {
   Mic,
   RotateCcw,
   ShieldAlert,
+  X,
 } from 'lucide-react'
 import type { AuditDetail, Flag, FlagLevel } from '../../../../api/contracts'
 import type { ProjectNavigationIntent } from '../../types'
@@ -28,6 +31,8 @@ export interface ProjectFlagsTabProps {
   audit: AuditDetail
   onNavigateIntent: (intent: ProjectNavigationIntent) => void
   onOpenJsonModal: () => void
+  onExportCompleteJson?: () => Promise<void>
+  allStepsComplete?: boolean
   onRevertDecision?: () => Promise<void>
 }
 
@@ -70,10 +75,21 @@ export function ProjectFlagsTab({
   audit,
   onNavigateIntent,
   onOpenJsonModal,
+  onExportCompleteJson,
+  allStepsComplete = false,
   onRevertDecision,
 }: ProjectFlagsTabProps) {
   const [filter, setFilter] = useState<FlagFilter>('all')
+  const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({})
+  const [confirmDismissId, setConfirmDismissId] = useState<string | null>(null)
+  const [expandedProofIds, setExpandedProofIds] = useState<Record<string, boolean>>({})
   const [reverting, setReverting] = useState(false)
+  const [exporting, setExporting] = useState(false)
+
+  const visibleFlags = useMemo(
+    () => audit.flags.filter((flag) => !dismissedIds[flag.flag_id]),
+    [audit.flags, dismissedIds]
+  )
 
   const itemLookup = useMemo(() => {
     const map = new Map<string, { pointId: string; pointTitle: string; itemTitle: string }>()
@@ -94,22 +110,22 @@ export function ProjectFlagsTab({
     let medium = 0
     let low = 0
     let siteVisit = 0
-    for (const f of audit.flags) {
+    for (const f of visibleFlags) {
       if (f.level === 'high') high += 1
       else if (f.level === 'medium') medium += 1
       else low += 1
       if (f.needs_site_visit) siteVisit += 1
     }
-    return { total: audit.flags.length, high, medium, low, siteVisit }
-  }, [audit.flags])
+    return { total: visibleFlags.length, high, medium, low, siteVisit }
+  }, [visibleFlags])
 
   const filteredFlags = useMemo(() => {
-    return audit.flags.filter((flag) => {
+    return visibleFlags.filter((flag) => {
       if (filter === 'all') return true
       if (filter === 'site_visit') return flag.needs_site_visit
       return flag.level === filter
     })
-  }, [audit.flags, filter])
+  }, [visibleFlags, filter])
 
   const groupedFlags = useMemo(() => {
     const groups: Array<{ level: FlagLevel; items: Flag[] }> = [
@@ -127,7 +143,7 @@ export function ProjectFlagsTab({
   return (
     <div className="space-y-5">
       {/* Top Flag Telemetry & Filter Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-white px-4 py-3 shadow-2xs">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200/90 bg-white px-3 py-2 shadow-2xs">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
@@ -139,25 +155,39 @@ export function ProjectFlagsTab({
             ] as const
           ).map((pill) => {
             const active = filter === pill.key
+            const isRoseHighlight =
+              (pill.key === 'high' || pill.key === 'site_visit') && pill.count > 0 && !active
+            const isAmberHighlight = pill.key === 'medium' && pill.count > 0 && !active
             return (
               <button
                 key={pill.key}
                 type="button"
                 onClick={() => setFilter(pill.key)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                   active
-                    ? 'bg-slate-900 text-white'
-                    : 'bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    ? 'bg-slate-900 text-white shadow-xs'
+                    : isRoseHighlight
+                      ? 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200 hover:bg-rose-100/80'
+                      : isAmberHighlight
+                        ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200 hover:bg-amber-100/80'
+                        : 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
                 }`}
               >
+                {pill.key === 'all' && <FlagIcon className="h-3 w-3 opacity-80" />}
+                {pill.key === 'high' && <AlertOctagon className="h-3 w-3 opacity-85" />}
+                {pill.key === 'medium' && <AlertTriangle className="h-3 w-3 opacity-85" />}
+                {pill.key === 'low' && <Info className="h-3 w-3 opacity-80" />}
+                {pill.key === 'site_visit' && <Car className="h-3 w-3 opacity-85" />}
                 <span>{pill.label}</span>
                 <span
-                  className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
                     active
                       ? 'bg-white/20 text-white'
-                      : pill.key === 'high' && pill.count > 0
-                        ? 'bg-rose-100 text-rose-700'
-                        : 'bg-slate-200/80 text-slate-600'
+                      : isRoseHighlight
+                        ? 'bg-rose-200/75 text-rose-900'
+                        : isAmberHighlight
+                          ? 'bg-amber-200/75 text-amber-900'
+                          : 'bg-white text-slate-700'
                   }`}
                 >
                   {pill.count}
@@ -166,13 +196,6 @@ export function ProjectFlagsTab({
             )
           })}
         </div>
-
-        {counts.siteVisit > 0 && (
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700">
-            <Car className="h-3.5 w-3.5" />
-            Site Visit Flagged ({counts.siteVisit})
-          </span>
-        )}
       </div>
 
       {/* Severity-Grouped Flag Cards */}
@@ -221,12 +244,8 @@ export function ProjectFlagsTab({
                     return (
                       <article
                         key={flag.flag_id}
-                        className={`relative overflow-hidden rounded-xl border p-4 pl-5 shadow-2xs transition-colors hover:border-slate-300 ${meta.cardClass}`}
+                        className={`relative rounded-xl border p-4 shadow-2xs ${meta.cardClass}`}
                       >
-                        <span
-                          className={`absolute inset-y-0 left-0 w-1 ${meta.stripeClass}`}
-                          aria-hidden="true"
-                        />
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -243,28 +262,80 @@ export function ProjectFlagsTab({
                             )}
                           </div>
 
-                          {flag.guidance_url && (
-                            <a
-                              href={flag.guidance_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                          <div className="relative flex items-center">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmDismissId((prev) =>
+                                  prev === flag.flag_id ? null : flag.flag_id
+                                )
+                              }
+                              aria-expanded={confirmDismissId === flag.flag_id}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
                             >
-                              Guidance
-                              <ExternalLink className="h-3 w-3" />
-                            </a>
-                          )}
+                              <X className="h-3 w-3" />
+                              Dismiss
+                            </button>
+
+                            {confirmDismissId === flag.flag_id && (
+                              <div
+                                role="dialog"
+                                aria-label="Confirm dismiss flag"
+                                className="absolute top-full right-0 z-30 mt-1.5 w-52 rounded-xl border border-slate-200 bg-white p-2.5 shadow-lg"
+                              >
+                                <p className="text-[11px] font-medium text-slate-700">
+                                  Dismiss this flag?
+                                </p>
+                                <div className="mt-2 flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDismissId(null)}
+                                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDismissedIds((prev) => ({
+                                        ...prev,
+                                        [flag.flag_id]: true,
+                                      }))
+                                      setConfirmDismissId(null)
+                                    }}
+                                    className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                                  >
+                                    Dismiss
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         </div>
 
                         <p className="mt-2.5 text-sm leading-relaxed font-medium text-slate-900">
                           {flag.text}
+                          {flag.guidance_url && (
+                            <>
+                              {' '}
+                              <a
+                                href={flag.guidance_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 align-baseline text-xs font-semibold text-slate-600 underline decoration-slate-300 underline-offset-2 transition-colors hover:text-slate-900 hover:decoration-slate-500"
+                              >
+                                Guidance
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            </>
+                          )}
                         </p>
 
-                        {/* Affected Item Pills */}
+                        {/* Checklist Item Pills */}
                         {flag.item_ids.length > 0 && (
                           <div className="mt-3 flex flex-wrap items-center gap-1.5">
                             <span className="text-[11px] font-medium text-slate-400">
-                              Affected items:
+                              Checklist items:
                             </span>
                             {flag.item_ids.map((itemId) => {
                               const resolved = itemLookup.get(itemId)
@@ -287,57 +358,77 @@ export function ProjectFlagsTab({
                           </div>
                         )}
 
-                        {/* Clickable Evidence Chips */}
+                        {/* Collapsible Proof Chips (folded by default) */}
                         {flag.evidence.length > 0 && (
-                          <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5">
-                            <span className="text-[11px] font-medium text-slate-400">
-                              Evidence:
-                            </span>
-                            {flag.evidence.map((ev, idx) => {
-                              if (ev.type === 'photo' && ev.file) {
-                                return (
-                                  <button
-                                    key={`${ev.file}-${idx}`}
-                                    type="button"
-                                    onClick={() =>
-                                      onNavigateIntent({
-                                        tab: 'photos',
-                                        photoFile: ev.file ?? undefined,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
-                                  >
-                                    <Camera className="h-3 w-3 text-slate-500" />
-                                    <span className="max-w-[180px] truncate font-mono">
-                                      {ev.file}
-                                    </span>
-                                  </button>
-                                )
+                          <div className="mt-2.5 space-y-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedProofIds((prev) => ({
+                                  ...prev,
+                                  [flag.flag_id]: !prev[flag.flag_id],
+                                }))
                               }
-                              return (
-                                <button
-                                  key={`${ev.turn_id ?? ev.quote ?? idx}`}
-                                  type="button"
-                                  onClick={() =>
-                                    onNavigateIntent({
-                                      tab: 'conversation',
-                                      turnId: ev.turn_id ?? undefined,
-                                      pointId: firstPointId,
-                                    })
+                              aria-expanded={Boolean(expandedProofIds[flag.flag_id])}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 transition-colors hover:text-slate-700"
+                            >
+                              <ChevronRight
+                                className={`h-3 w-3 transition-transform ${
+                                  expandedProofIds[flag.flag_id] ? 'rotate-90' : ''
+                                }`}
+                              />
+                              <span>Proof ({flag.evidence.length})</span>
+                            </button>
+
+                            {expandedProofIds[flag.flag_id] && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {flag.evidence.map((ev, idx) => {
+                                  if (ev.type === 'photo' && ev.file) {
+                                    return (
+                                      <button
+                                        key={`${ev.file}-${idx}`}
+                                        type="button"
+                                        onClick={() =>
+                                          onNavigateIntent({
+                                            tab: 'photos',
+                                            photoFile: ev.file ?? undefined,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
+                                      >
+                                        <Camera className="h-3 w-3 text-slate-500" />
+                                        <span className="max-w-[180px] truncate font-mono">
+                                          {ev.file}
+                                        </span>
+                                      </button>
+                                    )
                                   }
-                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
-                                >
-                                  {ev.type === 'voice' ? (
-                                    <Mic className="h-3 w-3 text-slate-500" />
-                                  ) : (
-                                    <MessageSquare className="h-3 w-3 text-slate-500" />
-                                  )}
-                                  <span className="max-w-[240px] truncate">
-                                    {ev.quote ? `“${ev.quote}”` : ev.type.replace(/_/g, ' ')}
-                                  </span>
-                                </button>
-                              )
-                            })}
+                                  return (
+                                    <button
+                                      key={`${ev.turn_id ?? ev.quote ?? idx}`}
+                                      type="button"
+                                      onClick={() =>
+                                        onNavigateIntent({
+                                          tab: 'conversation',
+                                          turnId: ev.turn_id ?? undefined,
+                                          pointId: firstPointId,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900"
+                                    >
+                                      {ev.type === 'voice' ? (
+                                        <Mic className="h-3 w-3 text-slate-500" />
+                                      ) : (
+                                        <MessageSquare className="h-3 w-3 text-slate-500" />
+                                      )}
+                                      <span className="max-w-[240px] truncate">
+                                        {ev.quote ? `“${ev.quote}”` : ev.type.replace(/_/g, ' ')}
+                                      </span>
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                            )}
                           </div>
                         )}
                       </article>
@@ -463,19 +554,49 @@ export function ProjectFlagsTab({
             </dl>
           </div>
 
-          <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3.5">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3.5">
             <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500">
               <FlagIcon className="h-3.5 w-3.5 text-slate-400" />
-              Checklist Output + Full Audit JSON
+              {allStepsComplete
+                ? 'All audit steps complete · Ready for full JSON export'
+                : 'Checklist Output + Full Audit JSON'}
             </span>
-            <button
-              type="button"
-              onClick={onOpenJsonModal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
-            >
-              <Code2 className="h-3.5 w-3.5" />
-              Inspect Raw JSON
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenJsonModal}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                  allStepsComplete && onExportCompleteJson
+                    ? 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    : 'bg-slate-900 text-white hover:bg-slate-800'
+                }`}
+              >
+                <Code2 className="h-3.5 w-3.5" />
+                Inspect Raw JSON
+              </button>
+              {allStepsComplete && onExportCompleteJson && (
+                <button
+                  type="button"
+                  disabled={exporting}
+                  onClick={async () => {
+                    setExporting(true)
+                    try {
+                      await onExportCompleteJson()
+                    } finally {
+                      setExporting(false)
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {exporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  Export Complete JSON
+                </button>
+              )}
+            </div>
           </div>
         </section>
       </div>
