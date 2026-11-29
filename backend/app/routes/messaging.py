@@ -24,6 +24,7 @@ from fastapi import (
 )
 from pydantic import ValidationError
 
+from app.config import DEMO_HOMEOWNER_PHONES, DEMO_HOMEOWNER_TEST_CASES
 from app.deps import (
     HOMEOWNER_COOKIE_NAME,
     ActorContext,
@@ -59,6 +60,9 @@ from app.store.object_store import DISALLOWED_UPLOAD_EXTENSIONS
 from app.telemetry import emit_security_event
 from app.models import (
     ChatMessage,
+    DemoHomeownerCase,
+    DemoHomeownerCasesResponse,
+    DemoHomeownerLoginRequest,
     HomeTourVideoUploadResponse,
     MessageListResponse,
     MessageSender,
@@ -221,6 +225,150 @@ def register_messaging(
         samesite="lax",
         secure=is_https,
         path="/",
+    )
+    ws_url = (
+        f"/ws/messaging?phone={quote(homeowner.phone_number, safe='')}"
+        f"&token={quote(homeowner.session_token, safe='')}"
+    )
+    return RegisterMessagingResponse(
+        homeowner_id=homeowner.homeowner_id,
+        phone_number=homeowner.phone_number,
+        display_name=homeowner.display_name,
+        session_token=homeowner.session_token,
+        ws_url=ws_url,
+        threads=threads,
+    )
+
+
+def _format_demo_case_tag(mode: str, status: str | None, fallback: str) -> str:
+    mode_label = "Bulk upload" if mode == "bulk_upload" else "Self-audit"
+    if not status:
+        return fallback
+    status_labels = {
+        "pending_contact": "Pending",
+        "in_progress": "In progress",
+        "submitted": "Submitted",
+        "more_requested": "Follow-up",
+        "approved": "Approved",
+        "call": "Call scheduled",
+        "call_confirmed": "Call confirmed",
+        "call_rejected": "Call declined",
+        "visit": "Site visit",
+    }
+    return f"{mode_label} · {status_labels.get(status, status)}"
+
+
+@router.get("/api/v1/messaging/demo-cases", response_model=DemoHomeownerCasesResponse)
+def list_demo_homeowner_cases(
+    response: Response,
+    container: AppContainer = Depends(get_container),
+) -> DemoHomeownerCasesResponse:
+    """List allowlisted seeded test-case accounts for 1-click demo login in client chat."""
+    response.headers["Cache-Control"] = "no-store"
+    if not container.settings.demo_auth_skip_enabled:
+        return DemoHomeownerCasesResponse(enabled=False, cases=[])
+
+    online = container.hub.online_phones()
+    cases: list[DemoHomeownerCase] = []
+    for preset in DEMO_HOMEOWNER_TEST_CASES:
+        phone = preset["phone_number"]
+        threads = container.store.list_threads_for_phone(phone, online_phones=online)
+        latest_audit = (
+            container.store.get_installation(threads[0].audit_id, online_phones=online)
+            if threads
+            else None
+        )
+        mode = latest_audit.mode if latest_audit is not None else preset["mode"]
+        status = latest_audit.status if latest_audit is not None else None
+        cases.append(
+            DemoHomeownerCase(
+                phone_number=phone,
+                display_name=(
+                    (latest_audit.homeowner_name if latest_audit else None)
+                    or preset["display_name"]
+                ),
+                address=(
+                    (latest_audit.address if latest_audit else None)
+                    or preset["address"]
+                ),
+                mode=mode,  # type: ignore[arg-type]
+                tag=_format_demo_case_tag(mode, status, preset["tag"]),
+                status=status,
+                home_tour_status=threads[0].home_tour_status if threads else "locked",
+                thread_count=len(threads),
+            )
+        )
+    return DemoHomeownerCasesResponse(enabled=True, cases=cases)
+
+
+@router.post("/api/v1/messaging/demo-login", response_model=RegisterMessagingResponse)
+def demo_homeowner_login(
+    req: DemoHomeownerLoginRequest,
+    request: Request,
+    response: Response,
+    container: AppContainer = Depends(get_container),
+) -> RegisterMessagingResponse:
+    """Sign directly into an allowlisted seeded test-case homeowner inbox when demo mode is enabled."""
+    normalized = normalize_phone_number(req.phone_number)
+    if not container.settings.demo_auth_skip_enabled:
+        emit_security_event(
+            "messaging.demo_login_disabled",
+            outcome="denied",
+            actor=normalized or "anonymous",
+            detail="Homeowner demo login attempted while RSC_DEMO_AUTH_SKIP is disabled",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Demo login is disabled.",
+        )
+
+    preset = next(
+        (tc for tc in DEMO_HOMEOWNER_TEST_CASES if tc["phone_number"] == normalized),
+        None,
+    )
+    if preset is None or normalized not in DEMO_HOMEOWNER_PHONES:
+        emit_security_event(
+            "messaging.demo_login_denied",
+            outcome="denied",
+            actor=normalized or "anonymous",
+            detail="Homeowner demo login attempted for non-allowlisted phone number",
+            metadata={"target_phone": normalized},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Phone number is not an enabled demo test case.",
+        )
+
+    with _REGISTER_LOCK:
+        existing = container.store.get_homeowner_by_phone(normalized)
+        resolved_name = (
+            existing.display_name
+            if existing is not None and existing.display_name
+            else preset["display_name"]
+        )
+        homeowner = container.store.upsert_homeowner(normalized, resolved_name)
+        threads = container.store.list_threads_for_phone(
+            homeowner.phone_number, online_phones=container.hub.online_phones()
+        )
+
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        key=HOMEOWNER_COOKIE_NAME,
+        value=homeowner.session_token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+    emit_security_event(
+        "messaging.demo_login_success",
+        outcome="ok",
+        actor=homeowner.phone_number,
+        metadata={"homeowner_id": homeowner.homeowner_id, "thread_count": len(threads)},
     )
     ws_url = (
         f"/ws/messaging?phone={quote(homeowner.phone_number, safe='')}"

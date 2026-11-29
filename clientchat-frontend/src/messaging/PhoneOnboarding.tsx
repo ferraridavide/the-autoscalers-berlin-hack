@@ -2,6 +2,8 @@ import { useState, type FormEvent } from 'react'
 import {
   ArrowRight,
   ExternalLink,
+  Loader2,
+  MapPin,
   MessageCircle,
   Phone,
   ShieldCheck,
@@ -9,7 +11,7 @@ import {
   Sparkles,
   User,
 } from 'lucide-react'
-import type { ApiMode } from '../api'
+import type { ApiMode, DemoHomeownerCase } from '../api'
 import { generateRandomGermanPhone } from './formatters'
 
 function resolveBackofficeUrl(): string {
@@ -27,31 +29,22 @@ interface PhoneOnboardingProps {
   apiMode: ApiMode
   isRegistering: boolean
   error: string | null
+  demoCases: DemoHomeownerCase[]
+  loadingDemoCases: boolean
   onSwitchApiMode: (mode: ApiMode) => void
   onSubmit: (phoneNumber: string, displayName?: string) => Promise<void>
+  onSelectDemoCase: (phoneNumber: string) => Promise<void>
 }
-
-const DEMO_PRESETS = [
-  {
-    label: 'Fam. Becker',
-    tag: 'Active retake chat',
-    phone: '+49 151 0000 1001',
-    name: 'Fam. Becker',
-  },
-  {
-    label: 'Herr Hoffmann',
-    tag: 'Pending invite',
-    phone: '+49 151 0000 3003',
-    name: 'Herr Hoffmann',
-  },
-]
 
 export function PhoneOnboarding({
   apiMode,
   isRegistering,
   error,
+  demoCases,
+  loadingDemoCases,
   onSwitchApiMode,
   onSubmit,
+  onSelectDemoCase,
 }: PhoneOnboardingProps) {
   const [phone, setPhone] = useState(() => generateRandomGermanPhone())
   const [displayName, setDisplayName] = useState('')
@@ -175,34 +168,62 @@ export function PhoneOnboarding({
               </button>
             </form>
 
-            {/* Quick demo presets when in mock mode */}
-            {apiMode === 'mock' && (
-              <div className="pt-2 border-t border-slate-100 space-y-2.5">
-                <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                  Quick demo presets (Mock Mode)
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {DEMO_PRESETS.map((preset) => (
-                    <button
-                      key={preset.phone}
-                      type="button"
-                      onClick={() => void onSubmit(preset.phone, preset.name)}
-                      className="text-left rounded-xl border border-slate-200 hover:border-emerald-400 hover:bg-emerald-50/50 p-3 transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-sm font-semibold text-slate-900">{preset.label}</span>
-                        <span className="text-[10px] font-semibold rounded-full bg-emerald-100 text-emerald-800 px-2 py-0.5">
-                          {preset.tag}
-                        </span>
-                      </div>
-                      <p className="text-xs font-mono text-slate-500 mt-1">{preset.phone}</p>
-                    </button>
-                  ))}
+            {/* Seeded test-case accounts (works in both Live WS and Mock modes) */}
+            {(loadingDemoCases || demoCases.length > 0) && (
+              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+                    <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+                    Test-case homeowner accounts ({apiMode === 'live' ? 'Live DB' : 'Mock'})
+                  </p>
+                  {loadingDemoCases && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                  )}
                 </div>
+
+                {demoCases.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {demoCases.map((preset) => (
+                      <button
+                        key={preset.phone_number}
+                        type="button"
+                        disabled={isRegistering}
+                        onClick={() => void onSelectDemoCase(preset.phone_number)}
+                        className="text-left rounded-xl border border-slate-200 hover:border-[#00a884] hover:bg-emerald-50/50 disabled:opacity-60 p-3 transition-colors cursor-pointer space-y-1"
+                      >
+                        <div className="flex items-start justify-between gap-1.5">
+                          <span className="text-sm font-semibold text-slate-900 leading-tight">
+                            {preset.display_name}
+                          </span>
+                          <span
+                            className={`shrink-0 text-[10px] font-semibold rounded-full px-2 py-0.5 ${
+                              preset.mode === 'bulk_upload'
+                                ? 'bg-indigo-100 text-indigo-800'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {preset.tag}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 inline-flex items-center gap-1 truncate max-w-full">
+                          <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className="truncate">{preset.address}</span>
+                        </p>
+                        <div className="flex items-center justify-between gap-1 pt-0.5">
+                          <p className="text-xs font-mono text-slate-500">{preset.phone_number}</p>
+                          {preset.home_tour_status === 'prompted' && (
+                            <span className="text-[10px] font-semibold rounded-full bg-teal-100 text-teal-800 px-1.5 py-0.5">
+                              POV video
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 <p className="text-[11px] text-slate-500">
-                  Tip: Using a fresh random number automatically simulates an incoming installer site
-                  check after ~1.5s, or open{' '}
+                  Click any test case to sign directly into their homeowner chat, or open{' '}
                   <a
                     href={BACKOFFICE_URL}
                     target="_blank"
@@ -211,7 +232,7 @@ export function PhoneOnboarding({
                   >
                     Back Office <ExternalLink className="w-3 h-3" />
                   </a>{' '}
-                  in a second tab to contact this phone live.
+                  in a second tab to manage audits live.
                 </p>
               </div>
             )}

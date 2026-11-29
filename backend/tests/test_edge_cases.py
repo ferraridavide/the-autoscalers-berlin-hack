@@ -1429,3 +1429,131 @@ def test_pii_masking_variants_false_positive_guards_and_span_exception() -> None
     assert "error.message" in attrs
     assert "98234410" not in attrs["error.message"]
     assert "DE89370400440532013000" not in attrs["error.message"]
+
+
+def test_mirror_filled_items_preserves_not_applicable_items() -> None:
+    all_items = load_checklist_items()
+    items_by_id = {i.id: i for i in all_items}
+    mirror_map = build_mirror_map(all_items)
+
+    mirrored = mirror_filled_items(
+        {
+            "grid_hp_meter_number": FilledItem(
+                item_id="grid_hp_meter_number",
+                value="1ESY1111111111",
+                display_value="1ESY1111111111",
+                status="complete",
+                source="ai",
+            ),
+            "grid_pv_meter_number": FilledItem(
+                item_id="grid_pv_meter_number",
+                value=None,
+                display_value="Not applicable",
+                status="not_applicable",
+                source="ai",
+            ),
+        },
+        items_by_id,
+        mirror_map,
+    )
+    assert mirrored["grid_pv_meter_number"].status == "not_applicable"
+    assert mirrored["grid_pv_meter_number"].value is None
+    assert mirrored["grid_pv_meter_number"].source == "ai"
+
+    # A not_applicable source with a stale value must also never mirror onto an active target
+    mirrored_stale = mirror_filled_items(
+        {
+            "grid_pv_meter_number": FilledItem(
+                item_id="grid_pv_meter_number",
+                value="1ESY9999999999",
+                status="not_applicable",
+                source="ai",
+            ),
+        },
+        items_by_id,
+        mirror_map,
+    )
+    assert "grid_hp_meter_number" not in mirrored_stale
+
+
+def test_extract_passage_dimensions_self_correction_respects_dimension_keywords() -> None:
+    # Height correction below 140 cm must NOT be misfiled as width
+    w, h, sup = _extract_passage_dimensions("Height is 150 cm... no, 135 cm")
+    assert (w, h) == (None, 135)
+    assert sup
+
+    w2, h2, _ = _extract_passage_dimensions("150 cm high... wait, actually 130 cm")
+    assert (w2, h2) == (None, 130)
+
+    w3, h3, _ = _extract_passage_dimensions("76 cm wide and height is 150 cm... no, 135 cm")
+    assert (w3, h3) == (76, 135)
+
+    # Width correction above 140 cm with explicit width keyword must stay width
+    w4, h4, _ = _extract_passage_dimensions("80 cm wide... actually 145 cm wide")
+    assert (w4, h4) == (145, None)
+
+    # Both width and height self-corrected in one utterance
+    w5, h5, _ = _extract_passage_dimensions("80 cm wide... no, 74 cm and 150 cm high... wait, 135 cm")
+    assert (w5, h5) == (74, 135)
+
+    # Bare self-correction without keywords still falls back to magnitude
+    w6, h6, _ = _extract_passage_dimensions("eighty... no, 76")
+    assert (w6, h6) == (76, None)
+
+
+def test_mixed_fuses_flag_matches_not_sure_derivation() -> None:
+    from app.checklist.derive import derive_meter_cabinet_replacement
+
+    mixed_cab = PhotoCheck(
+        file="mixed_only.jpg",
+        sha="sha_mixed_only",
+        on_target=True,
+        clear=True,
+        quality=PhotoQuality(blur=300.0, brightness=140.0),
+        observations=[Observation(key="fuse_type", value="mixed", confidence=0.88)],
+    )
+    derived = derive_meter_cabinet_replacement([mixed_cab])
+    assert derived is not None
+    assert derived.value == "not_sure"
+
+    pts_mixed = {
+        "pv_meter_cabinet": PointCheck(
+            point_id="pv_meter_cabinet",
+            title="Cabinet",
+            verdict="complete",
+            items={"pv_meter_cabinet_replacement": derived},
+            photo_checks=[mixed_cab],
+        )
+    }
+    flags = evaluate_flags(pts_mixed, allow_live_tavily=False)
+    old_flag = next(f for f in flags if f.flag_id == "flag_old_meter_cabinet")
+    assert old_flag.level == "medium"
+    assert "uncertain" in old_flag.text.lower()
+    assert "replacement likely" not in old_flag.text.lower()
+
+    # Definitive trigger (e.g. wooden board alongside mixed fuses) stays high / likely
+    wood_cab = PhotoCheck(
+        file="mixed_wood.jpg",
+        sha="sha_mixed_wood",
+        on_target=True,
+        clear=True,
+        quality=PhotoQuality(blur=300.0, brightness=140.0),
+        observations=[
+            Observation(key="fuse_type", value="mixed", confidence=0.88),
+            Observation(key="board_material", value="wood", confidence=0.92),
+        ],
+    )
+    flags_def = evaluate_flags(
+        {
+            "pv_meter_cabinet": PointCheck(
+                point_id="pv_meter_cabinet",
+                title="Cabinet",
+                verdict="complete",
+                photo_checks=[wood_cab],
+            )
+        },
+        allow_live_tavily=False,
+    )
+    def_flag = next(f for f in flags_def if f.flag_id == "flag_old_meter_cabinet")
+    assert def_flag.level == "high"
+    assert "replacement likely" in def_flag.text.lower()

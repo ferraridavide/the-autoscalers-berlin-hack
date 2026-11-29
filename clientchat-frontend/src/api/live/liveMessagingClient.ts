@@ -4,6 +4,7 @@
  */
 
 import type {
+  DemoHomeownerCasesResponse,
   HomeTourVideoUploadResponse,
   MediaUploadResponse,
   MessageListResponse,
@@ -58,14 +59,53 @@ export class LiveMessagingClient implements MessagingClient {
     return () => this.statusHandlers.delete(handler)
   }
 
-  async register(phoneNumber: string, displayName?: string): Promise<RegisterMessagingResponse> {
+  async register(
+    phoneNumber: string,
+    displayName?: string,
+    sessionToken?: string
+  ): Promise<RegisterMessagingResponse> {
+    const tokenToSend = sessionToken ?? this.sessionToken
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (tokenToSend) headers['X-Homeowner-Token'] = tokenToSend
     const res = await fetch(`${this.apiBase}/api/v1/messaging/register`, {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ phone_number: phoneNumber, display_name: displayName ?? null }),
     })
     if (!res.ok) throw new Error(`Register failed (${res.status}): ${await res.text()}`)
+    const data = (await res.json()) as RegisterMessagingResponse
+    this.sessionToken = data.session_token
+    return data
+  }
+
+  async listDemoCases(): Promise<DemoHomeownerCasesResponse> {
+    const res = await fetch(`${this.apiBase}/api/v1/messaging/demo-cases`, {
+      credentials: 'same-origin',
+    })
+    if (!res.ok) {
+      return { enabled: false, cases: [] }
+    }
+    return (await res.json()) as DemoHomeownerCasesResponse
+  }
+
+  async demoLogin(phoneNumber: string): Promise<RegisterMessagingResponse> {
+    const res = await fetch(`${this.apiBase}/api/v1/messaging/demo-login`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: phoneNumber }),
+    })
+    if (!res.ok) {
+      let detail = await res.text()
+      try {
+        const parsed = JSON.parse(detail) as { detail?: string }
+        if (parsed.detail) detail = parsed.detail
+      } catch {
+        // Keep raw body
+      }
+      throw new Error(`Demo login failed (${res.status}): ${detail}`)
+    }
     const data = (await res.json()) as RegisterMessagingResponse
     this.sessionToken = data.session_token
     return data

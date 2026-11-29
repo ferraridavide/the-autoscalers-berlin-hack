@@ -7,6 +7,7 @@ import {
   setApiMode,
   type ApiMode,
   type ChatAttachment,
+  type DemoHomeownerCase,
   type HomeTourVideoUploadResponse,
   type MediaUploadResponse,
   type MessagingClient,
@@ -68,6 +69,24 @@ function savePersistedSession(session: PersistedSession | null): void {
   }
 }
 
+const DELIVERY_STATUS_RANK: Record<string, number> = {
+  sending: 0,
+  sent: 1,
+  processing: 2,
+  delivered: 3,
+  read: 4,
+}
+
+function pickNewerDeliveryStatus(
+  existing: UiChatMessage['delivery_status'],
+  incoming: UiChatMessage['delivery_status']
+): UiChatMessage['delivery_status'] {
+  if (incoming === 'failed' || existing === 'failed') return incoming
+  const existingRank = DELIVERY_STATUS_RANK[existing] ?? -1
+  const incomingRank = DELIVERY_STATUS_RANK[incoming] ?? -1
+  return incomingRank >= existingRank ? incoming : existing
+}
+
 function mergeHistoryMessages(
   existing: UiChatMessage[],
   serverHistory: UiChatMessage[]
@@ -83,7 +102,17 @@ function mergeHistoryMessages(
 
   for (const msg of serverHistory) {
     const prev = existingById.get(msg.message_id)
-    result.push(prev ? { ...prev, ...msg } : msg)
+    result.push(
+      prev
+        ? {
+            ...prev,
+            ...msg,
+            delivery_status: pickNewerDeliveryStatus(prev.delivery_status, msg.delivery_status),
+            photo_verdict: msg.photo_verdict ?? prev.photo_verdict,
+            photo_verdict_reason: msg.photo_verdict_reason ?? prev.photo_verdict_reason,
+          }
+        : msg
+    )
     seenIds.add(msg.message_id)
     if (msg.client_msg_id) seenClientIds.add(msg.client_msg_id)
   }
@@ -139,6 +168,8 @@ export function useMessagingSession() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
   const [isRegistering, setIsRegistering] = useState(false)
   const [isStartingAudit, setIsStartingAudit] = useState(false)
+  const [demoCases, setDemoCases] = useState<DemoHomeownerCase[]>([])
+  const [loadingDemoCases, setLoadingDemoCases] = useState(false)
   const [autoPlayVoice, setAutoPlayVoice] = useState<boolean>(() => loadAutoPlayPref())
 
   const toggleAutoPlayVoice = useCallback(() => {
@@ -157,28 +188,48 @@ export function useMessagingSession() {
   const serverClockOffsetMsRef = useRef<number>(0)
   const activeThreadIdRef = useRef<string | null>(activeThreadId)
   activeThreadIdRef.current = activeThreadId
+  const loadSeqRef = useRef<number>(0)
+  const latestThreadLoadSeqRef = useRef<Record<string, number>>({})
 
   const loadThreadMessages = useCallback(async (threadId: string) => {
     const client = clientRef.current
     if (!client) return
+    const reqSeq = ++loadSeqRef.current
+    latestThreadLoadSeqRef.current[threadId] = reqSeq
     setLoadingMessagesThreadId(threadId)
     try {
       const res = await client.getMessages(threadId)
+      if (
+        clientRef.current !== client ||
+        latestThreadLoadSeqRef.current[threadId] !== reqSeq
+      ) {
+        return
+      }
       setMessagesByThread((prev) => ({
         ...prev,
         [threadId]: mergeHistoryMessages(prev[threadId] ?? [], res.messages),
       }))
-      const lastMsg = res.messages[res.messages.length - 1]
-      if (lastMsg && lastMsg.sender.role !== 'homeowner') {
-        client.markRead(threadId, lastMsg.message_id)
+      if (activeThreadIdRef.current === threadId) {
+        const lastMsg = res.messages[res.messages.length - 1]
+        if (lastMsg && lastMsg.sender.role !== 'homeowner') {
+          client.markRead(threadId, lastMsg.message_id)
+        }
+        setThreads((prev) =>
+          prev.map((t) => (t.thread_id === threadId ? { ...t, unread_count: 0 } : t))
+        )
       }
-      setThreads((prev) =>
-        prev.map((t) => (t.thread_id === threadId ? { ...t, unread_count: 0 } : t))
-      )
     } catch (err) {
+      if (
+        clientRef.current !== client ||
+        latestThreadLoadSeqRef.current[threadId] !== reqSeq
+      ) {
+        return
+      }
       setErrorBanner(err instanceof Error ? err.message : 'Failed to load messages')
     } finally {
-      setLoadingMessagesThreadId((curr) => (curr === threadId ? null : curr))
+      if (latestThreadLoadSeqRef.current[threadId] === reqSeq) {
+        setLoadingMessagesThreadId((curr) => (curr === threadId ? null : curr))
+      }
     }
   }, [])
 
@@ -202,6 +253,7 @@ export function useMessagingSession() {
           setThreads(sorted)
           if (sorted.length > 0 && !activeThreadIdRef.current) {
             const firstId = sorted[0].thread_id
+            activeThreadIdRef.current = firstId
             setActiveThreadId(firstId)
             void loadThreadMessages(firstId)
           } else if (activeThreadIdRef.current) {
@@ -326,6 +378,34 @@ export function useMessagingSession() {
     [loadThreadMessages]
   )
 
+  // Fetch allowlisted test-case demo accounts when on the login screen
+  useEffect(() => {
+    if (session) return
+    let cancelled = false
+    const client = createMessagingClient(apiMode)
+    if (!client.listDemoCases) {
+      setDemoCases([])
+      return
+    }
+    setLoadingDemoCases(true)
+    void client
+      .listDemoCases()
+      .then((res) => {
+        if (!cancelled) {
+          setDemoCases(res.enabled ? res.cases : [])
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDemoCases([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDemoCases(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [session, apiMode])
+
   // Connect / reconnect when session or apiMode changes
   useEffect(() => {
     if (!session) {
@@ -345,7 +425,11 @@ export function useMessagingSession() {
     void (async () => {
       try {
         // Ensure registration is valid in the active client (especially after reload or mode switch)
-        const reg = await client.register(session.phoneNumber, session.displayName)
+        const reg = await client.register(
+          session.phoneNumber,
+          session.displayName,
+          session.sessionToken
+        )
         if (cancelled) return
         setThreads(reg.threads)
         client.connect(reg.phone_number, reg.session_token)
@@ -371,11 +455,45 @@ export function useMessagingSession() {
     }
   }, [session, apiMode, handleServerEvent])
 
+  const loginWithDemoCase = useCallback(
+    async (rawPhone: string) => {
+      const normalized = normalizePhoneNumber(rawPhone)
+      setIsRegistering(true)
+      setErrorBanner(null)
+      try {
+        const tempClient = createMessagingClient(apiMode)
+        const res = tempClient.demoLogin
+          ? await tempClient.demoLogin(normalized)
+          : await tempClient.register(normalized)
+        const nextSession: PersistedSession = {
+          phoneNumber: res.phone_number,
+          displayName: res.display_name || `Homeowner ${res.phone_number.slice(-4)}`,
+          sessionToken: res.session_token,
+          homeownerId: res.homeowner_id,
+        }
+        savePersistedSession(nextSession)
+        setThreads(res.threads)
+        setActiveThreadId(res.threads[0]?.thread_id ?? null)
+        setSession(nextSession)
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to sign in to test case')
+      } finally {
+        setIsRegistering(false)
+      }
+    },
+    [apiMode]
+  )
+
   const loginWithPhone = useCallback(
     async (rawPhone: string, displayName?: string) => {
       const normalized = normalizePhoneNumber(rawPhone)
       if (!normalized || normalized.length < 4) {
         setErrorBanner('Please enter a valid phone number (at least 4 digits).')
+        return
+      }
+      // If the entered phone matches one of the allowlisted demo test cases, use demoLogin seamlessly.
+      if (demoCases.some((c) => normalizePhoneNumber(c.phone_number) === normalized)) {
+        await loginWithDemoCase(normalized)
         return
       }
       setIsRegistering(true)
@@ -399,10 +517,13 @@ export function useMessagingSession() {
         setIsRegistering(false)
       }
     },
-    [apiMode]
+    [apiMode, demoCases, loginWithDemoCase]
   )
 
   const logout = useCallback(() => {
+    loadSeqRef.current += 1
+    latestThreadLoadSeqRef.current = {}
+    activeThreadIdRef.current = null
     clientRef.current?.disconnect()
     savePersistedSession(null)
     setSession(null)
@@ -416,6 +537,9 @@ export function useMessagingSession() {
   }, [])
 
   const switchApiMode = useCallback((nextMode: ApiMode) => {
+    loadSeqRef.current += 1
+    latestThreadLoadSeqRef.current = {}
+    activeThreadIdRef.current = null
     setApiMode(nextMode)
     setApiModeState(nextMode)
     setThreads([])
@@ -427,6 +551,7 @@ export function useMessagingSession() {
 
   const selectThread = useCallback(
     (threadId: string | null) => {
+      activeThreadIdRef.current = threadId
       setActiveThreadId(threadId)
       if (threadId) {
         setToasts((prev) => prev.filter((t) => t.thread.thread_id !== threadId))
@@ -654,7 +779,10 @@ export function useMessagingSession() {
     toasts,
     errorBanner,
     clearError: () => setErrorBanner(null),
+    demoCases,
+    loadingDemoCases,
     loginWithPhone,
+    loginWithDemoCase,
     logout,
     selectThread,
     uploadMedia,

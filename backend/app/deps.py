@@ -314,14 +314,16 @@ def require_authenticated_session(
     return validated
 
 
-def require_backoffice_user(
+def _require_backoffice_user(
     request: Request,
-    container: AppContainer = Depends(get_container),
+    container: AppContainer,
+    *,
+    allow_query: bool,
 ) -> UserRecord | None:
-    """Require an authenticated and authorized backoffice user when `settings.auth_required` is enabled."""
+    """Validate a backoffice session and enforce backoffice authorization."""
     if not container.settings.auth_required:
         return None
-    raw_token = extract_bearer_token(request, allow_query=False)
+    raw_token = extract_bearer_token(request, allow_query=allow_query)
     if not raw_token:
         raise HTTPException(
             status_code=401,
@@ -349,6 +351,14 @@ def require_backoffice_user(
             detail="Backoffice authorization required.",
         )
     return user
+
+
+def require_backoffice_user(
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> UserRecord | None:
+    """Require an authenticated and authorized backoffice user when `settings.auth_required` is enabled."""
+    return _require_backoffice_user(request, container, allow_query=False)
 
 
 def require_backoffice_user_or_query_token(
@@ -356,36 +366,7 @@ def require_backoffice_user_or_query_token(
     container: AppContainer = Depends(get_container),
 ) -> UserRecord | None:
     """Same as `require_backoffice_user`, also accepting `?token=` for EventSource/asset loads."""
-    if not container.settings.auth_required:
-        return None
-    raw_token = extract_bearer_token(request, allow_query=True)
-    if not raw_token:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required. Sign in with your phone number via Vonage 2FA.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    validated = container.store.validate_user_session(raw_token)
-    if validated is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Session expired or invalid. Please sign in again.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    user = validated[0]
-    if not is_backoffice_user(user, container.settings):
-        emit_security_event(
-            "auth.backoffice_forbidden",
-            outcome="denied",
-            actor=user.phone_number,
-            detail="Authenticated non-backoffice user denied backoffice route access",
-            metadata={"user_id": user.user_id, "path": request.url.path},
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="Backoffice authorization required.",
-        )
-    return user
+    return _require_backoffice_user(request, container, allow_query=True)
 
 
 def validate_backoffice_ws_user(

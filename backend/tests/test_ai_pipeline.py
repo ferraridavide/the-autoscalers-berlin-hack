@@ -401,6 +401,55 @@ def test_pre_transcribed_voice_memo_skips_duplicate_stt_and_ignores_pdf(tmp_path
     assert res2.audit_status == "submitted"
     assert res2.updated_points["hp_indoor_passage"].items["hp_narrowest_passage"].value == "76 cm wide x 185 cm high"
 
+    # Case 3: Multi-audio message with 1 already-transcribed clip + 1 untranscribed clip
+    # must ONLY transcribe the untranscribed clip (no duplicate STT or duplicated text).
+    audit3 = _make_audit(ordered_point_ids=["hp_indoor_passage"])
+    _apply_result(audit3, asyncio.run(agent.start_session(audit3)))
+    clip1 = tmp_path / "med_clip_1.wav"
+    clip2 = tmp_path / "med_clip_2.wav"
+    clip1.write_bytes(b"RIFF0000WAVE")
+    clip2.write_bytes(b"RIFF0000WAVE")
+    msg_multi = ChatMessage(
+        message_id="msg_voice_multi",
+        thread_id=audit3.thread_id,
+        audit_id=audit3.audit_id,
+        sender=MessageSender(role="homeowner", name="Fam. Becker"),
+        text=None,
+        point_id="hp_indoor_passage",
+        attachments=[
+            ChatAttachment(
+                media_id="med_clip_1",
+                kind="audio",
+                url="/api/v1/media/med_clip_1",
+                mime_type="audio/wav",
+                transcript="The doorway is 74 cm wide.",
+                transcription_status="completed",
+            ),
+            ChatAttachment(
+                media_id="med_clip_2",
+                kind="audio",
+                url="/api/v1/media/med_clip_2",
+                mime_type="audio/wav",
+                transcript=None,
+                transcription_status="failed",
+            ),
+        ],
+    )
+    audit3.messages.append(msg_multi)
+
+    transcribed_paths: list[Path] = []
+
+    async def _fake_stt_multi(path: Path) -> str:
+        transcribed_paths.append(path)
+        return "And the height is 190 cm."
+
+    with patch("app.agent.session_agent.transcribe_audio", side_effect=_fake_stt_multi) as mock_stt3:
+        res3 = asyncio.run(agent.handle_homeowner_message(audit3, msg_multi, [clip1, clip2]))
+        assert mock_stt3.call_count == 1
+        assert transcribed_paths == [clip2]
+    assert res3.audit_status == "submitted"
+    assert res3.updated_points["hp_indoor_passage"].items["hp_narrowest_passage"].value == "74 cm wide x 190 cm high"
+
 
 def test_app_container_defaults_to_site_check_agent_with_dummy_toggle(tmp_path: Path, monkeypatch) -> None:
     from app.agent import DummySessionAgent

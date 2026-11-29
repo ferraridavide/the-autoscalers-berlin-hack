@@ -12,6 +12,7 @@ import subprocess
 import threading
 import warnings
 import wave
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -95,10 +96,21 @@ _ACTIVE_WEB_PREFIXES: tuple[bytes, ...] = (
     b"<head",
 )
 
+# Unambiguous active-web / polyglot markers scanned across the entire payload
+# (including files with recognized binary magic headers such as GIF/PNG/JPEG/WebP).
+# Tag names require an HTML5 tag-name delimiter (whitespace, '/', '>', or EOF) to
+# avoid false positives on benign compressed binary streams.
 _ACTIVE_WEB_MARKERS_RE = re.compile(
-    rb"(?:<\s*(?:script|svg|html|iframe|object|embed)\b|<!doctype\s+html\b)",
+    rb"(?:"
+    rb"<[ \t\r\n\f]{0,16}(?:script|svg|html|iframe|object|embed)(?:[ \t\r\n\f/>]|\Z)"
+    rb"|<!doctype[ \t\r\n\f]{1,16}(?:html|svg)(?:[ \t\r\n\f/>]|\Z)"
+    rb"|javascript[ \t\r\n\f]{0,16}:"
+    rb")",
     re.IGNORECASE,
 )
+
+_ACTIVE_WEB_SCAN_CHUNK_BYTES: int = 64 * 1024
+_ACTIVE_WEB_SCAN_OVERLAP_BYTES: int = 64
 
 MIME_EXTENSION_OVERRIDES: dict[str, str] = {
     "image/jpeg": ".jpg",
@@ -142,6 +154,54 @@ if PngImagePlugin.MAX_TEXT_MEMORY > MAX_PNG_TEXT_MEMORY_BYTES:
     PngImagePlugin.MAX_TEXT_MEMORY = MAX_PNG_TEXT_MEMORY_BYTES
 warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
 _PIL_WARNING_LOCK = threading.Lock()
+
+# Bounded, thread-safe memoization of validated image header dimensions so the
+# upload flow (validate_upload_content -> LocalObjectStore.put_bytes) validates
+# headers/frames at most once per upload without holding image buffers in memory.
+_CACHE_MISS = object()
+_VALIDATED_IMAGE_CACHE_MAX = 128
+_VALIDATED_IMAGE_CACHE: OrderedDict[
+    tuple[str, int, tuple[object, ...]], tuple[int, int] | None
+] = OrderedDict()
+_VALIDATED_IMAGE_CACHE_LOCK = threading.Lock()
+
+
+def _image_validation_limits_key() -> tuple[object, ...]:
+    return (
+        Image.MAX_IMAGE_PIXELS,
+        MAX_IMAGE_PIXELS,
+        MAX_IMAGE_DIMENSION,
+        MAX_IMAGE_FRAMES,
+        MAX_ANIMATED_TOTAL_PIXELS,
+        PngImagePlugin.MAX_TEXT_CHUNK,
+        PngImagePlugin.MAX_TEXT_MEMORY,
+    )
+
+
+def _cache_validated_image(
+    data: bytes,
+    result: tuple[int, int] | None,
+    *,
+    sha256: str | None = None,
+) -> None:
+    digest = sha256 or hashlib.sha256(data).hexdigest()
+    key = (digest, len(data), _image_validation_limits_key())
+    with _VALIDATED_IMAGE_CACHE_LOCK:
+        _VALIDATED_IMAGE_CACHE[key] = result
+        _VALIDATED_IMAGE_CACHE.move_to_end(key)
+        while len(_VALIDATED_IMAGE_CACHE) > _VALIDATED_IMAGE_CACHE_MAX:
+            _VALIDATED_IMAGE_CACHE.popitem(last=False)
+
+
+def _pop_validated_image(
+    data: bytes,
+    *,
+    sha256: str | None = None,
+) -> tuple[int, int] | None | object:
+    digest = sha256 or hashlib.sha256(data).hexdigest()
+    key = (digest, len(data), _image_validation_limits_key())
+    with _VALIDATED_IMAGE_CACHE_LOCK:
+        return _VALIDATED_IMAGE_CACHE.pop(key, _CACHE_MISS)
 
 _EXIF_ORIENTATION_TAG = 0x0112
 _EXIF_SWAP_AXES_ORIENTATIONS: frozenset[int] = frozenset({5, 6, 7, 8})
@@ -332,7 +392,7 @@ def validate_image_dimensions(data: bytes) -> None:
         return
     try:
         with _open_image_checked(data) as img:
-            _validate_opened_image(img, data)
+            dims = _validate_opened_image(img, data)
     except ImageDecompressionBombError:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
@@ -344,8 +404,12 @@ def validate_image_dimensions(data: bytes) -> None:
             raise ImageDecompressionBombError(
                 f"Image metadata exceeds safe decompression limit: {exc}"
             ) from exc
-    except (UnidentifiedImageError, OSError):
+        _cache_validated_image(data, None)
         return
+    except (UnidentifiedImageError, OSError):
+        _cache_validated_image(data, None)
+        return
+    _cache_validated_image(data, dims)
 
 
 def _read_exif_orientation(img: Image.Image) -> int:
@@ -365,6 +429,9 @@ def _has_known_binary_magic(data: bytes) -> bool:
     """Return True if bytes start with a recognized binary image/audio/PDF signature."""
     if len(data) < 4:
         return False
+    # Never confuse UTF-16 / UTF-32 BOMs (\xff\xfe, \xfe\xff) with MP3/AAC frame sync.
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
     return (
         data.startswith(b"\x89PNG\r\n\x1a\n")
         or data.startswith(b"\xff\xd8\xff")
@@ -377,8 +444,36 @@ def _has_known_binary_magic(data: bytes) -> bool:
         or data.startswith(b"ID3")
         or data.startswith(b"\x1a\x45\xdf\xa3")  # WebM / Matroska
         or (len(data) >= 12 and data[4:8] == b"ftyp")  # MP4 / M4A / HEIC / HEIF
-        or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)  # MP3 / AAC ADTS frame sync
+        or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0 and data[1] != 0xFF)  # MP3 / AAC ADTS frame sync
     )
+
+
+def _contains_active_web_markers(
+    data: bytes,
+    *,
+    chunk_size: int = _ACTIVE_WEB_SCAN_CHUNK_BYTES,
+    overlap: int = _ACTIVE_WEB_SCAN_OVERLAP_BYTES,
+) -> bool:
+    """Scan the entire payload in bounded overlapping chunks for active-web/polyglot markers."""
+    total = len(data)
+    if total == 0:
+        return False
+    mv = memoryview(data)
+    step = max(1, chunk_size - overlap)
+    offset = 0
+    while offset < total:
+        end = min(total, offset + chunk_size)
+        chunk = mv[offset:end]
+        match = _ACTIVE_WEB_MARKERS_RE.search(chunk)
+        if match is not None:
+            # If a non-final chunk only matched via end-of-slice (\Z), defer to the next
+            # overlapping chunk so it can inspect the real following byte.
+            if end == total or match.end() < len(chunk):
+                return True
+        if end >= total:
+            break
+        offset += step
+    return False
 
 
 def validate_upload_content(
@@ -404,7 +499,7 @@ def validate_upload_content(
     head_lower = head.lower()
     if any(head_lower.startswith(prefix) for prefix in _ACTIVE_WEB_PREFIXES):
         raise ValueError("Uploaded file appears to contain active HTML/SVG/XML content.")
-    if not _has_known_binary_magic(data) and _ACTIVE_WEB_MARKERS_RE.search(head):
+    if _contains_active_web_markers(data):
         raise ValueError("Uploaded file contains disallowed HTML/SVG/script markup.")
 
     if resolved_mime.startswith("image/"):
@@ -520,29 +615,32 @@ class LocalObjectStore:
         kind = infer_attachment_kind(resolved_mime)
         ext = infer_extension(resolved_mime, original_filename)
 
-        # Reject image decompression bombs BEFORE writing anything to disk or decoding pixels.
-        if kind == "image" and resolved_mime != "image/svg+xml":
-            validate_image_dimensions(data)
-
         sha256 = hashlib.sha256(data).hexdigest()
         subdir = "voice_memos" if kind == "audio" else "blobs"
         storage_key = f"{subdir}/{resolved_id}{ext}"
         target_path = self.resolve_path(storage_key)
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_bytes(data)
 
         width: int | None = None
         height: int | None = None
         thumbnail_key: str | None = None
         duration_seconds: float | None = None
 
+        # Reject image decompression bombs BEFORE writing anything to disk, reusing any
+        # memoized validation from validate_upload_content so header checks run at most once.
         if kind == "image" and resolved_mime != "image/svg+xml":
-            try:
-                width, height, thumbnail_key = self._inspect_and_thumbnail(data, resolved_id)
-            except ImageDecompressionBombError:
-                target_path.unlink(missing_ok=True)
-                raise
-        elif kind == "audio":
+            width, height, thumbnail_key = self._inspect_and_thumbnail(
+                data, resolved_id, sha256=sha256
+            )
+
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_bytes(data)
+        except Exception:
+            if thumbnail_key:
+                self.delete(thumbnail_key)
+            raise
+
+        if kind == "audio":
             duration_seconds = self._inspect_audio_duration(target_path, resolved_mime)
 
         return StoredObject(
@@ -599,12 +697,23 @@ class LocalObjectStore:
         return None
 
     def _inspect_and_thumbnail(
-        self, data: bytes, media_id: str
+        self,
+        data: bytes,
+        media_id: str,
+        *,
+        sha256: str | None = None,
     ) -> tuple[int | None, int | None, str | None]:
+        cached = _pop_validated_image(data, sha256=sha256)
+        if cached is None:
+            return None, None, None
         try:
             with _open_image_checked(data) as img:
-                # 1. Enforce dimension, pixel, and frame limits BEFORE any pixel decode.
-                raw_width, raw_height = _validate_opened_image(img, data)
+                # 1. Enforce dimension, pixel, and frame limits BEFORE any pixel decode,
+                #    skipping redundant header/frame re-validation when already memoized.
+                if cached is _CACHE_MISS:
+                    raw_width, raw_height = _validate_opened_image(img, data)
+                else:
+                    raw_width, raw_height = cached  # type: ignore[misc]
                 orientation = _read_exif_orientation(img)
 
                 if orientation in _EXIF_SWAP_AXES_ORIENTATIONS:

@@ -960,11 +960,13 @@ def mirror_filled_items(
     updated = dict(filled_by_id)
     for src_id, targets in mirror_map.items():
         src = updated.get(src_id)
-        if not src or src.value in (None, "", []):
+        if not src or src.status == "not_applicable" or src.value in (None, "", []):
             continue
         for dst_id in targets:
             existing = updated.get(dst_id)
             if existing and existing.source == "installer":
+                continue
+            if existing and existing.status == "not_applicable":
                 continue
             if existing and existing.value not in (None, "", []) and existing.source == "ai":
                 continue

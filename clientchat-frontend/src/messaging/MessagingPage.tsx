@@ -25,7 +25,10 @@ export function MessagingPage() {
     toasts,
     errorBanner,
     clearError,
+    demoCases,
+    loadingDemoCases,
     loginWithPhone,
+    loginWithDemoCase,
     logout,
     selectThread,
     uploadMedia,
@@ -49,8 +52,11 @@ export function MessagingPage() {
         apiMode={apiMode}
         isRegistering={isRegistering}
         error={errorBanner}
+        demoCases={demoCases}
+        loadingDemoCases={loadingDemoCases}
         onSwitchApiMode={switchApiMode}
         onSubmit={loginWithPhone}
+        onSelectDemoCase={loginWithDemoCase}
       />
     )
   }

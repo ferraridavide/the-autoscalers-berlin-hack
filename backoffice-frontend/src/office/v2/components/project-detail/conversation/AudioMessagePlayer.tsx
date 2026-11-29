@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, Loader2, Mic, Pause, Play, Volume2 } from 'lucide-react'
 import type { ChatAttachment, SenderRole } from '../../../../../api/contracts'
 
@@ -134,12 +134,15 @@ export function AudioMessagePlayer({
     }
   }, [estimatedMockDuration, duration])
 
-  const stopPlayback = () => {
+  const isMockTtsRef = useRef(isMockTts)
+  isMockTtsRef.current = isMockTts
+
+  const stopPlayback: StopFn = useCallback(() => {
     if (mockTimerRef.current !== null) {
       window.clearInterval(mockTimerRef.current)
       mockTimerRef.current = null
     }
-    if (isMockTts && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (isMockTtsRef.current && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel()
     }
     const audio = audioRef.current
@@ -148,7 +151,7 @@ export function AudioMessagePlayer({
     }
     setIsPlaying(false)
     releaseAudioFocus(stopPlayback)
-  }
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -156,13 +159,16 @@ export function AudioMessagePlayer({
         window.clearInterval(mockTimerRef.current)
         mockTimerRef.current = null
       }
-      if (isMockTts && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      if (isMockTtsRef.current && typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel()
+      }
+      const audio = audioRef.current
+      if (audio && !audio.paused) {
+        audio.pause()
       }
       releaseAudioFocus(stopPlayback)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMockTts])
+  }, [stopPlayback])
 
   useEffect(() => {
     if (audioRef.current) {
@@ -294,10 +300,14 @@ export function AudioMessagePlayer({
             setCurrentTime(0)
             releaseAudioFocus(stopPlayback)
           }}
-          onPause={() => setIsPlaying(false)}
+          onPause={() => {
+            setIsPlaying(false)
+            releaseAudioFocus(stopPlayback)
+          }}
           onError={() => {
             setIsLoading(false)
             setIsPlaying(false)
+            releaseAudioFocus(stopPlayback)
             setLoadError('Audio unavailable')
           }}
         />

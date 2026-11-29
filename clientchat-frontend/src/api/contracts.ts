@@ -162,6 +162,22 @@ export interface RegisterMessagingResponse {
   threads: ThreadSummary[]
 }
 
+export interface DemoHomeownerCase {
+  phone_number: string
+  display_name: string
+  address: string
+  mode: CheckMode
+  tag: string
+  status?: AuditStatus | null
+  home_tour_status: HomeTourStatus
+  thread_count: number
+}
+
+export interface DemoHomeownerCasesResponse {
+  enabled: boolean
+  cases: DemoHomeownerCase[]
+}
+
 export interface MediaUploadResponse {
   media_id: string
   kind: AttachmentKind
@@ -498,7 +514,13 @@ export type PlatformEventHandler = (event: PlatformServerEvent) => void
 
 export interface MessagingClient {
   readonly mode: ApiMode
-  register(phoneNumber: string, displayName?: string): Promise<RegisterMessagingResponse>
+  register(
+    phoneNumber: string,
+    displayName?: string,
+    sessionToken?: string
+  ): Promise<RegisterMessagingResponse>
+  listDemoCases?(): Promise<DemoHomeownerCasesResponse>
+  demoLogin?(phoneNumber: string): Promise<RegisterMessagingResponse>
   connect(phoneNumber: string, sessionToken: string): void
   disconnect(): void
   getMessages(

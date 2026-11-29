@@ -23,6 +23,39 @@ DEFAULT_VONAGE_VERIFY_BASE_URL = "https://api.nexmo.com/v2/verify"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_TIMEOUT_MS = 45_000
 DEMO_BACKOFFICE_PHONE = "+490000000000"
+DEMO_HOMEOWNER_TEST_CASES: tuple[dict[str, str], ...] = (
+    {
+        "phone_number": "+491705550199",
+        "display_name": "Clara & Lukas Hoffmann",
+        "address": "Lindenstraße 8, 12207 Berlin",
+        "mode": "homeowner",
+        "tag": "Self-audit · In progress",
+    },
+    {
+        "phone_number": "+491705550200",
+        "display_name": "Lena & Martin Becker",
+        "address": "Birkenweg 14, 14195 Berlin",
+        "mode": "homeowner",
+        "tag": "Self-audit · Approved",
+    },
+    {
+        "phone_number": "+491701110001",
+        "display_name": "Stefan Weber",
+        "address": "Onkel-Tom-Straße 50, 14169 Berlin",
+        "mode": "bulk_upload",
+        "tag": "Bulk upload · Follow-up",
+    },
+    {
+        "phone_number": "+491701110002",
+        "display_name": "Thomas Lindner",
+        "address": "Lindenallee 31, 14050 Berlin",
+        "mode": "bulk_upload",
+        "tag": "Bulk upload · Submitted",
+    },
+)
+DEMO_HOMEOWNER_PHONES: frozenset[str] = frozenset(
+    tc["phone_number"] for tc in DEMO_HOMEOWNER_TEST_CASES
+)
 DEFAULT_CORS_ALLOW_ORIGINS: tuple[str, ...] = (
     "http://localhost:5173",
     "http://127.0.0.1:5173",
@@ -64,12 +97,29 @@ def parse_backoffice_allowed_phones(
     return tuple(dict.fromkeys(normalized))
 
 
+_CORS_LOG_MAX_LEN = 120
+_USERINFO_RE = re.compile(r"(://)[^/@\s]+@")
+
+
+def _format_cors_entry_for_log(entry: str, max_len: int = _CORS_LOG_MAX_LEN) -> str:
+    """Sanitize and truncate a rejected CORS config entry before logging."""
+    redacted = _USERINFO_RE.sub(r"\1<redacted>@", entry)
+    if len(redacted) > max_len:
+        return f"{redacted[: max_len - 3]}..."
+    return redacted
+
+
 def parse_cors_origin(raw: str) -> str | None:
     """Validate and normalize a strict HTTP(S) CORS origin (rejecting wildcards, null, paths, userinfo)."""
     candidate = (raw or "").strip().rstrip("/")
     if not candidate or candidate.lower() == "null" or "*" in candidate:
         return None
-    parsed = urlsplit(candidate)
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https"):
         return None
     if not parsed.netloc or not parsed.hostname:
@@ -82,12 +132,46 @@ def parse_cors_origin(raw: str) -> str | None:
         port = parsed.port
     except ValueError:
         return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
     host = parsed.hostname.lower()
     if "*" in host:
         return None
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"{parsed.scheme}://{host}:{port}" if port is not None else f"{parsed.scheme}://{host}"
+
+
+def parse_cors_allow_origins(
+    raw: str | None,
+    *,
+    default_origins: tuple[str, ...] = DEFAULT_CORS_ALLOW_ORIGINS,
+) -> tuple[str, ...]:
+    """Parse comma-separated CORS_ALLOW_ORIGINS with warnings and fallback to defaults if all entries fail."""
+    raw_value = (raw or "").strip()
+    if not raw_value:
+        return default_origins
+    parsed_origins: list[str] = []
+    for raw_entry in raw_value.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        validated = parse_cors_origin(entry)
+        if validated is None:
+            logger.warning(
+                "Ignoring invalid CORS_ALLOW_ORIGINS entry: %r",
+                _format_cors_entry_for_log(entry),
+            )
+            continue
+        parsed_origins.append(validated)
+    if parsed_origins:
+        return tuple(dict.fromkeys(parsed_origins))
+    logger.warning(
+        "CORS_ALLOW_ORIGINS was set but contained no valid HTTP(S) origins; "
+        "falling back to DEFAULT_CORS_ALLOW_ORIGINS (%d origins).",
+        len(default_origins),
+    )
+    return default_origins
 
 
 @dataclass(frozen=True)
@@ -197,15 +281,15 @@ class Settings:
         )
         raw_cors_origins = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
         if raw_cors_origins:
-            parsed_origins = [
-                validated
-                for o in raw_cors_origins.split(",")
-                if (validated := parse_cors_origin(o)) is not None
-            ]
-            # Fail closed to () when CORS_ALLOW_ORIGINS is explicitly configured with no valid entries.
-            cors_allow_origins = tuple(dict.fromkeys(parsed_origins))
+            cors_allow_origins = parse_cors_allow_origins(raw_cors_origins)
         else:
-            extra_origin = parse_cors_origin(os.getenv("FRONTEND_ORIGIN", ""))
+            raw_frontend_origin = os.getenv("FRONTEND_ORIGIN", "").strip()
+            extra_origin = parse_cors_origin(raw_frontend_origin) if raw_frontend_origin else None
+            if raw_frontend_origin and extra_origin is None:
+                logger.warning(
+                    "Ignoring invalid FRONTEND_ORIGIN entry: %r",
+                    _format_cors_entry_for_log(raw_frontend_origin),
+                )
             origins_list = list(DEFAULT_CORS_ALLOW_ORIGINS)
             if extra_origin and extra_origin not in origins_list:
                 origins_list.append(extra_origin)

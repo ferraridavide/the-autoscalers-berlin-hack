@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
 from app.deps import (
     ActorContext,
@@ -15,7 +16,12 @@ from app.deps import (
     require_backoffice_or_homeowner,
     require_backoffice_user,
 )
-from app.routes.upload_limits import read_upload_file_bounded
+from app.routes.upload_limits import (
+    enforce_upload_byte_quota,
+    enforce_upload_rate_limit,
+    get_upload_processing_semaphore,
+    read_upload_file_bounded,
+)
 from app.models import (
     AttachmentRef,
     AuditDetail,
@@ -34,6 +40,76 @@ from app.store.object_store import SAFE_INLINE_AUDIO_MIMES, validate_upload_cont
 from app.telemetry import record_media_upload_metrics
 
 router = APIRouter(tags=["voice"])
+
+_DEFAULT_UPLOAD_WINDOW_SECONDS = 60.0
+_DEFAULT_UPLOAD_MAX_PER_WINDOW = 60
+_DEFAULT_TRANSCRIBE_MAX_PER_WINDOW = 15
+_DEFAULT_UPLOAD_CONCURRENCY = 4
+
+
+def _resolve_client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _resolve_upload_limits(
+    request: Request, *, max_upload_bytes: int
+) -> tuple[float, int, int, int]:
+    """Resolve sliding-window upload limits from app.state overrides or environment."""
+    window_seconds = float(
+        getattr(
+            request.app.state,
+            "media_upload_window_seconds",
+            os.getenv("RSC_MEDIA_UPLOAD_WINDOW_SECONDS", str(_DEFAULT_UPLOAD_WINDOW_SECONDS)),
+        )
+    )
+    max_per_window = int(
+        getattr(
+            request.app.state,
+            "media_upload_max_per_window",
+            os.getenv("RSC_MEDIA_UPLOAD_MAX_PER_WINDOW", str(_DEFAULT_UPLOAD_MAX_PER_WINDOW)),
+        )
+    )
+    max_transcribe_per_window = int(
+        getattr(
+            request.app.state,
+            "media_transcribe_max_per_window",
+            os.getenv(
+                "RSC_MEDIA_TRANSCRIBE_MAX_PER_WINDOW", str(_DEFAULT_TRANSCRIBE_MAX_PER_WINDOW)
+            ),
+        )
+    )
+    default_byte_quota = max(max_upload_bytes * 5, 100 * 1024 * 1024)
+    max_bytes_per_window = int(
+        getattr(
+            request.app.state,
+            "media_upload_max_bytes_per_window",
+            os.getenv("RSC_MEDIA_UPLOAD_MAX_BYTES_PER_WINDOW", str(default_byte_quota)),
+        )
+    )
+    return window_seconds, max_per_window, max_transcribe_per_window, max_bytes_per_window
+
+
+def _resolve_upload_concurrency(request: Request) -> int:
+    return int(
+        getattr(
+            request.app.state,
+            "media_upload_max_concurrent",
+            os.getenv("RSC_MEDIA_UPLOAD_MAX_CONCURRENT", str(_DEFAULT_UPLOAD_CONCURRENCY)),
+        )
+    )
+
+
+def _resolve_actor_rate_keys(request: Request, actor: ActorContext | None) -> list[str]:
+    client_ip = _resolve_client_ip(request)
+    keys = [f"ip:{client_ip}"]
+    if actor is not None:
+        if actor.is_backoffice and actor.user is not None:
+            keys.append(f"user:{actor.user.user_id}")
+        elif actor.homeowner is not None:
+            keys.append(f"ho:{actor.homeowner.phone_number}")
+    return keys
 
 
 def _clean_optional_str(value: str | None) -> str | None:
@@ -149,6 +225,7 @@ def _resolve_and_authorize_upload_target(
 
 @router.post("/api/v1/voice/memos", response_model=VoiceMemoUploadResponse)
 async def upload_voice_memo(
+    request: Request,
     file: UploadFile = File(...),
     thread_id: str | None = Form(default=None),
     audit_id: str | None = Form(default=None),
@@ -183,11 +260,45 @@ async def upload_voice_memo(
         )
     )
 
+    window_seconds, max_per_window, max_transcribe_per_window, max_bytes_per_window = (
+        _resolve_upload_limits(request, max_upload_bytes=container.settings.max_upload_bytes)
+    )
+    rate_keys = _resolve_actor_rate_keys(request, actor)
+    for key in rate_keys:
+        enforce_upload_rate_limit(
+            request,
+            actor_key=key,
+            max_requests=max_per_window,
+            window_seconds=window_seconds,
+            bucket_attr="_media_upload_rate_buckets",
+            label="voice memo upload",
+        )
+        if auto_transcribe:
+            enforce_upload_rate_limit(
+                request,
+                actor_key=key,
+                max_requests=max_transcribe_per_window,
+                window_seconds=window_seconds,
+                bucket_attr="_media_transcribe_rate_buckets",
+                label="voice transcription",
+            )
+
     data = await read_upload_file_bounded(
         file,
         container.settings.max_upload_bytes,
+        request=request,
         label="Voice memo",
     )
+    for key in rate_keys:
+        enforce_upload_byte_quota(
+            request,
+            actor_key=key,
+            size_bytes=len(data),
+            max_bytes_per_window=max_bytes_per_window,
+            window_seconds=window_seconds,
+            bucket_attr="_media_upload_byte_buckets",
+            label="voice memo upload",
+        )
 
     try:
         validated_mime = validate_upload_content(
@@ -203,19 +314,24 @@ async def upload_voice_memo(
             detail=f"Expected an audio file for voice memo upload, got '{validated_mime}'.",
         )
 
-    try:
-        record, transcription = await asyncio.to_thread(
-            container.voice_processor.store_voice_memo,
-            data,
-            mime_type=validated_mime,
-            original_filename=file.filename,
-            thread_id=resolved_thread_id,
-            audit_id=resolved_audit_id,
-            uploaded_by=resolved_uploaded_by,
-            language=language,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    sem = get_upload_processing_semaphore(
+        request,
+        max_concurrent=_resolve_upload_concurrency(request),
+    )
+    async with sem:
+        try:
+            record, transcription = await asyncio.to_thread(
+                container.voice_processor.store_voice_memo,
+                data,
+                mime_type=validated_mime,
+                original_filename=file.filename,
+                thread_id=resolved_thread_id,
+                audit_id=resolved_audit_id,
+                uploaded_by=resolved_uploaded_by,
+                language=language,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     record_media_upload_metrics(
         kind=record.kind,
@@ -226,12 +342,13 @@ async def upload_voice_memo(
     )
 
     if auto_transcribe:
-        transcription = await container.voice_processor.transcribe_media(
-            record.media_id,
-            audit_id=record.installation_id,
-            thread_id=record.thread_id,
-            language=language,
-        )
+        async with sem:
+            transcription = await container.voice_processor.transcribe_media(
+                record.media_id,
+                audit_id=record.installation_id,
+                thread_id=record.thread_id,
+                language=language,
+            )
         refreshed = container.store.get_media_record(record.media_id)
         if refreshed is not None:
             record = refreshed
@@ -343,6 +460,7 @@ def get_media_transcription(
 )
 async def transcribe_voice_memo(
     media_id: str,
+    request: Request,
     req: TranscribeVoiceMemoRequest | None = Body(default=None),
     actor: ActorContext | None = Depends(require_backoffice_or_homeowner),
     container: AppContainer = Depends(get_container),
@@ -367,13 +485,30 @@ async def transcribe_voice_memo(
             thread_id=existing_trn.thread_id,
             require_binding=True,
         )
-    opts = req or TranscribeVoiceMemoRequest()
-    try:
-        return await container.voice_processor.transcribe_media(
-            media_id,
-            language=opts.language,
-            force=opts.force,
+    window_seconds, _max_per_window, max_transcribe_per_window, _max_bytes_per_window = (
+        _resolve_upload_limits(request, max_upload_bytes=container.settings.max_upload_bytes)
+    )
+    for key in _resolve_actor_rate_keys(request, actor):
+        enforce_upload_rate_limit(
+            request,
+            actor_key=key,
+            max_requests=max_transcribe_per_window,
+            window_seconds=window_seconds,
+            bucket_attr="_media_transcribe_rate_buckets",
+            label="voice transcription",
         )
+    opts = req or TranscribeVoiceMemoRequest()
+    sem = get_upload_processing_semaphore(
+        request,
+        max_concurrent=_resolve_upload_concurrency(request),
+    )
+    try:
+        async with sem:
+            return await container.voice_processor.transcribe_media(
+                media_id,
+                language=opts.language,
+                force=opts.force,
+            )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

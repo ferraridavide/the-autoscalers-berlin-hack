@@ -521,30 +521,53 @@ class SiteCheckSessionAgent:
         turn_span.set_attribute("media.image_count", len(image_paths))
 
         audio_attachments = [a for a in message.attachments if a.kind == "audio"]
-        pre_transcribed = [
-            a
-            for a in audio_attachments
-            if getattr(a, "transcription_status", None) == "completed"
-            or bool((getattr(a, "transcript", None) or "").strip())
-        ]
-        all_audio_already_transcribed = bool(audio_attachments) and len(pre_transcribed) == len(
-            audio_attachments
-        )
 
+        def _is_pre_transcribed(att: ChatAttachment) -> bool:
+            return getattr(att, "transcription_status", None) == "completed" or bool(
+                (getattr(att, "transcript", None) or "").strip()
+            )
+
+        pre_transcribed_ids: set[str] = set()
         transcript_parts: list[str] = []
         existing_msg_text = (message.text or "").strip()
-        for att in pre_transcribed:
-            att_text = (getattr(att, "transcript", None) or "").strip()
-            if att_text and att_text not in existing_msg_text:
-                transcript_parts.append(att_text)
 
-        if audio_paths and not all_audio_already_transcribed:
+        def _append_transcript(text: str) -> None:
+            cleaned = text.strip()
+            if not cleaned:
+                return
+            if cleaned in existing_msg_text or any(cleaned in part for part in transcript_parts):
+                return
+            transcript_parts.append(cleaned)
+
+        for att in audio_attachments:
+            if _is_pre_transcribed(att):
+                pre_transcribed_ids.add(att.media_id)
+                _append_transcript(getattr(att, "transcript", None) or "")
+
+        # Resolve untranscribed audio paths per attachment so already-transcribed clips
+        # in multi-audio messages are never re-transcribed or duplicated.
+        att_by_id = {att.media_id: att for att in audio_attachments}
+        untranscribed_audio_paths: list[Path] = []
+        for idx, ap in enumerate(audio_paths):
+            matched_att: ChatAttachment | None = att_by_id.get(ap.stem)
+            if matched_att is None:
+                for att in audio_attachments:
+                    if att.media_id and att.media_id in ap.name:
+                        matched_att = att
+                        break
+            if matched_att is None and len(audio_paths) == len(audio_attachments):
+                matched_att = audio_attachments[idx]
+            if matched_att is not None and matched_att.media_id in pre_transcribed_ids:
+                continue
+            untranscribed_audio_paths.append(ap)
+
+        if untranscribed_audio_paths:
             with tracer.start_as_current_span("agent.stt") as stt_span:
-                stt_span.set_attribute("audio.files_count", len(audio_paths))
-                for ap in audio_paths:
+                stt_span.set_attribute("audio.files_count", len(untranscribed_audio_paths))
+                for ap in untranscribed_audio_paths:
                     txt = await transcribe_audio(ap)
-                    if txt and txt not in existing_msg_text:
-                        transcript_parts.append(txt)
+                    if txt:
+                        _append_transcript(txt)
         extra_transcript = " ".join(transcript_parts)
 
         # 2. Inspect uploaded photos concurrently (code quality + cached Gemini Vision)

@@ -7,10 +7,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from app.config import DEMO_BACKOFFICE_PHONE, Settings, parse_backoffice_allowed_phones
-from app.deps import is_backoffice_user, is_phone_allowlisted_for_backoffice
+from app.deps import (
+    AUTH_COOKIE_NAME,
+    AppContainer,
+    is_backoffice_user,
+    is_phone_allowlisted_for_backoffice,
+    require_backoffice_user,
+    require_backoffice_user_or_query_token,
+)
 from app.main import create_app
 from app.models import utc_now
 from app.services.vonage_verify import VerifyExpiredError, VerifyInvalidCodeError
@@ -476,5 +485,156 @@ def test_demo_login_disabled_blocks_endpoint_and_preexisting_demo_session(tmp_pa
             frame = ws.receive_json()
             assert frame["type"] == "error"
             assert frame["payload"]["code"] == "UNAUTHORIZED"
+
+
+def _make_request(
+    *,
+    path: str = "/api/v1/audits",
+    headers: dict[str, str] | None = None,
+    query_string: str = "",
+) -> Request:
+    raw_headers = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in (headers or {}).items()
+    ]
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": query_string.encode("ascii"),
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    return Request(scope)
+
+
+def test_require_backoffice_user_and_query_token_parity(tmp_path: Path) -> None:
+    """Both backoffice auth dependencies share identical checks, status codes, details, and headers."""
+    allowed_phone = "+4915100000001"
+    non_backoffice_phone = "+4915199999999"
+
+    container = AppContainer.build(
+        settings=_settings(tmp_path, allowed_phones=(allowed_phone,), demo_auth_skip_enabled=False),
+        property_service=None,
+        voice_service=None,
+        verify_service=None,
+    )
+    try:
+        bo_user, _ = container.store.upsert_user_on_login(allowed_phone)
+        bo_token, _ = container.store.create_user_session(bo_user.user_id)
+
+        expired_token, expired_session = container.store.create_user_session(bo_user.user_id)
+        past_iso = (utc_now() - timedelta(hours=2)).isoformat()
+        with container.store._conn:
+            container.store._conn.execute(
+                "UPDATE user_sessions SET expires_at = ? WHERE session_id = ?",
+                (past_iso, expired_session.session_id),
+            )
+
+        non_bo_user, _ = container.store.upsert_user_on_login(non_backoffice_phone)
+        non_bo_token, _ = container.store.create_user_session(non_bo_user.user_id)
+
+        # 1. Missing token -> identical 401 + WWW-Authenticate header
+        req_missing = _make_request()
+        with pytest.raises(HTTPException) as exc_std_missing:
+            require_backoffice_user(req_missing, container)
+        with pytest.raises(HTTPException) as exc_qry_missing:
+            require_backoffice_user_or_query_token(req_missing, container)
+        assert exc_std_missing.value.status_code == 401
+        assert exc_qry_missing.value.status_code == 401
+        assert exc_std_missing.value.detail == exc_qry_missing.value.detail
+        assert exc_std_missing.value.headers == {"WWW-Authenticate": "Bearer"}
+        assert exc_qry_missing.value.headers == {"WWW-Authenticate": "Bearer"}
+
+        # 2. Invalid bearer token -> identical 401 + WWW-Authenticate header
+        req_invalid = _make_request(headers={"Authorization": "Bearer usr_not_a_real_token"})
+        with pytest.raises(HTTPException) as exc_std_invalid:
+            require_backoffice_user(req_invalid, container)
+        with pytest.raises(HTTPException) as exc_qry_invalid:
+            require_backoffice_user_or_query_token(req_invalid, container)
+        assert exc_std_invalid.value.status_code == 401
+        assert exc_qry_invalid.value.status_code == 401
+        assert exc_std_invalid.value.detail == exc_qry_invalid.value.detail
+        assert exc_std_invalid.value.headers == {"WWW-Authenticate": "Bearer"}
+        assert exc_qry_invalid.value.headers == {"WWW-Authenticate": "Bearer"}
+
+        # 3. Expired session token -> identical 401 + WWW-Authenticate header
+        req_expired = _make_request(headers={"Authorization": f"Bearer {expired_token}"})
+        with pytest.raises(HTTPException) as exc_std_expired:
+            require_backoffice_user(req_expired, container)
+        with pytest.raises(HTTPException) as exc_qry_expired:
+            require_backoffice_user_or_query_token(req_expired, container)
+        assert exc_std_expired.value.status_code == 401
+        assert exc_qry_expired.value.status_code == 401
+        assert exc_std_expired.value.detail == exc_qry_expired.value.detail
+        assert exc_std_expired.value.headers == {"WWW-Authenticate": "Bearer"}
+        assert exc_qry_expired.value.headers == {"WWW-Authenticate": "Bearer"}
+
+        # 4. Authenticated non-backoffice user -> identical 403
+        req_forbidden = _make_request(headers={"Authorization": f"Bearer {non_bo_token}"})
+        with pytest.raises(HTTPException) as exc_std_forbidden:
+            require_backoffice_user(req_forbidden, container)
+        with pytest.raises(HTTPException) as exc_qry_forbidden:
+            require_backoffice_user_or_query_token(req_forbidden, container)
+        assert exc_std_forbidden.value.status_code == 403
+        assert exc_qry_forbidden.value.status_code == 403
+        assert exc_std_forbidden.value.detail == "Backoffice authorization required."
+        assert exc_qry_forbidden.value.detail == "Backoffice authorization required."
+
+        # 5. Valid backoffice bearer & cookie -> both return the same UserRecord
+        req_bearer = _make_request(headers={"Authorization": f"Bearer {bo_token}"})
+        assert require_backoffice_user(req_bearer, container) == bo_user
+        assert require_backoffice_user_or_query_token(req_bearer, container) == bo_user
+
+        req_cookie = _make_request(headers={"Cookie": f"{AUTH_COOKIE_NAME}={bo_token}"})
+        assert require_backoffice_user(req_cookie, container) == bo_user
+        assert require_backoffice_user_or_query_token(req_cookie, container) == bo_user
+
+        # 6. Query-token path (?token=) accepted ONLY by require_backoffice_user_or_query_token
+        req_query_valid = _make_request(query_string=f"token={bo_token}")
+        with pytest.raises(HTTPException) as exc_std_query:
+            require_backoffice_user(req_query_valid, container)
+        assert exc_std_query.value.status_code == 401
+        assert require_backoffice_user_or_query_token(req_query_valid, container) == bo_user
+
+        req_query_expired = _make_request(query_string=f"token={expired_token}")
+        with pytest.raises(HTTPException) as exc_qry_expired_q:
+            require_backoffice_user_or_query_token(req_query_expired, container)
+        assert exc_qry_expired_q.value.status_code == 401
+        assert exc_qry_expired_q.value.detail == exc_std_expired.value.detail
+        assert exc_qry_expired_q.value.headers == {"WWW-Authenticate": "Bearer"}
+
+        req_query_forbidden = _make_request(query_string=f"token={non_bo_token}")
+        with pytest.raises(HTTPException) as exc_qry_forbidden_q:
+            require_backoffice_user_or_query_token(req_query_forbidden, container)
+        assert exc_qry_forbidden_q.value.status_code == 403
+        assert exc_qry_forbidden_q.value.detail == "Backoffice authorization required."
+    finally:
+        container.close()
+
+    # 7. auth_required=False -> both return None without requiring a token
+    disabled_settings = Settings(
+        data_dir=tmp_path / "disabled",
+        db_path=tmp_path / "disabled" / "app.db",
+        media_dir=tmp_path / "disabled" / "media",
+        auto_enrich_property=False,
+        auth_required=False,
+    )
+    disabled_container = AppContainer.build(
+        settings=disabled_settings,
+        property_service=None,
+        voice_service=None,
+        verify_service=None,
+    )
+    try:
+        assert require_backoffice_user(_make_request(), disabled_container) is None
+        assert require_backoffice_user_or_query_token(_make_request(), disabled_container) is None
+    finally:
+        disabled_container.close()
+
 
 

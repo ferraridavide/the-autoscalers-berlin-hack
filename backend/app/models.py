@@ -437,6 +437,26 @@ class RegisterMessagingResponse(BaseModel):
     threads: list[ThreadSummary] = Field(default_factory=list)
 
 
+class DemoHomeownerCase(BaseModel):
+    phone_number: str
+    display_name: str
+    address: str
+    mode: CheckMode = "homeowner"
+    tag: str
+    status: AuditStatus | None = None
+    home_tour_status: HomeTourStatus = "locked"
+    thread_count: int = 0
+
+
+class DemoHomeownerCasesResponse(BaseModel):
+    enabled: bool = True
+    cases: list[DemoHomeownerCase] = Field(default_factory=list)
+
+
+class DemoHomeownerLoginRequest(BaseModel):
+    phone_number: str
+
+
 class MediaUploadResponse(BaseModel):
     media_id: str
     kind: AttachmentKind = "image"

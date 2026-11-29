@@ -7,6 +7,7 @@ import type {
   AuditDetail,
   ChatAttachment,
   ChatMessage,
+  DemoHomeownerCasesResponse,
   HomeTourVideoUploadResponse,
   MediaUploadResponse,
   MessageListResponse,
@@ -82,6 +83,44 @@ export class MockMessagingClient implements MessagingClient {
       ws_url: `/ws/messaging?phone=${encodeURIComponent(normalized)}`,
       threads,
     }
+  }
+
+  async listDemoCases(): Promise<DemoHomeownerCasesResponse> {
+    const audits = Object.values(mockStore.getSnapshot().audits)
+    const byPhone = new Map<string, AuditDetail[]>()
+    for (const a of audits) {
+      const list = byPhone.get(a.homeowner_phone) ?? []
+      list.push(a)
+      byPhone.set(a.homeowner_phone, list)
+    }
+    const cases = Array.from(byPhone.entries()).map(([phone, list]) => {
+      const latest = list[0]
+      const summary = toThreadSummary(latest)
+      return {
+        phone_number: phone,
+        display_name: latest.homeowner_name || `Homeowner ${phone.slice(-4)}`,
+        address: latest.address,
+        mode: latest.mode,
+        tag:
+          latest.status === 'submitted'
+            ? 'Submitted'
+            : latest.status === 'pending_contact'
+              ? 'Pending invite'
+              : 'Active retake chat',
+        status: latest.status,
+        home_tour_status: summary.home_tour_status ?? 'locked',
+        thread_count: list.length,
+      }
+    })
+    return { enabled: true, cases }
+  }
+
+  async demoLogin(phoneNumber: string): Promise<RegisterMessagingResponse> {
+    const normalized = normalizePhoneNumber(phoneNumber)
+    const matched = Object.values(mockStore.getSnapshot().audits).find(
+      (a) => a.homeowner_phone === normalized
+    )
+    return this.register(normalized, matched?.homeowner_name ?? undefined)
   }
 
   connect(phoneNumber: string, _sessionToken: string): void {

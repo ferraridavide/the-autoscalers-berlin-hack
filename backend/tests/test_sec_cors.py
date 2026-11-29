@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app.config import Settings
+from app.config import DEFAULT_CORS_ALLOW_ORIGINS, Settings
 from app.deps import AUTH_COOKIE_NAME
 from app.main import create_app, normalize_cors_origin, sanitize_cors_origins
 
@@ -332,20 +333,115 @@ def test_websocket_handshake_rejects_untrusted_and_sibling_origins(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
-    "env_value",
-    ["*", "*/", "null", "https://*.reonic.example", "*, */, null"],
+    "env_value,expected_invalid_count",
+    [
+        ("*", 1),
+        ("*/", 1),
+        ("null", 1),
+        ("https://*.reonic.example", 1),
+        ("*, */, null", 3),
+        (",,,", 0),
+    ],
 )
-def test_env_cors_allow_origins_all_invalid_fails_closed_without_localhost_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_value: str
+def test_env_cors_allow_origins_all_invalid_warns_and_falls_back_to_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env_value: str,
+    expected_invalid_count: int,
 ) -> None:
     monkeypatch.setenv("CORS_ALLOW_ORIGINS", env_value)
-    settings = Settings.from_env(data_dir=tmp_path)
-    assert settings.cors_allow_origins == ()
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        settings = Settings.from_env(data_dir=tmp_path)
+
+    assert settings.cors_allow_origins == DEFAULT_CORS_ALLOW_ORIGINS
+    assert "*" not in settings.cors_allow_origins
+
+    invalid_warnings = [
+        rec.message for rec in caplog.records if "Ignoring invalid CORS_ALLOW_ORIGINS entry" in rec.message
+    ]
+    fallback_warnings = [
+        rec.message for rec in caplog.records if "falling back to DEFAULT_CORS_ALLOW_ORIGINS" in rec.message
+    ]
+    assert len(invalid_warnings) == expected_invalid_count
+    assert len(fallback_warnings) == 1
 
     app = create_app(settings=settings, property_service=None)
     with TestClient(app) as client:
-        for origin in ("http://localhost:5173", "https://evil.example.com", "null"):
-            resp = client.get("/health", headers={"Origin": origin})
+        # Untrusted & wildcard/null origins are still strictly denied (never reflected or '*')
+        for denied_origin in ("https://evil.example.com", "https://sibling.reonic.example", "null", "*"):
+            resp = client.get("/health", headers={"Origin": denied_origin})
             assert resp.status_code == 200
             assert "access-control-allow-origin" not in resp.headers
-            assert "access-control-allow-credentials" not in resp.headers
+
+            pre = client.options(
+                "/api/v1/auth/me",
+                headers={
+                    "Origin": denied_origin,
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert pre.status_code == 400
+            assert "access-control-allow-origin" not in pre.headers
+
+        # Local dev frontend default origin works with exact origin reflection (not wildcard)
+        local_resp = client.get("/health", headers={"Origin": "http://localhost:5173"})
+        assert local_resp.status_code == 200
+        assert local_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+        assert local_resp.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_env_cors_allow_origins_mixed_valid_and_invalid_warns_without_default_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    long_garbage = "https://" + ("a" * 250) + ".invalid/path"
+    monkeypatch.setenv(
+        "CORS_ALLOW_ORIGINS",
+        f"https://app.reonic.example/, *, null, https://user:topsecret@evil.example, {long_garbage}",
+    )
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        settings = Settings.from_env(data_dir=tmp_path)
+
+    assert settings.cors_allow_origins == ("https://app.reonic.example",)
+    invalid_warnings = [
+        rec.message for rec in caplog.records if "Ignoring invalid CORS_ALLOW_ORIGINS entry" in rec.message
+    ]
+    fallback_warnings = [
+        rec.message for rec in caplog.records if "falling back to DEFAULT_CORS_ALLOW_ORIGINS" in rec.message
+    ]
+    assert len(invalid_warnings) == 4
+    assert fallback_warnings == []
+    assert all("topsecret" not in msg for msg in invalid_warnings)
+    assert any("<redacted>@" in msg for msg in invalid_warnings)
+    assert any("..." in msg for msg in invalid_warnings)
+
+
+def test_env_cors_allow_origins_unset_or_empty_uses_defaults_and_validates_frontend_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "   ")
+    monkeypatch.delenv("FRONTEND_ORIGIN", raising=False)
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        settings = Settings.from_env(data_dir=tmp_path)
+    assert settings.cors_allow_origins == DEFAULT_CORS_ALLOW_ORIGINS
+    assert caplog.records == []
+
+    monkeypatch.setenv("FRONTEND_ORIGIN", "*")
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        settings_bad_fe = Settings.from_env(data_dir=tmp_path)
+    assert settings_bad_fe.cors_allow_origins == DEFAULT_CORS_ALLOW_ORIGINS
+    assert any("Ignoring invalid FRONTEND_ORIGIN entry" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    monkeypatch.setenv("FRONTEND_ORIGIN", "https://portal.reonic.example/")
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        settings_good_fe = Settings.from_env(data_dir=tmp_path)
+    assert settings_good_fe.cors_allow_origins == (
+        *DEFAULT_CORS_ALLOW_ORIGINS,
+        "https://portal.reonic.example",
+    )
+    assert caplog.records == []

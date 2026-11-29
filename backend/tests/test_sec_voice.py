@@ -12,14 +12,18 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import io
 import math
 import struct
+import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.agent import DummySessionAgent
@@ -103,19 +107,27 @@ class _StubVoiceService:
         )
 
 
-def _make_sec_app(tmp_path: Path) -> tuple[Any, _StubVoiceService]:
-    voice_stub = _StubVoiceService()
+def _make_sec_app(
+    tmp_path: Path,
+    *,
+    max_upload_bytes: int | None = None,
+    voice_service: Any | None = None,
+) -> tuple[Any, Any]:
+    voice_stub = voice_service if voice_service is not None else _StubVoiceService()
     verify_stub = _StubVerifyProvider()
-    settings = Settings(
-        data_dir=tmp_path,
-        db_path=tmp_path / "app.db",
-        media_dir=tmp_path / "media",
-        auto_enrich_property=False,
-        auto_transcribe_voice_memos=True,
-        auth_required=True,
-        auth_otp_cooldown_seconds=0,
-        backoffice_allowed_phones=(BACKOFFICE_PHONE,),
-    )
+    settings_kwargs: dict[str, Any] = {
+        "data_dir": tmp_path,
+        "db_path": tmp_path / "app.db",
+        "media_dir": tmp_path / "media",
+        "auto_enrich_property": False,
+        "auto_transcribe_voice_memos": True,
+        "auth_required": True,
+        "auth_otp_cooldown_seconds": 0,
+        "backoffice_allowed_phones": (BACKOFFICE_PHONE,),
+    }
+    if max_upload_bytes is not None:
+        settings_kwargs["max_upload_bytes"] = max_upload_bytes
+    settings = Settings(**settings_kwargs)
     app = create_app(
         settings=settings,
         agent=DummySessionAgent(),
@@ -705,3 +717,305 @@ def test_authorized_homeowner_and_backoffice_voice_happy_paths(tmp_path: Path) -
         )
         assert bo_retranscribe.status_code == 200
         assert bo_retranscribe.json()["language"] == "de"
+
+
+def test_voice_upload_rate_limit_and_transcribe_limit(tmp_path: Path) -> None:
+    """Enforce upload request count and transcription rate limits (429 + Retry-After) on voice endpoints."""
+    app, voice_stub = _make_sec_app(tmp_path)
+    wav = _make_wav_bytes(duration_s=0.05)
+
+    # Tighten app-scoped limits for deterministic rate-limit testing
+    app.state.media_upload_window_seconds = 60.0
+    app.state.media_upload_max_per_window = 10
+    app.state.media_transcribe_max_per_window = 1
+    app.state.media_upload_max_bytes_per_window = 10_000_000
+
+    with (
+        TestClient(app) as bo_client,
+        TestClient(app) as ho_a_client,
+        TestClient(app) as ho_b_client,
+    ):
+        ctx = _seed_actors_and_audits(bo_client, ho_a_client, ho_b_client)
+        audit_a1 = ctx["audit_a1"]
+
+        # 1. First auto-transcribe upload succeeds
+        first = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "true"},
+            files={"file": ("memo1.wav", wav, "audio/wav")},
+        )
+        assert first.status_code == 200, first.text
+        media_id = first.json()["media"]["media_id"]
+        assert len(voice_stub.calls) == 1
+        files_after_first = _media_files(tmp_path)
+
+        # 2. Second auto-transcribe upload exceeds transcribe limit -> 429 + Retry-After, zero disk/STT writes
+        second = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "true"},
+            files={"file": ("memo2.wav", wav, "audio/wav")},
+        )
+        assert second.status_code == 429
+        assert "retry-after" in second.headers
+        assert int(second.headers["retry-after"]) >= 1
+        assert len(voice_stub.calls) == 1
+        assert _media_files(tmp_path) == files_after_first
+
+        # 3. Direct /transcribe endpoint shares the transcription bucket -> 429 + Retry-After
+        direct_tr = ho_a_client.post(
+            f"/api/v1/voice/memos/{media_id}/transcribe",
+            json={"force": True},
+        )
+        assert direct_tr.status_code == 429
+        assert "retry-after" in direct_tr.headers
+        assert len(voice_stub.calls) == 1
+
+        # 4. Upload request count limit (even with auto_transcribe=false) -> 429 + Retry-After
+        app.state.media_upload_max_per_window = 2
+        limited = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "false"},
+            files={"file": ("memo3.wav", wav, "audio/wav")},
+        )
+        assert limited.status_code == 429
+        assert "retry-after" in limited.headers
+        assert int(limited.headers["retry-after"]) >= 1
+        assert _media_files(tmp_path) == files_after_first
+
+
+def test_voice_upload_size_limit_and_byte_quota(tmp_path: Path) -> None:
+    """Enforce bounded file size (413/400) and sliding-window byte quota (429 + Retry-After) on voice uploads."""
+    wav = _make_wav_bytes(duration_s=0.05)  # ~1644 bytes
+    wav_len = len(wav)
+    assert wav_len > 1000
+
+    app, voice_stub = _make_sec_app(tmp_path, max_upload_bytes=wav_len + 100)
+    app.state.media_upload_window_seconds = 60.0
+    app.state.media_upload_max_per_window = 50
+    app.state.media_transcribe_max_per_window = 50
+    # Allow exactly one wav upload within the rolling window, block the second
+    app.state.media_upload_max_bytes_per_window = wav_len + (wav_len // 2)
+
+    with (
+        TestClient(app) as bo_client,
+        TestClient(app) as ho_a_client,
+        TestClient(app) as ho_b_client,
+    ):
+        ctx = _seed_actors_and_audits(bo_client, ho_a_client, ho_b_client)
+        audit_a1 = ctx["audit_a1"]
+        files_before = _media_files(tmp_path)
+
+        # 1. Single oversized upload (> max_upload_bytes) -> 413, zero disk/STT writes
+        too_big_wav = _make_wav_bytes(duration_s=0.2)
+        assert len(too_big_wav) > wav_len + 100
+        oversized = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "false"},
+            files={"file": ("huge.wav", too_big_wav, "audio/wav")},
+        )
+        assert oversized.status_code == 413
+        assert _media_files(tmp_path) == files_before
+        assert len(voice_stub.calls) == 0
+
+        # 2. Empty upload -> 400
+        empty = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "false"},
+            files={"file": ("empty.wav", b"", "audio/wav")},
+        )
+        assert empty.status_code == 400
+        assert _media_files(tmp_path) == files_before
+
+        # 3. First valid upload within byte quota succeeds (200)
+        ok = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "true"},
+            files={"file": ("quota1.wav", wav, "audio/wav")},
+        )
+        assert ok.status_code == 200, ok.text
+        files_after_ok = _media_files(tmp_path)
+        assert len(files_after_ok) == len(files_before) + 1
+        assert len(voice_stub.calls) == 1
+
+        # 4. Second valid upload pushes window total over byte quota -> 429 + Retry-After, zero side effects
+        over_quota = ho_a_client.post(
+            "/api/v1/voice/memos",
+            data={"thread_id": audit_a1["thread_id"], "auto_transcribe": "true"},
+            files={"file": ("quota2.wav", wav, "audio/wav")},
+        )
+        assert over_quota.status_code == 429
+        assert "retry-after" in over_quota.headers
+        assert int(over_quota.headers["retry-after"]) >= 1
+        assert _media_files(tmp_path) == files_after_ok
+        assert len(voice_stub.calls) == 1
+
+
+def test_voice_upload_concurrency_semaphore_and_error_release(tmp_path: Path) -> None:
+    """Enforce bounded upload/STT processing concurrency and guarantee semaphore release on completion & errors."""
+
+    class _SlowTrackingVoiceService:
+        def __init__(self) -> None:
+            self.active = 0
+            self.peak = 0
+            self.calls = 0
+
+        async def transcribe_file(
+            self,
+            audio_path: Path,
+            *,
+            mime_type: str | None = None,
+            language: str | None = None,
+        ) -> TranscriptionResult:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.calls += 1
+            try:
+                await asyncio.sleep(0.05)
+                return TranscriptionResult(
+                    text="Meter cabinet check complete.",
+                    segments=[TranscriptSegment(text="Meter cabinet check complete.", start_s=0.0, stop_s=0.5)],
+                    language=language or "en",
+                    provider="gradium",
+                    model_name="default",
+                    request_id=f"req_{uuid4().hex[:8]}",
+                    duration_seconds=0.5,
+                )
+            finally:
+                self.active -= 1
+
+    slow_voice = _SlowTrackingVoiceService()
+    app, _ = _make_sec_app(tmp_path, voice_service=slow_voice)
+    app.state.media_upload_max_concurrent = 1
+    app.state.media_upload_max_per_window = 50
+    app.state.media_transcribe_max_per_window = 50
+    app.state.media_upload_max_bytes_per_window = 50_000_000
+
+    wav = _make_wav_bytes(duration_s=0.05)
+
+    # Instrument store_voice_memo to measure real in-flight concurrency across worker threads
+    orig_store = app.state.container.voice_processor.store_voice_memo
+    store_lock = threading.Lock()
+    store_state = {"active": 0, "peak": 0, "fail_next": False}
+
+    def tracked_store(*args: Any, **kwargs: Any) -> Any:
+        with store_lock:
+            store_state["active"] += 1
+            store_state["peak"] = max(store_state["peak"], store_state["active"])
+            should_fail = store_state["fail_next"]
+            store_state["fail_next"] = False
+        try:
+            time.sleep(0.05)
+            if should_fail:
+                raise ValueError("Simulated storage error")
+            return orig_store(*args, **kwargs)
+        finally:
+            with store_lock:
+                store_state["active"] -= 1
+
+    app.state.container.voice_processor.store_voice_memo = tracked_store
+
+    async def _run_concurrency_and_release_checks() -> None:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                # Seed backoffice user, homeowner A, and audit A1 within the active lifespan
+                start = await client.post(
+                    "/api/v1/auth/otp/start",
+                    json={"phone_number": BACKOFFICE_PHONE},
+                )
+                assert start.status_code == 200, start.text
+                verify = await client.post(
+                    "/api/v1/auth/otp/verify",
+                    json={
+                        "challenge_id": start.json()["challenge_id"],
+                        "phone_number": BACKOFFICE_PHONE,
+                        "code": "246810",
+                    },
+                )
+                assert verify.status_code == 200, verify.text
+                bo_headers = {"Authorization": f"Bearer {verify.json()['access_token']}"}
+
+                reg_a = await client.post(
+                    "/api/v1/messaging/register",
+                    json={"phone_number": HOMEOWNER_A_PHONE, "display_name": "Alice Homeowner"},
+                )
+                assert reg_a.status_code == 200, reg_a.text
+                tok_a = reg_a.json()["session_token"]
+
+                audit_res = await client.post(
+                    "/api/v1/audits",
+                    headers=bo_headers,
+                    json={
+                        "homeowner_phone": HOMEOWNER_A_PHONE,
+                        "homeowner_name": "Alice Homeowner",
+                        "address": "Sonnenallee 1, Berlin",
+                    },
+                )
+                assert audit_res.status_code == 201, audit_res.text
+                thread_id = audit_res.json()["thread_id"]
+                headers = {"X-Homeowner-Token": tok_a}
+
+                # 1. Three concurrent uploads must be serialized by the concurrency=1 semaphore
+                responses = await asyncio.gather(
+                    *[
+                        client.post(
+                            "/api/v1/voice/memos",
+                            headers=headers,
+                            data={"thread_id": thread_id, "auto_transcribe": "true"},
+                            files={"file": (f"conc_{i}.wav", wav, "audio/wav")},
+                        )
+                        for i in range(3)
+                    ]
+                )
+                for res in responses:
+                    assert res.status_code == 200, res.text
+                assert store_state["peak"] == 1
+                assert slow_voice.peak == 1
+                assert slow_voice.calls == 3
+
+                sem: asyncio.Semaphore = app.state._media_processing_semaphore
+                assert not sem.locked()
+
+                # 2. Semaphore is released when store_voice_memo raises ValueError (422)
+                store_state["fail_next"] = True
+                err_store_res = await client.post(
+                    "/api/v1/voice/memos",
+                    headers=headers,
+                    data={"thread_id": thread_id, "auto_transcribe": "false"},
+                    files={"file": ("fail_store.wav", wav, "audio/wav")},
+                )
+                assert err_store_res.status_code == 422
+                assert not sem.locked()
+
+                # 3. Semaphore is released when transcribe_media raises an unexpected error (500)
+                orig_transcribe = app.state.container.voice_processor.transcribe_media
+
+                async def failing_transcribe(*args: Any, **kwargs: Any) -> Any:
+                    raise RuntimeError("Simulated unexpected STT crash")
+
+                app.state.container.voice_processor.transcribe_media = failing_transcribe
+                try:
+                    err_tr_res = await client.post(
+                        "/api/v1/voice/memos",
+                        headers=headers,
+                        data={"thread_id": thread_id, "auto_transcribe": "true"},
+                        files={"file": ("fail_tr.wav", wav, "audio/wav")},
+                    )
+                    assert err_tr_res.status_code == 500
+                    assert not sem.locked()
+                finally:
+                    app.state.container.voice_processor.transcribe_media = orig_transcribe
+
+                # 4. Subsequent normal authorized upload succeeds (semaphore was not leaked)
+                after_err_res = await client.post(
+                    "/api/v1/voice/memos",
+                    headers=headers,
+                    data={"thread_id": thread_id, "auto_transcribe": "true"},
+                    files={"file": ("after_err.wav", wav, "audio/wav")},
+                )
+                assert after_err_res.status_code == 200, after_err_res.text
+                assert not sem.locked()
+
+    asyncio.run(_run_concurrency_and_release_checks())

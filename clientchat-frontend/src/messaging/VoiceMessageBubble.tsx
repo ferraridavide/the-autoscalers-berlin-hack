@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, Loader2, Mic, Pause, Play, Volume2 } from 'lucide-react'
 import type { ChatAttachment } from '../api'
 
@@ -98,8 +98,11 @@ export function VoiceMessageBubble({
 
   const speed = SPEEDS[speedIdx]
 
-  const stopPlayback = () => {
-    if (isMockTts) {
+  const isMockTtsRef = useRef(isMockTts)
+  isMockTtsRef.current = isMockTts
+
+  const stopPlayback: StopFn = useCallback(() => {
+    if (isMockTtsRef.current) {
       if (mockTimerRef.current !== null) {
         window.clearInterval(mockTimerRef.current)
         mockTimerRef.current = null
@@ -117,7 +120,7 @@ export function VoiceMessageBubble({
     }
     setIsPlaying(false)
     releaseAudioFocus(stopPlayback)
-  }
+  }, [])
 
   const startMockSpeech = () => {
     const textToSpeak =
@@ -290,11 +293,18 @@ export function VoiceMessageBubble({
     return () => {
       if (mockTimerRef.current !== null) {
         window.clearInterval(mockTimerRef.current)
+        mockTimerRef.current = null
+      }
+      if (isMockTtsRef.current && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel()
+      }
+      const audio = audioRef.current
+      if (audio && !audio.paused) {
+        audio.pause()
       }
       releaseAudioFocus(stopPlayback)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [stopPlayback])
 
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0
   const activeBars = Math.round(progress * BAR_COUNT)
@@ -326,10 +336,14 @@ export function VoiceMessageBubble({
             setCurrentTime(0)
             releaseAudioFocus(stopPlayback)
           }}
-          onPause={() => setIsPlaying(false)}
+          onPause={() => {
+            setIsPlaying(false)
+            releaseAudioFocus(stopPlayback)
+          }}
           onError={() => {
             setIsLoading(false)
             setIsPlaying(false)
+            releaseAudioFocus(stopPlayback)
             setLoadError('Audio unavailable')
           }}
         />

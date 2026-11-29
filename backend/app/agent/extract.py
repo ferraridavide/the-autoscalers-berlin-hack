@@ -309,22 +309,64 @@ def _extract_passage_dimensions(text: str) -> tuple[int | None, int | None, list
             superseded.append(f"Earlier height stated: {all_h[0]} cm")
         height = all_h[-1]
 
-    # Self-correction like "eighty... no, 76" or "180 cm... wait, actually 195"
-    corr = re.findall(
-        r"(?:eighty|80|\d{2,3})\s*(?:cm|centimetres?|centimeters?)?\s*(?:\.\.\.|,|—|-)?\s*"
-        r"(?:(?:no|wait|actually|sorry|correction)[,\s]+)+(\d{2,3})",
-        text,
+    # Self-correction like "eighty... no, 76", "180 cm... wait, actually 195",
+    # or "height is 150 cm... no, 135 cm"
+    corr_re = re.compile(
+        r"(eighty|80|\d{2,3})\s*(?:cm|centimetres?|centimeters?)?\s*"
+        r"(?:(?:clear\s+)?(wide|width|high|tall|height)\b)?\s*"
+        r"(?:\.\.\.|,|—|-)?\s*"
+        r"(?:(?:no|wait|actually|sorry|correction)[,\s]+)+(\d{2,3})"
+        r"(?:\s*(?:cm|centimetres?|centimeters?)?\s*(?:clear\s*)?(wide|width|high|tall|height)\b)?",
         re.I,
     )
-    if corr:
-        corrected = int(corr[-1])
-        if corrected < 140:
+    prefix_dim_re = re.compile(
+        r"\b(wide|width|high|tall|height)\s*"
+        r"(?:is|of|:|was|around|about|roughly|approx(?:imately)?|maybe|at)?\s*"
+        r"(?:about\s*|around\s*)?$",
+        re.I,
+    )
+
+    def _dim_from_keyword(kw: str | None) -> str | None:
+        if not kw:
+            return None
+        low_kw = kw.lower()
+        if low_kw in ("wide", "width"):
+            return "width"
+        if low_kw in ("high", "tall", "height"):
+            return "height"
+        return None
+
+    for m in corr_re.finditer(text):
+        raw_initial = m.group(1)
+        initial_val = 80 if raw_initial.lower() == "eighty" else int(raw_initial)
+        corrected = int(m.group(3))
+
+        # Prefer explicit dimension keywords (trailing > mid > immediately preceding prefix)
+        prefix_match = prefix_dim_re.search(text[: m.start()])
+        target_dim = (
+            _dim_from_keyword(m.group(4))
+            or _dim_from_keyword(m.group(2))
+            or _dim_from_keyword(prefix_match.group(1) if prefix_match else None)
+        )
+        if target_dim is None:
+            if initial_val == height and initial_val != width:
+                target_dim = "height"
+            elif initial_val == width and initial_val != height:
+                target_dim = "width"
+            else:
+                target_dim = "width" if corrected < 140 else "height"
+
+        if target_dim == "width":
             if width and width != corrected:
                 superseded.append(f"Corrected earlier width {width} cm -> {corrected} cm")
+            elif width is None and initial_val != corrected:
+                superseded.append(f"Corrected earlier width {initial_val} cm -> {corrected} cm")
             width = corrected
         else:
             if height and height != corrected:
                 superseded.append(f"Corrected earlier height {height} cm -> {corrected} cm")
+            elif height is None and initial_val != corrected:
+                superseded.append(f"Corrected earlier height {initial_val} cm -> {corrected} cm")
             height = corrected
 
     return width, height, superseded

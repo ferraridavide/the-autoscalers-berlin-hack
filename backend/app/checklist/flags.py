@@ -161,23 +161,33 @@ def evaluate_flags(
         )
 
     # 2. Outdated meter cabinet (screw fuses, wooden board, no free meter space, or replacement=yes)
-    old_cab_reasons: list[str] = []
+    #    Distinguish definitive outdated triggers from uncertain mixed fuses so flag text matches
+    #    derive_meter_cabinet_replacement ("yes" vs "not_sure").
+    definitive_cab_reasons: list[str] = []
+    uncertain_cab_reasons: list[str] = []
     old_cab_files: set[str] = set()
     for ph, val, _ in _find_obs(photos, "fuse_type"):
-        if str(val).lower() in ("screw_in", "mixed"):
-            old_cab_reasons.append(f"fuse_type={val}")
+        low_val = str(val).lower()
+        if low_val == "screw_in":
+            definitive_cab_reasons.append(f"fuse_type={val}")
+            old_cab_files.add(ph.file)
+        elif low_val == "mixed":
+            uncertain_cab_reasons.append(f"fuse_type={val}")
             old_cab_files.add(ph.file)
     for ph, val, _ in _find_obs(photos, "board_material"):
         if str(val).lower() == "wood":
-            old_cab_reasons.append("wooden board")
+            definitive_cab_reasons.append("wooden board")
             old_cab_files.add(ph.file)
     for ph, val, _ in _find_obs(photos, "free_meter_space"):
         if val is False:
-            old_cab_reasons.append("no free meter space")
+            definitive_cab_reasons.append("no free meter space")
             old_cab_files.add(ph.file)
 
     repl_item = items.get("pv_meter_cabinet_replacement")
-    if old_cab_reasons or (repl_item and str(repl_item.value).lower() == "yes"):
+    repl_is_yes = bool(repl_item and str(repl_item.value).lower() == "yes")
+    is_definitive_old_cab = bool(definitive_cab_reasons) or repl_is_yes
+    old_cab_reasons = definitive_cab_reasons + uncertain_cab_reasons
+    if is_definitive_old_cab or uncertain_cab_reasons:
         rule = rules["flag_old_meter_cabinet"]
         ev = [
             Evidence(type="photo", file=f, quote=", ".join(sorted(set(old_cab_reasons))) or None)
@@ -186,11 +196,20 @@ def evaluate_flags(
         if not ev and repl_item:
             ev = list(repl_item.evidence[:2])
         detail = f" ({', '.join(sorted(set(old_cab_reasons)))})" if old_cab_reasons else ""
+        if is_definitive_old_cab:
+            flag_level = rule["level"]
+            flag_text = f"Meter cabinet replacement likely{detail}. Verify VDE-AR-N 4100 compliance."
+        else:
+            flag_level = "medium"
+            flag_text = (
+                f"Meter cabinet replacement uncertain{detail} — electrician review needed to verify "
+                "VDE-AR-N 4100 compliance."
+            )
         flags.append(
             Flag(
                 flag_id="flag_old_meter_cabinet",
-                level=rule["level"],
-                text=f"Meter cabinet replacement likely{detail}. Verify VDE-AR-N 4100 compliance.",
+                level=flag_level,
+                text=flag_text,
                 item_ids=list(rule["item_ids"]),
                 evidence=ev,
                 needs_site_visit=bool(rule["needs_site_visit"]),

@@ -478,3 +478,110 @@ def test_bulk_upload_prompts_home_tour_only_after_all_questionnaires_completed(
         ).json()["scenes"]
         assert len(scenes) == 1
         assert scenes[0]["zone_name"] == "Basement"
+
+
+def test_demo_homeowner_test_case_login_allowlisted_and_fail_closed(tmp_path: Path) -> None:
+    """Test-case login presets work for allowlisted seeded phones and fail closed otherwise."""
+    app_enabled = _make_app(tmp_path, auth_required=True)
+    with TestClient(app_enabled) as admin_client, TestClient(app_enabled) as client:
+        admin_headers = _login_backoffice_demo(admin_client)
+
+        # Create a real audit for one of the allowlisted test cases (Clara & Lukas Hoffmann)
+        seeded = admin_client.post(
+            "/api/v1/audits",
+            headers=admin_headers,
+            json={
+                "homeowner_phone": "+491705550199",
+                "homeowner_name": "Clara & Lukas Hoffmann",
+                "address": "Lindenstraße 8, 12207 Berlin",
+                "mode": "homeowner",
+                "enrich_property": False,
+            },
+        )
+        assert seeded.status_code == 201, seeded.text
+        seeded_thread_id = seeded.json()["thread_id"]
+
+        # Create an audit for a NON-allowlisted private phone
+        private = admin_client.post(
+            "/api/v1/audits",
+            headers=admin_headers,
+            json={
+                "homeowner_phone": "+4915199998877",
+                "homeowner_name": "Private Customer",
+                "address": "Privatweg 99, 10115 Berlin",
+                "mode": "homeowner",
+                "enrich_property": False,
+            },
+        )
+        assert private.status_code == 201
+
+        # 1. GET /api/v1/messaging/demo-cases lists the 4 seeded test cases (never private phones)
+        cases_res = client.get("/api/v1/messaging/demo-cases")
+        assert cases_res.status_code == 200, cases_res.text
+        cases_body = cases_res.json()
+        assert cases_body["enabled"] is True
+        phones = [c["phone_number"] for c in cases_body["cases"]]
+        assert phones == [
+            "+491705550199",
+            "+491705550200",
+            "+491701110001",
+            "+491701110002",
+        ]
+        assert "+4915199998877" not in phones
+        hoffmann_case = cases_body["cases"][0]
+        assert hoffmann_case["thread_count"] == 1
+        assert hoffmann_case["status"] == "in_progress"
+
+        # 2. POST /api/v1/messaging/demo-login signs directly into the allowlisted test case
+        login_res = client.post(
+            "/api/v1/messaging/demo-login",
+            json={"phone_number": "+49 170 555 0199"},
+        )
+        assert login_res.status_code == 200, login_res.text
+        assert "rsc_homeowner_session" in login_res.cookies
+        login_data = login_res.json()
+        assert login_data["phone_number"] == "+491705550199"
+        assert len(login_data["threads"]) == 1
+        assert login_data["threads"][0]["thread_id"] == seeded_thread_id
+
+        # Subsequent /register resume with the issued token succeeds
+        resume_res = client.post(
+            "/api/v1/messaging/register",
+            headers={"X-Homeowner-Token": login_data["session_token"]},
+            json={"phone_number": "+491705550199"},
+        )
+        assert resume_res.status_code == 200, resume_res.text
+
+        # WS connection works immediately
+        with client.websocket_connect(login_data["ws_url"]) as ws:
+            conn = ws.receive_json()
+            assert conn["type"] == "session.connected"
+            assert conn["payload"]["phone_number"] == "+491705550199"
+
+        # 3. Non-allowlisted private phone is rejected with 403
+        denied_private = client.post(
+            "/api/v1/messaging/demo-login",
+            json={"phone_number": "+4915199998877"},
+        )
+        assert denied_private.status_code == 403
+
+    # 4. When RSC_DEMO_AUTH_SKIP is disabled, demo-cases is empty and demo-login returns 403
+    disabled_settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "app.db",
+        media_dir=tmp_path / "media",
+        auto_enrich_property=False,
+        auto_transcribe_voice_memos=False,
+        auth_required=True,
+        demo_auth_skip_enabled=False,
+    )
+    app_disabled = create_app(settings=disabled_settings, property_service=None, voice_service=None)
+    with TestClient(app_disabled) as client_off:
+        off_cases = client_off.get("/api/v1/messaging/demo-cases").json()
+        assert off_cases == {"enabled": False, "cases": []}
+        off_login = client_off.post(
+            "/api/v1/messaging/demo-login",
+            json={"phone_number": "+491705550199"},
+        )
+        assert off_login.status_code == 403
+
