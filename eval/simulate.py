@@ -23,6 +23,7 @@ if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
 from app.agent.session_agent import SiteCheckSessionAgent
+from app.telemetry import emit_eval_run_event, flush_telemetry
 from app.models import (
     AuditConnectionState,
     AuditDetail,
@@ -210,6 +211,12 @@ async def run_all_evals(*, use_llm: bool = False, write_output: bool = True) -> 
     if write_output:
         RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
         RESULTS_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    try:
+        emit_eval_run_event(report)
+        flush_telemetry()
+    except Exception:
+        pass
 
     return report
 

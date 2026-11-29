@@ -28,15 +28,25 @@ variable "artifact_repo_name" {
 }
 
 variable "image_tag" {
-  description = "Container image tag for sitecheck-3dgs-worker."
+  description = "Immutable container image tag (e.g. git SHA or release tag) for sitecheck-3dgs-worker. Mutable 'latest' is disallowed."
   type        = string
-  default     = "latest"
+  default     = ""
+
+  validation {
+    condition     = var.image_tag != "latest"
+    error_message = "image_tag must not be mutable 'latest'; supply an immutable commit SHA, release tag, or full digest via worker_image."
+  }
 }
 
 variable "worker_image" {
-  description = "Optional full container image URI override."
+  description = "Optional full container image URI override (prefer an immutable @sha256:... digest)."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.worker_image == "" || !endswith(var.worker_image, ":latest")
+    error_message = "worker_image must not end with mutable ':latest'; use an immutable tag or @sha256:... digest."
+  }
 }
 
 variable "job_name" {

@@ -1,6 +1,11 @@
 terraform {
   required_version = ">= 1.5.0"
 
+  # Production deployments should use a remote GCS state backend with locking.
+  # Uncomment and initialize with:
+  #   terraform init -backend-config="bucket=<tf-state-bucket>" -backend-config="prefix=sitecheck-3dgs"
+  # backend "gcs" {}
+
   required_providers {
     google = {
       source  = "hashicorp/google"
@@ -84,6 +89,20 @@ resource "google_storage_bucket" "scenes" {
   public_access_prevention    = "enforced"
   force_destroy               = var.force_destroy_buckets
 
+  versioning {
+    enabled = true
+  }
+
+  lifecycle_rule {
+    condition {
+      num_newer_versions = 3
+      days_since_noncurrent_time = 30
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
   cors {
     origin          = local.cors_origins
     method          = ["GET", "HEAD", "OPTIONS"]
@@ -119,9 +138,9 @@ resource "google_storage_bucket_iam_member" "worker_raw_viewer" {
   member = "serviceAccount:${google_service_account.worker.email}"
 }
 
-resource "google_storage_bucket_iam_member" "worker_scenes_admin" {
+resource "google_storage_bucket_iam_member" "worker_scenes_user" {
   bucket = google_storage_bucket.scenes.name
-  role   = "roles/storage.objectAdmin"
+  role   = "roles/storage.objectUser"
   member = "serviceAccount:${google_service_account.worker.email}"
 }
 
@@ -189,11 +208,18 @@ resource "google_cloud_run_v2_job" "worker" {
     }
   }
 
+  lifecycle {
+    precondition {
+      condition     = var.worker_image != "" || var.image_tag != ""
+      error_message = "Set either worker_image (preferred: @sha256:... digest) or an immutable image_tag."
+    }
+  }
+
   depends_on = [
     google_project_service.apis,
     google_artifact_registry_repository.worker_repo,
     google_storage_bucket_iam_member.worker_raw_viewer,
-    google_storage_bucket_iam_member.worker_scenes_admin,
+    google_storage_bucket_iam_member.worker_scenes_user,
     google_storage_bucket_iam_member.worker_weights_viewer,
   ]
 }

@@ -14,7 +14,8 @@ REPO_NAME="${REPO_NAME:-sitecheck-3dgs}"
 JOB_NAME="${JOB_NAME:-sitecheck-3dgs-worker}"
 SA_NAME="${SA_NAME:-sitecheck-3dgs-worker}"
 WORKER_SA="${WORKER_SA:-}"
-IMAGE_TAG="${IMAGE_TAG:-latest}"
+DEFAULT_TAG="$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || date -u +%Y%m%d%H%M%S)"
+IMAGE_TAG="${IMAGE_TAG:-${DEFAULT_TAG}}"
 
 log() {
   printf '\n\033[1;34m[sitecheck-3dgs]\033[0m %s\n' "$*"
@@ -51,11 +52,20 @@ BUCKET_PREFIX="${BUCKET_PREFIX:-${PROJECT_ID}-sitecheck-3dgs}"
 RAW_BUCKET="${BUCKET_PREFIX}-raw"
 SCENES_BUCKET="${BUCKET_PREFIX}-scenes"
 WEIGHTS_BUCKET="${BUCKET_PREFIX}-weights"
-DEFAULT_COMPUTE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 SA_EMAIL="${WORKER_SA:-${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com}"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/sitecheck-3dgs-worker:${IMAGE_TAG}"
 
+if [[ "${IMAGE_TAG}" == "latest" ]]; then
+  fail "Refusing to deploy mutable image tag 'latest'. Set IMAGE_TAG to an immutable git SHA or version tag."
+fi
+
+if [[ ! "${FRONTEND_ORIGIN}" =~ ^https?://[^[:space:]\"\'\\]+$ ]]; then
+  fail "Invalid FRONTEND_ORIGIN '${FRONTEND_ORIGIN}'. Expected an http:// or https:// origin."
+fi
+
+GENERATED_WEBHOOK_SECRET=0
 if [[ -z "${WEBHOOK_SECRET:-}" ]]; then
+  GENERATED_WEBHOOK_SECRET=1
   if command -v openssl >/dev/null 2>&1; then
     WEBHOOK_SECRET="$(openssl rand -hex 24)"
   else
@@ -146,10 +156,11 @@ ensure_bucket "${RAW_BUCKET}"
 ensure_bucket "${SCENES_BUCKET}"
 ensure_bucket "${WEIGHTS_BUCKET}"
 
-# Build deduplicated CORS origins list
-ORIGINS_JSON='["http://localhost:5173"]'
-if [[ "${FRONTEND_ORIGIN}" != "http://localhost:5173" ]]; then
-  ORIGINS_JSON="[\"http://localhost:5173\", \"${FRONTEND_ORIGIN}\"]"
+# Build deduplicated CORS origins list safely using jq or python3 (never raw string interpolation)
+if command -v jq >/dev/null 2>&1; then
+  ORIGINS_JSON="$(jq -cn --arg origin "${FRONTEND_ORIGIN}" '(["http://localhost:5173", $origin] | unique)')"
+else
+  ORIGINS_JSON="$(FRONTEND_ORIGIN="${FRONTEND_ORIGIN}" python3 -c 'import json, os; origins = ["http://localhost:5173"]; o = os.environ["FRONTEND_ORIGIN"]; origins.append(o) if o not in origins else None; print(json.dumps(origins))')"
 fi
 
 cat > "${TMP_DIR}/raw-lifecycle.json" <<'EOF'
@@ -210,13 +221,12 @@ bind_bucket_iam() {
 if [[ -n "${WORKER_SA}" ]]; then
   log "Using explicitly provided WORKER_SA: ${SA_EMAIL}"
   if ! bind_bucket_iam "${RAW_BUCKET}" "roles/storage.objectViewer" "${SA_EMAIL}" \
-    || ! bind_bucket_iam "${SCENES_BUCKET}" "roles/storage.objectAdmin" "${SA_EMAIL}" \
+    || ! bind_bucket_iam "${SCENES_BUCKET}" "roles/storage.objectUser" "${SA_EMAIL}" \
     || ! bind_bucket_iam "${WEIGHTS_BUCKET}" "roles/storage.objectViewer" "${SA_EMAIL}"; then
-    warn "Could not update bucket IAM bindings for ${SA_EMAIL} (insufficient setIamPolicy permissions); assuming ${SA_EMAIL} already has project-level GCS access."
+    warn "Could not update bucket IAM bindings for ${SA_EMAIL} (insufficient setIamPolicy permissions); ensure ${SA_EMAIL} already has least-privilege access to raw/scenes/weights buckets."
   fi
 else
-  log "Ensuring runtime Service Account '${SA_EMAIL}' exists..."
-  SA_READY=1
+  log "Ensuring dedicated least-privilege runtime Service Account '${SA_EMAIL}' exists..."
   if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     if gcloud iam service-accounts create "${SA_NAME}" \
       --display-name="SiteCheck 3DGS Cloud Run Job Worker" \
@@ -224,22 +234,17 @@ else
       --quiet >/dev/null 2>&1; then
       sleep 5
     else
-      warn "Cannot create Service Account '${SA_EMAIL}' (restricted IAM). Falling back to default Compute Engine SA: ${DEFAULT_COMPUTE_SA}"
-      SA_EMAIL="${DEFAULT_COMPUTE_SA}"
-      SA_READY=0
+      fail "Cannot create dedicated Service Account '${SA_EMAIL}' (restricted IAM). Refusing to fall back to the over-privileged Default Compute Engine SA. Ask a project admin to provision '${SA_EMAIL}' and re-run with WORKER_SA='${SA_EMAIL}'."
     fi
   else
     echo "  Service Account '${SA_EMAIL}' already exists."
   fi
 
-  if [[ "${SA_READY}" -eq 1 ]]; then
-    log "Granting least-privilege GCS bucket permissions to ${SA_EMAIL}..."
-    if ! bind_bucket_iam "${RAW_BUCKET}" "roles/storage.objectViewer" "${SA_EMAIL}" \
-      || ! bind_bucket_iam "${SCENES_BUCKET}" "roles/storage.objectAdmin" "${SA_EMAIL}" \
-      || ! bind_bucket_iam "${WEIGHTS_BUCKET}" "roles/storage.objectViewer" "${SA_EMAIL}"; then
-      warn "Bucket IAM policy binding denied for '${SA_EMAIL}' (missing setIamPolicy permission). Falling back to default Compute Engine SA: ${DEFAULT_COMPUTE_SA}"
-      SA_EMAIL="${DEFAULT_COMPUTE_SA}"
-    fi
+  log "Granting least-privilege GCS bucket permissions to ${SA_EMAIL}..."
+  if ! bind_bucket_iam "${RAW_BUCKET}" "roles/storage.objectViewer" "${SA_EMAIL}" \
+    || ! bind_bucket_iam "${SCENES_BUCKET}" "roles/storage.objectUser" "${SA_EMAIL}" \
+    || ! bind_bucket_iam "${WEIGHTS_BUCKET}" "roles/storage.objectViewer" "${SA_EMAIL}"; then
+    fail "Bucket IAM policy binding denied for '${SA_EMAIL}' (missing storage.buckets.setIamPolicy). Refusing to fall back to the Default Compute Engine SA. Grant roles/storage.objectViewer on raw/weights and roles/storage.objectUser on scenes, then re-run with WORKER_SA='${SA_EMAIL}'."
   fi
 fi
 echo "  Runtime Service Account: ${SA_EMAIL}"
@@ -272,10 +277,10 @@ gcloud run jobs deploy "${JOB_NAME}" \
   --set-env-vars="WEIGHTS_DIR=/mnt/weights,WEIGHTS_BUCKET=${WEIGHTS_BUCKET},PIPELINE_PRESET=fast,BACKEND_ENGINE=auto" \
   --quiet
 
-# 8. Print FastAPI backend .env configuration
-log "Deployment complete! Add these variables to your FastAPI backend .env:"
-cat <<EOF
-
+# 8. Write FastAPI backend .env snippet safely (never echo webhook secret in plaintext logs)
+SECRET_ENV_FILE="$(mktemp "${TMPDIR:-/tmp}/sitecheck-3dgs-env.XXXXXX")"
+chmod 600 "${SECRET_ENV_FILE}"
+cat > "${SECRET_ENV_FILE}" <<EOF
 # --- SiteCheck 3DGS GCP Cloud Run Jobs ---
 GCP_PROJECT_ID=${PROJECT_ID}
 GCP_REGION=${REGION}
@@ -285,3 +290,25 @@ GCP_3DGS_WEIGHTS_BUCKET=${WEIGHTS_BUCKET}
 GCP_3DGS_JOB_NAME=${JOB_NAME}
 GCP_3DGS_WEBHOOK_SECRET=${WEBHOOK_SECRET}
 EOF
+
+log "Deployment complete! Add these non-secret variables to your FastAPI backend .env:"
+cat <<EOF
+
+# --- SiteCheck 3DGS GCP Cloud Run Jobs ---
+GCP_PROJECT_ID=${PROJECT_ID}
+GCP_REGION=${REGION}
+GCP_3DGS_RAW_BUCKET=${RAW_BUCKET}
+GCP_3DGS_SCENES_BUCKET=${SCENES_BUCKET}
+GCP_3DGS_WEIGHTS_BUCKET=${WEIGHTS_BUCKET}
+GCP_3DGS_JOB_NAME=${JOB_NAME}
+GCP_3DGS_WEBHOOK_SECRET=<redacted; see ${SECRET_ENV_FILE}>
+EOF
+
+if [[ "${GENERATED_WEBHOOK_SECRET}" -eq 1 ]]; then
+  echo ""
+  echo "  A new webhook secret was generated and saved (mode 0600) to: ${SECRET_ENV_FILE}"
+  echo "  Copy it into your backend .env / Secret Manager, then remove the temporary file."
+else
+  echo ""
+  echo "  Full configuration (including your provided WEBHOOK_SECRET) saved (mode 0600) to: ${SECRET_ENV_FILE}"
+fi
