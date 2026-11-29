@@ -331,7 +331,7 @@
         {"type": "photo", "turn_id": "t_014", "file": "23_j2dsl7.jpeg", "quote": null}
       ],
       "needs_site_visit": true,
-      "guidance_url": "https://www.baua.de/EN/Topics/Chemicals-biological-agents/Hazardous-substances/TRGS/TRGS-519.html"
+      "guidance_url": "https://www.baua.de/DE/Angebote/Regelwerk/TRGS/TRGS-519"
     },
     {
       "flag_id": "flag_old_cabinet_002",
@@ -342,7 +342,7 @@
         {"type": "photo", "turn_id": "t_011", "file": "22_hsizg1.jpeg", "quote": null}
       ],
       "needs_site_visit": false,
-      "guidance_url": "https://www.vde.com/en/fnn/topics/metering/vde-ar-n-4100"
+      "guidance_url": "https://www.vde.com/en/fnn/topics/technical-connection-rules/technical-connection-rules-for-low-voltage"
     },
     {
       "flag_id": "flag_main_fuse_003",

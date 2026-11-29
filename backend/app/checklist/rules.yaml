@@ -11,7 +11,7 @@ rules:
       - pv_roof_photos
       - pv_tile_type
     tavily_query: "Germany TRGS 519 asbestos corrugated fibre cement roof solar PV installation regulations"
-    fallback_guidance_url: "https://www.baua.de/EN/Topics/Chemicals-biological-agents/Hazardous-substances/TRGS/TRGS-519.html"
+    fallback_guidance_url: "https://www.baua.de/DE/Angebote/Regelwerk/TRGS/TRGS-519"
 
   - flag_id: flag_old_meter_cabinet
     level: high
@@ -23,7 +23,7 @@ rules:
       - pv_meter_cabinet_photo
       - pv_meter_cabinet_replacement
     tavily_query: "VDE-AR-N 4100 meter cabinet replacement requirements PV heat pump Germany"
-    fallback_guidance_url: "https://www.vde.com/en/fnn/topics/metering/vde-ar-n-4100"
+    fallback_guidance_url: "https://www.vde.com/en/fnn/topics/technical-connection-rules/technical-connection-rules-for-low-voltage"
 
   - flag_id: flag_no_hot_water_tank
     level: medium
@@ -35,7 +35,7 @@ rules:
       - hp_hot_water_type
       - hp_heating_photo
     tavily_query: "heat pump domestic hot water storage tank sizing combi boiler replacement"
-    fallback_guidance_url: "https://www.waermepumpe.de/waermepumpe/funktion-technik/"
+    fallback_guidance_url: "https://www.waermepumpe.de/verbraucher/funktion-waermequellen/"
 
   - flag_id: flag_main_fuse_unknown
     level: medium
@@ -46,7 +46,7 @@ rules:
     item_ids:
       - grid_connection_box_photo
     tavily_query: "Hausanschlusskasten HAK 35A 63A heat pump wallbox VDE Germany"
-    fallback_guidance_url: "https://www.vde.com/en/fnn/topics/grid-connection"
+    fallback_guidance_url: "https://www.vde.com/en/fnn/topics/technical-connection-rules"
 
   - flag_id: flag_possibly_listed_building
     level: medium
@@ -93,4 +93,4 @@ rules:
       - hp_neighbour_distance
       - hp_outdoor_location_photo
     tavily_query: "heat pump TA Laerm neighbour distance noise regulations Germany"
-    fallback_guidance_url: "https://www.waermepumpe.de/schallrechner/"
+    fallback_guidance_url: "https://www.waermepumpe.de/werkzeuge/schallrechner/"
