@@ -15,8 +15,16 @@ import type { ApiMode, ThreadSummary } from '../api'
 import { formatThreadTimestamp, getInitials } from './formatters'
 import type { ConnectionStatus } from './types'
 
-const BACKOFFICE_URL =
-  (import.meta.env.VITE_BACKOFFICE_URL as string | undefined) ?? 'http://localhost:5173/office'
+function resolveBackofficeUrl(): string {
+  const configured = import.meta.env.VITE_BACKOFFICE_URL as string | undefined
+  if (configured) return configured
+  if (typeof window !== 'undefined' && window.location.port === '5174') {
+    return `${window.location.protocol}//${window.location.hostname}:5173/office`
+  }
+  return '/office'
+}
+
+const BACKOFFICE_URL = resolveBackofficeUrl()
 
 interface ThreadListProps {
   apiMode: ApiMode

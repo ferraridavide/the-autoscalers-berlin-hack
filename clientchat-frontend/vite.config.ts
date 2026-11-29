@@ -13,7 +13,11 @@ export default defineConfig({
       '@fixtures': path.resolve(rootDir, '../fixtures'),
     },
   },
+  build: {
+    assetsDir: 'chat-assets',
+  },
   server: {
+    allowedHosts: true,
     fs: {
       allow: [path.resolve(rootDir, '..')],
     },

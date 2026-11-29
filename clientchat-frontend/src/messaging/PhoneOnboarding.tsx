@@ -12,8 +12,16 @@ import {
 import type { ApiMode } from '../api'
 import { generateRandomGermanPhone } from './formatters'
 
-const BACKOFFICE_URL =
-  (import.meta.env.VITE_BACKOFFICE_URL as string | undefined) ?? 'http://localhost:5173/office'
+function resolveBackofficeUrl(): string {
+  const configured = import.meta.env.VITE_BACKOFFICE_URL as string | undefined
+  if (configured) return configured
+  if (typeof window !== 'undefined' && window.location.port === '5174') {
+    return `${window.location.protocol}//${window.location.hostname}:5173/office`
+  }
+  return '/office'
+}
+
+const BACKOFFICE_URL = resolveBackofficeUrl()
 
 interface PhoneOnboardingProps {
   apiMode: ApiMode
