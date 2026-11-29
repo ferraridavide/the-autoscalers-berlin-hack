@@ -592,21 +592,31 @@ export function ChatThread({
                   {/* Quick reply pills */}
                   {showQuickReplies && (
                     <div className="flex flex-wrap gap-1.5 mt-1.5">
-                      {msg.quick_replies!.map((qr) => (
-                        <button
-                          key={qr.id}
-                          type="button"
-                          onClick={() =>
-                            onSendMessage({
-                              threadId: thread.thread_id,
-                              text: qr.value || qr.label,
-                            })
-                          }
-                          className="rounded-full bg-white hover:bg-emerald-50 text-[#008069] border border-[#00a884]/40 shadow-2xs text-xs font-semibold px-3 py-1.5 transition-colors cursor-pointer"
-                        >
-                          {qr.label}
-                        </button>
-                      ))}
+                      {msg.quick_replies!.map((qr) => {
+                        const isAccept = qr.id === 'qr_accept_scheduled_call'
+                        const isReject = qr.id === 'qr_reject_scheduled_call'
+                        return (
+                          <button
+                            key={qr.id}
+                            type="button"
+                            onClick={() =>
+                              onSendMessage({
+                                threadId: thread.thread_id,
+                                text: qr.value || qr.label,
+                              })
+                            }
+                            className={`rounded-full shadow-2xs text-xs font-semibold px-3.5 py-1.5 transition-colors cursor-pointer border ${
+                              isAccept
+                                ? 'bg-[#00a884] hover:bg-[#008f70] text-white border-[#00a884]'
+                                : isReject
+                                  ? 'bg-white hover:bg-rose-50 text-rose-700 border-rose-300'
+                                  : 'bg-white hover:bg-emerald-50 text-[#008069] border-[#00a884]/40'
+                            }`}
+                          >
+                            {qr.label}
+                          </button>
+                        )
+                      })}
                     </div>
                   )}
                 </div>

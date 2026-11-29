@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, Mic, Pause, Play, Volume2 } from 'lucide-react'
-import type { AttachmentRole, ChatAttachment, SenderRole } from '../../../../../api/contracts'
+import { AlertCircle, Loader2, Mic, Pause, Play, Volume2 } from 'lucide-react'
+import type { ChatAttachment, SenderRole } from '../../../../../api/contracts'
 
 export interface AudioMessagePlayerProps {
   attachment: ChatAttachment
@@ -9,24 +9,46 @@ export interface AudioMessagePlayerProps {
   compact?: boolean
 }
 
-const WAVEFORM_BARS = [
-  28, 52, 74, 44, 88, 62, 38, 92, 68, 48, 82, 56, 34, 76, 94, 60, 42, 72, 50, 84, 64, 36, 58, 40,
-]
+const SPEEDS = [1, 1.25, 1.5, 2] as const
+const BAR_COUNT = 28
 
-function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
-  const rounded = Math.floor(seconds)
-  const mins = Math.floor(rounded / 60)
-  const secs = rounded % 60
-  return `${mins}:${secs.toString().padStart(2, '0')}`
+// Global coordinator so only one voice clip plays at a time
+type StopFn = () => void
+let activeStopFn: StopFn | null = null
+function claimAudioFocus(stopSelf: StopFn) {
+  if (activeStopFn && activeStopFn !== stopSelf) {
+    activeStopFn()
+  }
+  activeStopFn = stopSelf
+}
+function releaseAudioFocus(stopSelf: StopFn) {
+  if (activeStopFn === stopSelf) {
+    activeStopFn = null
+  }
 }
 
-function getAudioRoleLabel(role: AttachmentRole | null | undefined, senderRole: SenderRole): string {
-  if (role === 'homeowner_voice') return 'Homeowner Voice'
-  if (role === 'agent_voice') return 'AI Voice'
-  if (senderRole === 'homeowner') return 'Homeowner Voice'
-  if (senderRole === 'agent') return 'AI Voice'
-  return 'Installer Voice'
+function generateWaveform(seed: string): number[] {
+  let hash = 2166136261
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  const bars: number[] = []
+  for (let i = 0; i < BAR_COUNT; i += 1) {
+    hash ^= i * 31
+    hash = Math.imul(hash, 16777619)
+    const normalized = ((hash >>> 0) % 75) + 25 // 25..99%
+    bars.push(normalized)
+  }
+  return bars
+}
+
+function formatSeconds(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00'
+  const total = Math.floor(sec)
+  const mins = Math.floor(total / 60)
+  const rem = total % 60
+  return `${mins}:${rem.toString().padStart(2, '0')}`
 }
 
 function decodeMockTtsText(url: string, fallbackCaption?: string | null): string {
@@ -58,7 +80,6 @@ export function AudioMessagePlayer({
   attachment,
   senderRole,
   messageText,
-  compact = false,
 }: AudioMessagePlayerProps) {
   const isMockTts = attachment.url.startsWith('mock-tts://')
   const mockText = useMemo(
@@ -66,28 +87,38 @@ export function AudioMessagePlayer({
     [isMockTts, attachment.url, attachment.caption]
   )
   const estimatedMockDuration = useMemo(() => {
+    if (typeof attachment.duration_seconds === 'number' && attachment.duration_seconds > 0) {
+      return attachment.duration_seconds
+    }
     if (!isMockTts) return 0
-    const words = mockText.trim().split(/\s+/).filter(Boolean).length
-    return Math.max(3, Math.min(45, Math.round(words / 2.6)))
-  }, [isMockTts, mockText])
+    const words = (mockText || messageText || '').trim().split(/\s+/).filter(Boolean).length
+    return Math.max(4, Math.min(45, Math.round(words / 2.6)))
+  }, [isMockTts, mockText, messageText, attachment.duration_seconds])
 
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const mockTimerRef = useRef<number | null>(null)
-
-  const [isPlaying, setIsPlaying] = useState(false)
-  const [currentTime, setCurrentTime] = useState(0)
-  const [duration, setDuration] = useState<number>(isMockTts ? estimatedMockDuration : 0)
-  const [playbackRate, setPlaybackRate] = useState<1 | 1.5 | 2>(1)
-  const [loadError, setLoadError] = useState(false)
-
+  const bars = useMemo(() => generateWaveform(attachment.media_id), [attachment.media_id])
   const resolvedSrc = useMemo(
     () => (isMockTts ? '' : resolveAudioUrl(attachment.url, attachment.media_id)),
     [isMockTts, attachment.url, attachment.media_id]
   )
 
-  const roleLabel = getAudioRoleLabel(attachment.role, senderRole)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const mockTimerRef = useRef<number | null>(null)
+
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [isLoading, setIsLoading] = useState(!isMockTts)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState<number>(estimatedMockDuration)
+  const [speedIdx, setSpeedIdx] = useState(1) // Default to 1.25x playback speed like chatui
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const speed = SPEEDS[speedIdx]
+  const isHomeownerVoice =
+    attachment.role === 'homeowner_voice' || senderRole === 'homeowner'
+  // Agent bubbles use WhatsApp green (#d9fdd3); homeowner/installer bubbles use white/light indigo
+  const isGreenBubble = senderRole === 'agent'
 
   const showTranscriptCaption = useMemo(() => {
+    if (attachment.transcript) return false
     const cap = attachment.caption?.trim()
     if (!cap) return false
     const body = messageText?.trim()
@@ -95,15 +126,30 @@ export function AudioMessagePlayer({
       return false
     }
     return true
-  }, [attachment.caption, messageText])
+  }, [attachment.transcript, attachment.caption, messageText])
 
   useEffect(() => {
-    if (isMockTts) {
+    if (estimatedMockDuration > 0 && duration === 0) {
       setDuration(estimatedMockDuration)
     }
-  }, [isMockTts, estimatedMockDuration])
+  }, [estimatedMockDuration, duration])
 
-  // Clean up mock timer and speech synthesis on unmount
+  const stopPlayback = () => {
+    if (mockTimerRef.current !== null) {
+      window.clearInterval(mockTimerRef.current)
+      mockTimerRef.current = null
+    }
+    if (isMockTts && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
+    const audio = audioRef.current
+    if (audio && !audio.paused) {
+      audio.pause()
+    }
+    setIsPlaying(false)
+    releaseAudioFocus(stopPlayback)
+  }
+
   useEffect(() => {
     return () => {
       if (mockTimerRef.current !== null) {
@@ -113,42 +159,36 @@ export function AudioMessagePlayer({
       if (isMockTts && typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel()
       }
+      releaseAudioFocus(stopPlayback)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMockTts])
 
-  // Keep HTMLAudioElement playbackRate synced
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.playbackRate = playbackRate
+      audioRef.current.playbackRate = speed
     }
-  }, [playbackRate])
+  }, [speed])
 
-  function stopMockPlayback(resetTime = false) {
-    if (mockTimerRef.current !== null) {
-      window.clearInterval(mockTimerRef.current)
-      mockTimerRef.current = null
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel()
-    }
-    setIsPlaying(false)
-    if (resetTime) setCurrentTime(0)
-  }
-
-  function startMockPlayback(fromSeconds: number) {
-    stopMockPlayback(false)
-    const total = Math.max(estimatedMockDuration, 1)
-    const startOffset = fromSeconds >= total - 0.15 ? 0 : fromSeconds
-    setCurrentTime(startOffset)
+  const startMockSpeech = (fromSeconds: number) => {
+    stopPlayback()
+    claimAudioFocus(stopPlayback)
+    const total = Math.max(duration || estimatedMockDuration, 3)
+    let elapsed = fromSeconds >= total - 0.2 ? 0 : fromSeconds
+    setCurrentTime(elapsed)
     setIsPlaying(true)
+    setLoadError(null)
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window && mockText) {
+    const textToSpeak = mockText || attachment.caption?.trim() || messageText?.trim() || ''
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window && textToSpeak) {
       try {
-        const utterance = new SpeechSynthesisUtterance(mockText)
-        utterance.rate = playbackRate
+        window.speechSynthesis.cancel()
+        const utterance = new SpeechSynthesisUtterance(textToSpeak)
+        utterance.rate = speed
+        utterance.lang = 'en-US'
         utterance.onend = () => {
-          stopMockPlayback(false)
-          setCurrentTime(total)
+          stopPlayback()
+          setCurrentTime(0)
         }
         utterance.onerror = () => {
           // Fall back silently to timer progress
@@ -159,100 +199,79 @@ export function AudioMessagePlayer({
       }
     }
 
-    const startedAt = Date.now()
     mockTimerRef.current = window.setInterval(() => {
-      const elapsed = ((Date.now() - startedAt) / 1000) * playbackRate
-      const next = startOffset + elapsed
-      if (next >= total) {
-        setCurrentTime(total)
-        stopMockPlayback(false)
+      elapsed += 0.1 * speed
+      if (elapsed >= total) {
+        stopPlayback()
+        setCurrentTime(0)
       } else {
-        setCurrentTime(next)
+        setCurrentTime(elapsed)
       }
     }, 100)
   }
 
-  async function togglePlay() {
+  const togglePlay = async () => {
     if (loadError) return
+    if (isPlaying) {
+      stopPlayback()
+      return
+    }
     if (isMockTts) {
-      if (isPlaying) {
-        stopMockPlayback(false)
-      } else {
-        startMockPlayback(currentTime)
-      }
+      startMockSpeech(currentTime)
       return
     }
 
     const audio = audioRef.current
     if (!audio) return
-    if (isPlaying) {
-      audio.pause()
+    claimAudioFocus(stopPlayback)
+    audio.defaultPlaybackRate = speed
+    audio.playbackRate = speed
+    try {
+      await audio.play()
+      audio.playbackRate = speed
+      setIsPlaying(true)
+      setLoadError(null)
+    } catch {
+      releaseAudioFocus(stopPlayback)
+      setLoadError('Could not play audio')
       setIsPlaying(false)
-    } else {
-      try {
-        audio.playbackRate = playbackRate
-        await audio.play()
-        setIsPlaying(true)
-      } catch {
-        setLoadError(true)
-        setIsPlaying(false)
-      }
     }
   }
 
-  function handleSeek(nextFraction: number) {
-    const clamped = Math.max(0, Math.min(1, nextFraction))
-    const targetDuration = duration > 0 ? duration : estimatedMockDuration
-    const nextTime = clamped * targetDuration
+  const seekToRatio = (ratio: number) => {
+    const clamped = Math.max(0, Math.min(1, ratio))
+    const total = duration > 0 ? duration : estimatedMockDuration
+    const nextTime = clamped * total
     setCurrentTime(nextTime)
 
     if (isMockTts) {
-      if (isPlaying) {
-        startMockPlayback(nextTime)
-      }
+      if (isPlaying) startMockSpeech(nextTime)
       return
     }
-    if (audioRef.current && Number.isFinite(audioRef.current.duration)) {
-      audioRef.current.currentTime = clamped * audioRef.current.duration
+    const audio = audioRef.current
+    if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = clamped * audio.duration
+      setCurrentTime(audio.currentTime)
     }
   }
 
-  function cyclePlaybackRate() {
-    setPlaybackRate((prev) => (prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1))
+  const cycleSpeed = () => {
+    const nextIdx = (speedIdx + 1) % SPEEDS.length
+    setSpeedIdx(nextIdx)
+    if (audioRef.current) {
+      audioRef.current.playbackRate = SPEEDS[nextIdx]
+    }
   }
 
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0
-  const isHomeowner = senderRole === 'homeowner'
-  const isInstaller = senderRole === 'installer'
-
-  const containerTone = isInstaller
-    ? 'border-emerald-200/80 bg-white/80'
-    : isHomeowner
-      ? 'border-slate-200/90 bg-slate-50/80'
-      : 'border-indigo-200/70 bg-white/80'
-
-  const playButtonTone = isInstaller
-    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-    : isHomeowner
-      ? 'bg-slate-900 text-white hover:bg-slate-800'
-      : 'bg-indigo-600 text-white hover:bg-indigo-700'
-
-  const activeBarTone = isInstaller
-    ? 'bg-emerald-600'
-    : isHomeowner
-      ? 'bg-slate-800'
-      : 'bg-indigo-600'
-
-  const inactiveBarTone = isInstaller
-    ? 'bg-emerald-200/90'
-    : isHomeowner
-      ? 'bg-slate-300/80'
-      : 'bg-indigo-200/90'
+  const activeBars = Math.round(progress * BAR_COUNT)
 
   return (
     <div
-      className={`rounded-xl border transition-colors ${containerTone} ${
-        compact ? 'px-2.5 py-2' : 'px-3 py-2.5'
+      className={`rounded-xl px-2.5 py-2 border min-w-[235px] sm:min-w-[270px] space-y-1.5 ${
+        isGreenBubble
+          ? 'bg-emerald-700/8 border-emerald-700/15'
+          : 'bg-slate-50 border-slate-200/90'
       }`}
     >
       {!isMockTts && (
@@ -261,115 +280,144 @@ export function AudioMessagePlayer({
           src={resolvedSrc}
           preload="metadata"
           onLoadedMetadata={(e) => {
-            const d = e.currentTarget.duration
-            if (Number.isFinite(d) && d > 0) setDuration(d)
-            setLoadError(false)
+            const el = e.currentTarget
+            setIsLoading(false)
+            if (Number.isFinite(el.duration) && el.duration > 0) {
+              setDuration(el.duration)
+            }
+            setLoadError(null)
           }}
-          onTimeUpdate={(e) => {
-            setCurrentTime(e.currentTarget.currentTime)
-          }}
+          onCanPlay={() => setIsLoading(false)}
+          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
           onEnded={() => {
             setIsPlaying(false)
-            if (audioRef.current) {
-              setCurrentTime(audioRef.current.duration || duration)
-            }
+            setCurrentTime(0)
+            releaseAudioFocus(stopPlayback)
           }}
+          onPause={() => setIsPlaying(false)}
           onError={() => {
-            setLoadError(true)
+            setIsLoading(false)
             setIsPlaying(false)
+            setLoadError('Audio unavailable')
           }}
         />
       )}
 
+      {/* Header row */}
+      <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wide">
+        <span
+          className={`inline-flex items-center gap-1 ${
+            isGreenBubble ? 'text-emerald-900/80' : 'text-[#008069]'
+          }`}
+        >
+          {isHomeownerVoice ? <Mic className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+          {isHomeownerVoice ? 'Voice note' : 'Voice instruction'}
+        </span>
+
+        <button
+          type="button"
+          onClick={cycleSpeed}
+          className="rounded-full bg-black/8 hover:bg-black/15 text-slate-700 px-1.5 py-0.5 text-[10px] font-bold transition-colors cursor-pointer"
+          title="Change playback speed"
+        >
+          {speed}x
+        </button>
+      </div>
+
+      {/* Main player controls + interactive waveform */}
       <div className="flex items-center gap-2.5">
         <button
           type="button"
           onClick={() => void togglePlay()}
-          disabled={loadError}
-          aria-label={isPlaying ? `Pause ${roleLabel}` : `Play ${roleLabel}`}
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full shadow-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${playButtonTone}`}
+          disabled={Boolean(loadError)}
+          className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 shadow-xs transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+            isGreenBubble
+              ? 'bg-[#075e54] hover:bg-[#054c44] text-white'
+              : 'bg-[#00a884] hover:bg-[#008f70] text-white'
+          }`}
+          aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
         >
-          {isPlaying ? (
-            <Pause className="h-3.5 w-3.5 fill-current" />
+          {isLoading ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : isPlaying ? (
+            <Pause className="w-4 h-4 fill-current" />
           ) : (
-            <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+            <Play className="w-4 h-4 fill-current translate-x-0.5" />
           )}
         </button>
 
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-              {senderRole === 'homeowner' ? (
-                <Mic className="h-3 w-3 text-slate-400" />
-              ) : (
-                <Volume2 className="h-3 w-3 text-indigo-500" />
-              )}
-              {roleLabel}
-              {isMockTts && (
-                <span className="rounded bg-slate-200/70 px-1 py-0.2 text-[9px] font-medium normal-case text-slate-600">
-                  TTS preview
-                </span>
-              )}
-            </span>
-
-            <div className="flex items-center gap-1.5">
-              <span className="font-mono text-[11px] tabular-nums text-slate-500">
-                {formatDuration(currentTime)} / {duration > 0 ? formatDuration(duration) : '--:--'}
-              </span>
-              <button
-                type="button"
-                onClick={cyclePlaybackRate}
-                title="Change playback speed"
-                className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-slate-600 transition-colors hover:border-slate-300 hover:text-slate-900"
-              >
-                {playbackRate}x
-              </button>
-            </div>
+        <div className="flex-1 min-w-0 space-y-1">
+          {/* Interactive waveform bars */}
+          <div
+            className="flex items-center gap-[2px] h-7 cursor-pointer"
+            role="slider"
+            aria-label="Audio playback position"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            aria-valuenow={Math.round(currentTime)}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect()
+              seekToRatio((e.clientX - rect.left) / rect.width)
+            }}
+          >
+            {bars.map((heightPct, i) => {
+              const isFilled = i < activeBars
+              return (
+                <span
+                  key={i}
+                  className={`flex-1 rounded-full transition-colors ${
+                    isFilled
+                      ? isGreenBubble
+                        ? 'bg-[#075e54]'
+                        : 'bg-[#00a884]'
+                      : isGreenBubble
+                        ? 'bg-emerald-900/20'
+                        : 'bg-slate-300'
+                  }`}
+                  style={{ height: `${heightPct}%` }}
+                />
+              )
+            })}
           </div>
 
-          {loadError ? (
-            <div className="flex items-center gap-1.5 py-1 text-[11px] text-rose-600">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span>Audio clip unavailable</span>
-            </div>
-          ) : (
-            <div className="relative flex h-6 items-center">
-              {/* Visual waveform bars */}
-              <div className="pointer-events-none flex h-full w-full items-center gap-[3px]">
-                {WAVEFORM_BARS.map((heightPct, idx) => {
-                  const barFraction = (idx + 0.5) / WAVEFORM_BARS.length
-                  const isPlayed = barFraction <= progress
-                  return (
-                    <span
-                      key={idx}
-                      style={{ height: `${Math.max(20, Math.round(heightPct * 0.85))}%` }}
-                      className={`flex-1 rounded-full transition-colors duration-150 ${
-                        isPlayed ? activeBarTone : inactiveBarTone
-                      }`}
-                    />
-                  )
-                })}
-              </div>
-
-              {/* Accessible invisible range input overlay for smooth scrubbing */}
-              <input
-                type="range"
-                min={0}
-                max={1000}
-                value={Math.round(progress * 1000)}
-                onChange={(e) => handleSeek(Number(e.target.value) / 1000)}
-                aria-label={`Seek ${roleLabel}`}
-                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-              />
-            </div>
-          )}
+          <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
+            <span>
+              {isPlaying || currentTime > 0 ? formatSeconds(currentTime) : formatSeconds(duration)}
+            </span>
+            {loadError ? (
+              <span className="inline-flex items-center gap-1 text-rose-600 font-sans font-medium">
+                <AlertCircle className="w-3 h-3" />
+                {loadError}
+              </span>
+            ) : (
+              <span>{duration > 0 ? formatSeconds(duration) : 'Audio'}</span>
+            )}
+          </div>
         </div>
       </div>
 
+      {/* Live Gradium STT transcription status / transcript */}
+      {(attachment.transcription_status === 'pending' ||
+        attachment.transcription_status === 'processing') && (
+        <div className="flex items-center gap-1.5 text-[11px] text-slate-500 pt-1 border-t border-black/5">
+          <Loader2 className="w-3 h-3 animate-spin text-[#00a884]" />
+          <span>Transcribing voice memo…</span>
+        </div>
+      )}
+      {attachment.transcript && (
+        <div className="text-xs text-slate-700 leading-relaxed pt-1 border-t border-black/5 italic">
+          “{attachment.transcript}”
+        </div>
+      )}
+      {attachment.transcription_status === 'failed' && !attachment.transcript && (
+        <div className="text-[11px] text-amber-700 pt-1 border-t border-black/5">
+          Transcription unavailable (audio saved)
+        </div>
+      )}
       {showTranscriptCaption && (
-        <p className="mt-2 border-t border-slate-200/60 pt-1.5 text-[11px] leading-relaxed italic text-slate-500">
+        <div className="text-xs text-slate-700 leading-relaxed pt-1 border-t border-black/5 italic">
           “{attachment.caption}”
-        </p>
+        </div>
       )}
     </div>
   )

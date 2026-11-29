@@ -121,10 +121,6 @@ export function computeFlagsSummary(audit: AuditDetail): FlagsSummary {
 }
 
 export function toAuditSummary(audit: AuditDetail): AuditSummary {
-  const now = Date.now()
-  const deadlineMs = Date.parse(audit.deadline_at)
-  const remaining = Math.round((deadlineMs - now) / 1000)
-  const isOverdue = remaining < 0 && !['approved', 'call', 'visit'].includes(audit.status)
   return {
     audit_id: audit.audit_id,
     thread_id: audit.thread_id,
@@ -132,9 +128,6 @@ export function toAuditSummary(audit: AuditDetail): AuditSummary {
     homeowner_name: audit.homeowner_name,
     homeowner_phone: audit.homeowner_phone,
     status: audit.status,
-    deadline_at: audit.deadline_at,
-    is_overdue: isOverdue,
-    time_remaining_seconds: remaining,
     session_state: {
       homeowner_online: audit.session.connection.homeowner_online,
       agent_state: audit.session.agent.state,
@@ -144,10 +137,6 @@ export function toAuditSummary(audit: AuditDetail): AuditSummary {
     },
     checklist_summary: audit.session.checklist_summary,
     flags_summary: computeFlagsSummary(audit),
-    mismatch: {
-      score: audit.mismatch.score,
-      suggestion: audit.mismatch.suggestion,
-    },
     created_at: audit.created_at,
     updated_at: audit.updated_at,
   }
@@ -166,7 +155,6 @@ export function toThreadSummary(audit: AuditDetail): ThreadSummary {
     title: `Site Check · ${audit.address}`,
     installer_company: 'Sonne & Wärme Berlin GmbH',
     status,
-    deadline_at: audit.deadline_at,
     unread_count: audit.session.connection.unread_by_homeowner_count,
     completed_points: audit.checklist.completed_points,
     total_points: audit.checklist.total_points,
@@ -182,7 +170,6 @@ function buildAuditFromFixture(
     auditId: string
     threadId: string
     phone: string
-    deadlineHours: number
     agentState: AgentState
     statusDetail: string
     online: boolean
@@ -190,8 +177,6 @@ function buildAuditFromFixture(
   }
 ): AuditDetail {
   const nowIso = new Date().toISOString()
-  const deadlineAt = isoOffsetHours(opts.deadlineHours)
-  const isOverdue = opts.deadlineHours < 0
   const status: AuditStatus = opts.status ?? check.status
   const summary = computeChecklistSummary(check.points, check.total_points)
   summary.completed_points = Math.max(summary.completed_points, check.completed_points)
@@ -241,8 +226,6 @@ function buildAuditFromFixture(
     homeowner_phone: normalizePhoneNumber(opts.phone),
     mode: check.mode,
     status,
-    deadline_at: deadlineAt,
-    is_overdue: isOverdue,
     installer_note: check.installer_note ?? null,
     requested_point_ids: check.requested_point_ids,
     session: {
@@ -250,8 +233,6 @@ function buildAuditFromFixture(
       thread_id: opts.threadId,
       version: 1,
       status,
-      deadline_at: deadlineAt,
-      is_overdue: isOverdue,
       connection: {
         homeowner_phone: normalizePhoneNumber(opts.phone),
         homeowner_online: opts.online,
@@ -280,7 +261,6 @@ function buildAuditFromFixture(
       points: structuredClone(check.points),
     },
     flags: structuredClone(check.flags),
-    mismatch: structuredClone(check.mismatch),
     decision: check.decision ? structuredClone(check.decision) : null,
     messages,
     created_at: check.created_at,
@@ -293,7 +273,6 @@ function createInitialSnapshot(): MockStoreSnapshot {
     auditId: 'aud_becker_live_001',
     threadId: 'thr_becker_live_001',
     phone: '+4915100001001',
-    deadlineHours: 28,
     agentState: 'waiting_retake',
     statusDetail: 'Requested brighter photo of open meter cabinet (attempt 1 of 2).',
     online: true,
@@ -303,7 +282,6 @@ function createInitialSnapshot(): MockStoreSnapshot {
     auditId: 'aud_fischer_sub_002',
     threadId: 'thr_fischer_sub_002',
     phone: '+4915100002002',
-    deadlineHours: 6,
     agentState: 'ready_for_review',
     statusDetail: 'Checklist submitted — 2 high-severity flags (possible asbestos, old cabinet).',
     online: false,
@@ -311,7 +289,7 @@ function createInitialSnapshot(): MockStoreSnapshot {
   audSubmitted.address = 'Kastanienallee 42, 10435 Berlin'
   audSubmitted.homeowner_name = 'Fam. Fischer'
 
-  const audOverdue: AuditDetail = {
+  const audPending: AuditDetail = {
     audit_id: 'aud_hoffmann_003',
     thread_id: 'thr_hoffmann_003',
     address: 'Lindenstraße 8, 12207 Berlin',
@@ -319,8 +297,6 @@ function createInitialSnapshot(): MockStoreSnapshot {
     homeowner_phone: '+4915100003003',
     mode: 'homeowner',
     status: 'pending_contact',
-    deadline_at: isoOffsetHours(-4),
-    is_overdue: true,
     installer_note: 'Oil-to-heat-pump conversion — check narrowest basement passage.',
     requested_point_ids: [],
     session: {
@@ -328,8 +304,6 @@ function createInitialSnapshot(): MockStoreSnapshot {
       thread_id: 'thr_hoffmann_003',
       version: 1,
       status: 'pending_contact',
-      deadline_at: isoOffsetHours(-4),
-      is_overdue: true,
       connection: {
         homeowner_phone: '+4915100003003',
         homeowner_online: false,
@@ -366,7 +340,6 @@ function createInitialSnapshot(): MockStoreSnapshot {
       points: {},
     },
     flags: [],
-    mismatch: { score: 0, reasons: [], suggestion: 'approve' },
     decision: null,
     messages: [
       {
@@ -406,7 +379,7 @@ function createInitialSnapshot(): MockStoreSnapshot {
     audits: {
       [audInProgress.audit_id]: audInProgress,
       [audSubmitted.audit_id]: audSubmitted,
-      [audOverdue.audit_id]: audOverdue,
+      [audPending.audit_id]: audPending,
     },
     media: {
       med_ref_meter_cabinet: {

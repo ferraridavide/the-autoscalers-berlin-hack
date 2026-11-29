@@ -194,18 +194,23 @@ export function ProjectOverviewTab({
                 attentionPoints.slice(0, 4).map((pt) => (
                   <div
                     key={pt.point_id}
-                    className="rounded-lg border border-slate-200/80 bg-slate-50/50 p-2.5 transition-colors hover:border-slate-300"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() =>
+                      onNavigateIntent({ tab: 'checklist', pointId: pt.point_id })
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onNavigateIntent({ tab: 'checklist', pointId: pt.point_id })
+                      }
+                    }}
+                    className="group cursor-pointer rounded-lg border border-slate-200/80 bg-slate-50/50 p-2.5 transition-colors hover:border-slate-300 hover:bg-slate-100/70 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onNavigateIntent({ tab: 'checklist', pointId: pt.point_id })
-                        }
-                        className="truncate text-xs font-semibold text-slate-900 hover:text-emerald-700"
-                      >
+                      <span className="truncate text-xs font-semibold text-slate-900 group-hover:text-emerald-700">
                         {pt.title || pt.point_id}
-                      </button>
+                      </span>
                       <span
                         className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
                           pt.verdict === 'conflict'
@@ -229,12 +234,13 @@ export function ProjectOverviewTab({
                       {pt.retake.length > 0 && (
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={(e) => {
+                            e.stopPropagation()
                             onNavigateIntent({
                               tab: 'photos',
                               photoFile: pt.retake[0]?.file,
                             })
-                          }
+                          }}
                           className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800 hover:bg-amber-100"
                         >
                           <Camera className="h-3 w-3" />

@@ -37,8 +37,6 @@ from app.models import (
     MessageDeliveryStatus,
     MessageListResponse,
     MessageSender,
-    Mismatch,
-    MismatchSummary,
     PatchItemRequest,
     PointCheck,
     PropertyMetadata,
@@ -54,9 +52,9 @@ from app.models import (
 )
 
 OPEN_STATUSES: frozenset[str] = frozenset(
-    {"pending_contact", "in_progress", "submitted", "more_requested"}
+    {"pending_contact", "in_progress", "submitted", "more_requested", "call_rejected"}
 )
-CLOSED_STATUSES: frozenset[str] = frozenset({"approved", "call", "visit"})
+CLOSED_STATUSES: frozenset[str] = frozenset({"approved", "call", "call_confirmed", "visit"})
 
 
 def _to_iso(dt: datetime) -> str:
@@ -229,15 +227,7 @@ def compute_flags_summary(flags: list[Flag]) -> FlagsSummary:
     return FlagsSummary(high=high, medium=medium, low=low, needs_site_visit=needs_site_visit)
 
 
-def compute_is_overdue(deadline_at: datetime, status: AuditStatus, now: datetime | None = None) -> bool:
-    ref = now or utc_now()
-    return deadline_at < ref and status not in CLOSED_STATUSES
-
-
-def to_audit_summary(audit: AuditDetail, now: datetime | None = None) -> AuditSummary:
-    ref = now or utc_now()
-    remaining = int(round((audit.deadline_at - ref).total_seconds()))
-    is_overdue = compute_is_overdue(audit.deadline_at, audit.status, ref)
+def to_audit_summary(audit: AuditDetail) -> AuditSummary:
     return AuditSummary(
         audit_id=audit.audit_id,
         thread_id=audit.thread_id,
@@ -245,9 +235,6 @@ def to_audit_summary(audit: AuditDetail, now: datetime | None = None) -> AuditSu
         homeowner_name=audit.homeowner_name,
         homeowner_phone=audit.homeowner_phone,
         status=audit.status,
-        deadline_at=audit.deadline_at,
-        is_overdue=is_overdue,
-        time_remaining_seconds=remaining,
         session_state=AuditSessionBadge(
             homeowner_online=audit.session.connection.homeowner_online,
             agent_state=audit.session.agent.state,
@@ -257,10 +244,6 @@ def to_audit_summary(audit: AuditDetail, now: datetime | None = None) -> AuditSu
         ),
         checklist_summary=audit.session.checklist_summary,
         flags_summary=compute_flags_summary(audit.flags),
-        mismatch=MismatchSummary(
-            score=audit.mismatch.score,
-            suggestion=audit.mismatch.suggestion,
-        ),
         property_metadata=audit.property_metadata,
         created_at=audit.created_at,
         updated_at=audit.updated_at,
@@ -272,7 +255,7 @@ def to_thread_summary(audit: AuditDetail, installer_company: str | None = None) 
     thread_status: ThreadStatus = "active"
     if audit.status == "submitted":
         thread_status = "waiting_review"
-    elif audit.status == "more_requested":
+    elif audit.status in ("more_requested", "call_rejected"):
         thread_status = "more_requested"
     elif audit.status in CLOSED_STATUSES:
         thread_status = "completed"
@@ -292,7 +275,6 @@ def to_thread_summary(audit: AuditDetail, installer_company: str | None = None) 
         title=f"Site Check · {audit.address}",
         installer_company=installer_company or "Reonic Partner Installer",
         status=thread_status,
-        deadline_at=audit.deadline_at,
         unread_count=audit.session.connection.unread_by_homeowner_count,
         completed_points=audit.checklist.completed_points,
         total_points=audit.checklist.total_points,
@@ -325,13 +307,11 @@ CREATE TABLE IF NOT EXISTS installations (
     installer_name TEXT,
     mode TEXT NOT NULL DEFAULT 'homeowner',
     status TEXT NOT NULL DEFAULT 'pending_contact',
-    deadline_at TEXT NOT NULL,
     installer_note TEXT,
     requested_point_ids_json TEXT NOT NULL DEFAULT '[]',
     checklist_json TEXT NOT NULL,
     agent_state_json TEXT NOT NULL,
     flags_json TEXT NOT NULL DEFAULT '[]',
-    mismatch_json TEXT NOT NULL,
     decision_json TEXT,
     property_metadata_json TEXT,
     session_version INTEGER NOT NULL DEFAULT 1,
@@ -342,7 +322,6 @@ CREATE TABLE IF NOT EXISTS installations (
 
 CREATE INDEX IF NOT EXISTS idx_installations_phone ON installations(homeowner_phone);
 CREATE INDEX IF NOT EXISTS idx_installations_status ON installations(status);
-CREATE INDEX IF NOT EXISTS idx_installations_deadline ON installations(deadline_at);
 
 CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -477,6 +456,11 @@ class SQLiteStore:
             self._conn.execute(
                 "ALTER TABLE installations ADD COLUMN property_metadata_json TEXT"
             )
+        if "deadline_at" in cols:
+            self._conn.execute("DROP INDEX IF EXISTS idx_installations_deadline")
+            self._conn.execute("ALTER TABLE installations DROP COLUMN deadline_at")
+        if "mismatch_json" in cols:
+            self._conn.execute("ALTER TABLE installations DROP COLUMN mismatch_json")
         media_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(media_objects)").fetchall()
@@ -870,7 +854,6 @@ class SQLiteStore:
         *,
         homeowner_phone: str,
         address: str,
-        deadline_at: datetime,
         homeowner_name: str | None = None,
         checklist_template_id: str = "reonic_pv_hp_v1",
         mode: CheckMode = "homeowner",
@@ -882,7 +865,6 @@ class SQLiteStore:
         normalized_phone = normalize_phone_number(homeowner_phone)
         now = utc_now()
         now_iso = _to_iso(now)
-        deadline_iso = _to_iso(deadline_at)
         raw_uuid = str(uuid4())
         audit_id = f"aud_{raw_uuid}"
         thread_id = f"thr_{raw_uuid}"
@@ -893,7 +875,6 @@ class SQLiteStore:
             status_detail="Starting site check session...",
             last_turn_at=now,
         )
-        mismatch = Mismatch()
 
         with self._lock:
             ho_row = self._conn.execute(
@@ -907,11 +888,11 @@ class SQLiteStore:
                 """
                 INSERT INTO installations (
                     id, thread_id, homeowner_id, homeowner_phone, homeowner_name,
-                    address, installer_name, mode, status, deadline_at, installer_note,
+                    address, installer_name, mode, status, installer_note,
                     requested_point_ids_json, checklist_json, agent_state_json,
-                    flags_json, mismatch_json, decision_json, property_metadata_json,
+                    flags_json, decision_json, property_metadata_json,
                     session_version, unread_by_homeowner_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     audit_id,
@@ -923,13 +904,11 @@ class SQLiteStore:
                     installer_name,
                     mode,
                     "pending_contact",
-                    deadline_iso,
                     initial_note,
                     "[]",
                     checklist.model_dump_json(),
                     agent_state.model_dump_json(),
                     "[]",
-                    mismatch.model_dump_json(),
                     None,
                     property_metadata.model_dump_json() if property_metadata else None,
                     1,
@@ -973,19 +952,18 @@ class SQLiteStore:
         self,
         *,
         status: str = "open",
-        sort: str = "deadline_asc",
+        sort: str = "updated_desc",
         search: str | None = None,
         online_phones: set[str] | None = None,
     ) -> AuditListResponse:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM installations").fetchall()
-            now = utc_now()
             all_summaries: list[AuditSummary] = []
             counts_by_status: dict[str, int] = {}
 
             for row in rows:
                 detail = self._row_to_audit_detail(row, include_messages=False, online_phones=online_phones)
-                summary = to_audit_summary(detail, now=now)
+                summary = to_audit_summary(detail)
                 all_summaries.append(summary)
                 counts_by_status[summary.status] = counts_by_status.get(summary.status, 0) + 1
 
@@ -1017,12 +995,7 @@ class SQLiteStore:
 
             filtered.append(item)
 
-        if sort == "updated_desc":
-            filtered.sort(key=lambda a: a.updated_at, reverse=True)
-        elif sort == "mismatch_desc":
-            filtered.sort(key=lambda a: (a.mismatch.score, -a.deadline_at.timestamp()), reverse=True)
-        else:
-            filtered.sort(key=lambda a: a.deadline_at)
+        filtered.sort(key=lambda a: a.updated_at, reverse=True)
 
         return AuditListResponse(
             items=filtered,
@@ -1050,13 +1023,11 @@ class SQLiteStore:
         *,
         audit_id: str,
         status: AuditStatus | None = None,
-        deadline_at: datetime | None = None,
         installer_note: str | None = ...,  # type: ignore[assignment]
         requested_point_ids: list[str] | None = None,
         checklist: AuditChecklist | None = None,
         agent_state: AuditAgentState | None = None,
         flags: list[Flag] | None = None,
-        mismatch: Mismatch | None = None,
         decision: Decision | None = ...,  # type: ignore[assignment]
         property_metadata: PropertyMetadata | None = ...,  # type: ignore[assignment]
         unread_delta: int = 0,
@@ -1073,7 +1044,6 @@ class SQLiteStore:
 
             now_iso = _to_iso(utc_now())
             next_status = status if status is not None else row["status"]
-            next_deadline = _to_iso(deadline_at) if deadline_at is not None else row["deadline_at"]
             next_note = row["installer_note"] if installer_note is ... else installer_note
             next_req_points = (
                 json.dumps(requested_point_ids)
@@ -1090,9 +1060,6 @@ class SQLiteStore:
                 json.dumps([f.model_dump(mode="json") for f in flags])
                 if flags is not None
                 else row["flags_json"]
-            )
-            next_mismatch = (
-                mismatch.model_dump_json() if mismatch is not None else row["mismatch_json"]
             )
             if decision is ...:
                 next_decision = row["decision_json"]
@@ -1118,13 +1085,11 @@ class SQLiteStore:
                 """
                 UPDATE installations
                 SET status = ?,
-                    deadline_at = ?,
                     installer_note = ?,
                     requested_point_ids_json = ?,
                     checklist_json = ?,
                     agent_state_json = ?,
                     flags_json = ?,
-                    mismatch_json = ?,
                     decision_json = ?,
                     property_metadata_json = ?,
                     session_version = ?,
@@ -1134,13 +1099,11 @@ class SQLiteStore:
                 """,
                 (
                     next_status,
-                    next_deadline,
                     next_note,
                     next_req_points,
                     next_checklist,
                     next_agent,
                     next_flags,
-                    next_mismatch,
                     next_decision,
                     next_property_meta,
                     next_version,
@@ -1216,7 +1179,6 @@ class SQLiteStore:
         checklist = AuditChecklist.model_validate_json(row["checklist_json"])
         agent_state = AuditAgentState.model_validate_json(row["agent_state_json"])
         flags = [Flag.model_validate(f) for f in json.loads(row["flags_json"])]
-        mismatch = Mismatch.model_validate_json(row["mismatch_json"])
         decision = Decision.model_validate_json(row["decision_json"]) if row["decision_json"] else None
         property_metadata = (
             PropertyMetadata.model_validate_json(row["property_metadata_json"])
@@ -1224,11 +1186,9 @@ class SQLiteStore:
             else None
         )
         requested_point_ids: list[str] = json.loads(row["requested_point_ids_json"])
-        deadline_at = _from_iso(row["deadline_at"]) or now
         created_at = _from_iso(row["created_at"]) or now
         updated_at = _from_iso(row["updated_at"]) or now
         status: AuditStatus = row["status"]
-        is_overdue = compute_is_overdue(deadline_at, status, now)
 
         summary = compute_checklist_summary(checklist.points, checklist.total_points)
         checklist.total_points = summary.total_points
@@ -1247,8 +1207,6 @@ class SQLiteStore:
             thread_id=row["thread_id"],
             version=row["session_version"],
             status=status,
-            deadline_at=deadline_at,
-            is_overdue=is_overdue,
             connection=AuditConnectionState(
                 homeowner_phone=row["homeowner_phone"],
                 homeowner_online=is_online,
@@ -1270,15 +1228,12 @@ class SQLiteStore:
             homeowner_phone=row["homeowner_phone"],
             mode=row["mode"],
             status=status,
-            deadline_at=deadline_at,
-            is_overdue=is_overdue,
             installer_note=row["installer_note"],
             requested_point_ids=requested_point_ids,
             property_metadata=property_metadata,
             session=session,
             checklist=checklist,
             flags=flags,
-            mismatch=mismatch,
             decision=decision,
             messages=messages,
             created_at=created_at,

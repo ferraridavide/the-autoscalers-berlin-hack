@@ -43,6 +43,7 @@ from app.models import (
     PatchPropertyRequest,
     PropertyLookupRequest,
     PropertyMetadata,
+    QuickReply,
     RequestMoreRequest,
     SendInstallerMessageRequest,
     UpdateAuditRequest,
@@ -73,7 +74,7 @@ def list_audits(
     _user: UserRecord | None = Depends(require_backoffice_user),
     container: AppContainer = Depends(get_container),
 ) -> AuditListResponse:
-    """List installations/audits filtered by status/search and sorted by update time or mismatch."""
+    """List installations/audits filtered by status/search and sorted by update time."""
     return container.store.list_installations(
         status=status_filter,
         sort=sort,
@@ -250,7 +251,6 @@ async def update_audit(
     )
     updated = container.store.save_installation_state(
         audit_id=audit_id,
-        deadline_at=req.deadline_at,
         installer_note=note_update,  # type: ignore[arg-type]
         agent_state=agent_state if agent_changed else None,
         online_phones=container.hub.online_phones(),
@@ -261,21 +261,6 @@ async def update_audit(
         {"state": updated.session.model_dump(mode="json")},
         audit_id=audit_id,
     )
-    if req.deadline_at is not None:
-        thread = to_thread_summary(
-            updated, installer_company=container.store.get_installer_name(audit_id)
-        )
-        await container.hub.send_to_phone(
-            updated.homeowner_phone,
-            "thread.updated",
-            WsThreadUpdatedPayload(
-                thread_id=updated.thread_id,
-                status=thread.status,
-                completed_points=updated.checklist.completed_points,
-                total_points=updated.checklist.total_points,
-                deadline_at=updated.deadline_at,
-            ),
-        )
     return updated
 
 
@@ -327,7 +312,6 @@ async def patch_audit_item(
             status=thread.status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
-            deadline_at=updated.deadline_at,
         ),
     )
     return updated
@@ -387,7 +371,7 @@ async def send_installer_message(
         message_id=f"msg_{uuid4().hex[:12]}",
         thread_id=audit.thread_id,
         audit_id=audit.audit_id,
-        sender=MessageSender(role="installer", name=req.by),
+        sender=MessageSender(role="installer", name=_resolve_installer_sender_name(req.by)),
         text=req.text,
         attachments=attachments,
         delivery_status="delivered" if is_online else "sent",
@@ -440,6 +424,30 @@ async def nudge_homeowner(
     return {"ok": True}
 
 
+DEFAULT_ENGINEER_SENDER_NAME = "Reonic Engineer"
+
+
+def _resolve_installer_sender_name(raw_name: str | None) -> str:
+    cleaned = (raw_name or "").strip()
+    if not cleaned:
+        return DEFAULT_ENGINEER_SENDER_NAME
+    # Never display raw operator phone numbers to homeowners as the sender name.
+    digits_only = cleaned.replace("+", "").replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
+    if digits_only.isdigit():
+        return DEFAULT_ENGINEER_SENDER_NAME
+    return cleaned
+
+
+def _build_schedule_call_message(homeowner_name: str | None) -> str:
+    greeting = f"Hello {homeowner_name.strip()}," if homeowner_name and homeowner_name.strip() else "Hello,"
+    return (
+        f"{greeting} thank you for your pre-installation submission. "
+        "One of our engineers will be calling you tomorrow between 9:00 AM and 12:00 PM "
+        "to clarify a few remaining details regarding your installation. "
+        "Please keep your phone nearby during this window so we can finalize your assessment smoothly."
+    )
+
+
 @router.post("/api/v1/audits/{audit_id}/decision", response_model=AuditDetail)
 async def submit_decision(
     audit_id: str,
@@ -453,6 +461,33 @@ async def submit_decision(
     )
     if audit is None:
         raise HTTPException(status_code=404, detail=f"Audit not found: {audit_id}")
+
+    call_msg: ChatMessage | None = None
+    if req.choice == "call":
+        is_online = container.hub.is_online(audit.homeowner_phone)
+        call_msg = ChatMessage(
+            message_id=f"msg_{uuid4().hex[:12]}",
+            thread_id=audit.thread_id,
+            audit_id=audit.audit_id,
+            sender=MessageSender(role="installer", name=DEFAULT_ENGINEER_SENDER_NAME),
+            text=_build_schedule_call_message(audit.homeowner_name),
+            attachments=[],
+            delivery_status="delivered" if is_online else "sent",
+            quick_replies=[
+                QuickReply(
+                    id="qr_accept_scheduled_call",
+                    label="Accept scheduled call",
+                    value="Accept scheduled call",
+                ),
+                QuickReply(
+                    id="qr_reject_scheduled_call",
+                    label="Reject scheduled call",
+                    value="Reject scheduled call",
+                ),
+            ],
+            created_at=utc_now(),
+        )
+        container.store.add_message(call_msg)
 
     mapped_status: AuditStatus = "approved" if req.choice == "approve" else req.choice
     next_agent = audit.session.agent.model_copy(
@@ -469,8 +504,21 @@ async def submit_decision(
         status=mapped_status,
         agent_state=next_agent,
         decision=decision,
+        unread_delta=1 if call_msg is not None else 0,
         online_phones=container.hub.online_phones(),
     )
+
+    if call_msg is not None:
+        await container.hub.send_to_phone(
+            updated.homeowner_phone,
+            "message.received",
+            WsMessageReceivedPayload(message=call_msg),
+        )
+        await container.hub.broadcast_platform(
+            "audit.message_added",
+            {"audit_id": audit_id, "message": call_msg.model_dump(mode="json")},
+            audit_id=audit_id,
+        )
 
     await container.hub.broadcast_platform(
         "audit.state_changed",
@@ -488,7 +536,6 @@ async def submit_decision(
             status=thread.status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
-            deadline_at=updated.deadline_at,
         ),
     )
     return updated
@@ -542,7 +589,6 @@ async def revert_decision(
             status=thread.status,
             completed_points=updated.checklist.completed_points,
             total_points=updated.checklist.total_points,
-            deadline_at=updated.deadline_at,
         ),
     )
     return updated

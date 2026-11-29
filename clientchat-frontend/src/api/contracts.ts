@@ -8,10 +8,8 @@
 import type {
   CheckMode,
   Decision,
-  DecisionSuggestion,
   Flag,
   ItemStatus,
-  Mismatch,
   PointCheck,
 } from '../types'
 
@@ -30,8 +28,6 @@ export type {
   FlagLevel,
   ItemSource,
   ItemStatus,
-  Mismatch,
-  MismatchReason,
   Observation,
   PhotoCheck,
   PhotoQuality,
@@ -128,7 +124,6 @@ export interface ThreadSummary {
   title: string
   installer_company: string
   status: ThreadStatus
-  deadline_at: string
   unread_count: number
   completed_points: number
   total_points: number
@@ -255,7 +250,6 @@ export type MessagingServerEvent =
         status: ThreadStatus
         completed_points: number
         total_points: number
-        deadline_at: string
       }
     >
   | WsFrame<'pong', { server_time: string }>
@@ -334,8 +328,6 @@ export interface AuditSessionState {
   thread_id: string
   version: number
   status: AuditStatus
-  deadline_at: string
-  is_overdue: boolean
   connection: AuditConnectionState
   agent: AuditAgentState
   checklist_summary: ChecklistSummary
@@ -350,11 +342,6 @@ export interface AuditSessionBadge {
   last_activity_at?: string | null
 }
 
-export interface MismatchSummary {
-  score: number
-  suggestion: DecisionSuggestion
-}
-
 export interface AuditSummary {
   audit_id: string
   thread_id: string
@@ -362,13 +349,9 @@ export interface AuditSummary {
   homeowner_name?: string | null
   homeowner_phone: string
   status: AuditStatus
-  deadline_at: string
-  is_overdue: boolean
-  time_remaining_seconds: number
   session_state: AuditSessionBadge
   checklist_summary: ChecklistSummary
   flags_summary: FlagsSummary
-  mismatch: MismatchSummary
   created_at: string
   updated_at: string
 }
@@ -389,14 +372,11 @@ export interface AuditDetail {
   homeowner_phone: string
   mode: CheckMode
   status: AuditStatus
-  deadline_at: string
-  is_overdue: boolean
   installer_note?: string | null
   requested_point_ids: string[]
   session: AuditSessionState
   checklist: AuditChecklist
   flags: Flag[]
-  mismatch: Mismatch
   decision?: Decision | null
   messages: ChatMessage[]
   created_at: string
@@ -405,7 +385,7 @@ export interface AuditDetail {
 
 export interface AuditListQuery {
   status?: 'open' | 'closed' | 'all' | AuditStatus
-  sort?: 'deadline_asc' | 'updated_desc' | 'mismatch_desc'
+  sort?: 'updated_desc'
   search?: string
 }
 
@@ -429,7 +409,6 @@ export interface CreateAuditRequest {
   homeowner_phone: string
   homeowner_name?: string | null
   address: string
-  deadline_at: string
   checklist_template_id?: string
   mode?: CheckMode
   installer_name?: string | null
@@ -437,7 +416,6 @@ export interface CreateAuditRequest {
 }
 
 export interface UpdateAuditRequest {
-  deadline_at?: string | null
   agent_paused?: boolean | null
   installer_note?: string | null
 }
@@ -487,7 +465,7 @@ export type PlatformServerEvent =
       }
     >
   | WsFrame<'audit.message_added', { audit_id: string; message: ChatMessage }>
-  | WsFrame<'audit.flags_updated', { audit_id: string; flags: Flag[]; mismatch: Mismatch }>
+  | WsFrame<'audit.flags_updated', { audit_id: string; flags: Flag[] }>
   | WsFrame<
       'homeowner.presence_changed',
       { phone_number: string; online: boolean; last_seen_at: string }

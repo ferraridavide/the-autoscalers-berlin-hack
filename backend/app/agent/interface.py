@@ -22,7 +22,6 @@ from app.models import (
     ChatMessage,
     Flag,
     MessageSender,
-    Mismatch,
     PointCheck,
     QuickReply,
     utc_now,
@@ -43,14 +42,12 @@ class AgentResult(BaseModel):
     total_steps: int | None = None
     attempts_on_current_point: int | None = None
     flags: list[Flag] | None = None
-    mismatch: Mismatch | None = None
 
 
 class FinalizeResult(BaseModel):
-    """Cross-check flags and mismatch score produced on checklist completion."""
+    """Cross-check flags produced on checklist completion."""
 
     flags: list[Flag] = Field(default_factory=list)
-    mismatch: Mismatch = Field(default_factory=Mismatch)
 
 
 class SessionAgent(Protocol):
@@ -79,7 +76,7 @@ class SessionAgent(Protocol):
         ...
 
     async def finalize(self, audit: AuditDetail) -> FinalizeResult:
-        """Compute cross-point flags and explainable mismatch score."""
+        """Compute cross-point flags."""
         ...
 
 
@@ -192,4 +189,4 @@ class DummySessionAgent:
         )
 
     async def finalize(self, audit: AuditDetail) -> FinalizeResult:
-        return FinalizeResult(flags=audit.flags, mismatch=audit.mismatch)
+        return FinalizeResult(flags=audit.flags)

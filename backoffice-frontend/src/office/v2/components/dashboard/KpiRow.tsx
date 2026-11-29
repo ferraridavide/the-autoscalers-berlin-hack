@@ -3,7 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
-  Clock,
+  Flag,
   Sun,
 } from 'lucide-react'
 import type { DashboardMetrics, ProjectFilters } from '../../types'
@@ -12,45 +12,6 @@ export interface KpiRowProps {
   metrics: DashboardMetrics
   loading: boolean
   onNavigateProjects: (presetFilters?: Partial<ProjectFilters>) => void
-}
-
-function ReadinessArc({ score }: { score: number }) {
-  const clamped = Math.max(0, Math.min(100, score))
-  const radius = 15
-  const circumference = 2 * Math.PI * radius
-  const dashOffset = circumference - (clamped / 100) * circumference
-  const strokeColor =
-    clamped >= 75 ? '#059669' : clamped >= 50 ? '#d97706' : '#e11d48'
-
-  return (
-    <div className="relative flex h-10 w-10 shrink-0 items-center justify-center">
-      <svg className="h-10 w-10 -rotate-90" viewBox="0 0 38 38" aria-hidden="true">
-        <circle
-          cx="19"
-          cy="19"
-          r={radius}
-          fill="none"
-          stroke="#e2e8f0"
-          strokeWidth="3.5"
-        />
-        <circle
-          cx="19"
-          cy="19"
-          r={radius}
-          fill="none"
-          stroke={strokeColor}
-          strokeWidth="3.5"
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={dashOffset}
-          className="transition-all duration-500"
-        />
-      </svg>
-      <span className="rsc-num absolute text-[11px] font-bold text-slate-900">
-        {clamped}
-      </span>
-    </div>
-  )
 }
 
 export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
@@ -74,9 +35,8 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
     )
   }
 
-  const slaAttentionCount = metrics.overdue + metrics.due24h
-  const hasOverdue = metrics.overdue > 0
-  const hasCriticalSoon = !hasOverdue && metrics.due24h > 0
+  const hasHighFlags = metrics.highFlagsCount > 0 || metrics.needsSiteVisitCount > 0
+  const hasFlags = metrics.totalFlagsCount > 0
   const hasSolarTelemetry =
     metrics.propertiesWithSolarCount > 0 && metrics.totalEstimatedKwp > 0
 
@@ -88,7 +48,7 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
       {/* Card 1: Active Audits */}
       <button
         type="button"
-        onClick={() => onNavigateProjects({ status: 'open', deadline: 'all' })}
+        onClick={() => onNavigateProjects({ status: 'open' })}
         className="group relative flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-5 text-left transition-all hover:border-slate-300 hover:shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
       >
         <div className="flex items-center justify-between gap-2">
@@ -127,32 +87,32 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
         </div>
       </button>
 
-      {/* Card 2: SLA Attention Needed */}
+      {/* Card 2: Flags Review */}
       <button
         type="button"
         onClick={() =>
           onNavigateProjects({
             status: 'open',
-            deadline: hasOverdue ? 'overdue' : slaAttentionCount > 0 ? 'due_24h' : 'all',
-            sort: 'deadline_asc',
+            flaggedOnly: hasFlags,
+            sort: 'updated_desc',
           })
         }
         className={`group relative flex flex-col justify-between rounded-2xl border bg-white p-5 text-left transition-all hover:shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
-          hasOverdue
+          hasHighFlags
             ? 'border-rose-200/90 hover:border-rose-300'
-            : hasCriticalSoon
+            : hasFlags
               ? 'border-amber-200/90 hover:border-amber-300'
               : 'border-slate-200/90 hover:border-slate-300'
         }`}
       >
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500">
-            {hasOverdue ? (
+            {hasHighFlags ? (
               <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
             ) : (
-              <Clock className="h-3.5 w-3.5 text-amber-600" />
+              <Flag className="h-3.5 w-3.5 text-amber-600" />
             )}
-            SLA Attention Needed
+            Flags Review
           </span>
           <ArrowUpRight className="h-3.5 w-3.5 text-slate-300 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-slate-600" />
         </div>
@@ -160,22 +120,22 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
         <div className="mt-3 flex items-baseline gap-2.5">
           <span
             className={`rsc-num text-3xl font-semibold tracking-tight ${
-              hasOverdue
+              hasHighFlags
                 ? 'text-rose-700'
-                : hasCriticalSoon
+                : hasFlags
                   ? 'text-amber-700'
                   : 'text-slate-900'
             }`}
           >
-            {slaAttentionCount}
+            {metrics.totalFlagsCount}
           </span>
-          {slaAttentionCount === 0 ? (
+          {metrics.totalFlagsCount === 0 ? (
             <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
-              All on schedule
+              No active flags
             </span>
           ) : (
             <span className="text-xs font-medium text-slate-400">
-              within 24h SLA
+              detected flags
             </span>
           )}
         </div>
@@ -184,29 +144,29 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
           <span className="inline-flex items-center gap-1">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                metrics.overdue > 0 ? 'bg-rose-500' : 'bg-slate-300'
+                metrics.highFlagsCount > 0 ? 'bg-rose-500' : 'bg-slate-300'
               }`}
             />
             <span
               className={`rsc-num font-semibold ${
-                metrics.overdue > 0 ? 'text-rose-700' : 'text-slate-700'
+                metrics.highFlagsCount > 0 ? 'text-rose-700' : 'text-slate-700'
               }`}
             >
-              {metrics.overdue}
+              {metrics.highFlagsCount}
             </span>{' '}
-            overdue
+            high severity
           </span>
           <span className="text-slate-300">·</span>
           <span className="inline-flex items-center gap-1">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                metrics.due24h > 0 ? 'bg-amber-500' : 'bg-slate-300'
+                metrics.needsSiteVisitCount > 0 ? 'bg-amber-500' : 'bg-slate-300'
               }`}
             />
             <span className="rsc-num font-semibold text-slate-700">
-              {metrics.due24h}
+              {metrics.needsSiteVisitCount}
             </span>{' '}
-            due &lt;24h
+            site visits
           </span>
         </div>
       </button>
@@ -217,8 +177,7 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
         onClick={() =>
           onNavigateProjects({
             status: 'submitted',
-            deadline: 'all',
-            sort: 'deadline_asc',
+            sort: 'updated_desc',
           })
         }
         className="group relative flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-5 text-left transition-all hover:border-emerald-300/80 hover:shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
@@ -263,13 +222,13 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
         </div>
       </button>
 
-      {/* Card 4: Pipeline Solar Potential & Install Readiness */}
+      {/* Card 4: Pipeline Solar Potential */}
       <button
         type="button"
         onClick={() =>
           onNavigateProjects({
             status: 'all',
-            sort: 'readiness_asc',
+            sort: 'updated_desc',
           })
         }
         className="group relative flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-5 text-left transition-all hover:border-slate-300 hover:shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
@@ -277,7 +236,7 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500">
             <Sun className="h-3.5 w-3.5 text-amber-500" />
-            Pipeline Solar &amp; Readiness
+            Pipeline Solar Capacity
           </span>
           <ArrowUpRight className="h-3.5 w-3.5 text-slate-300 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-slate-600" />
         </div>
@@ -302,9 +261,9 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
               <>
                 <div className="flex items-baseline gap-1.5">
                   <span className="rsc-num text-2xl font-semibold tracking-tight text-slate-900">
-                    {metrics.avgReadinessScore}
-                    <span className="text-sm font-medium text-slate-400">/100</span>
+                    {metrics.propertiesWithSolarCount}
                   </span>
+                  <span className="text-xs font-medium text-slate-400">roofs</span>
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-slate-400">
                   Roof telemetry pending
@@ -312,21 +271,12 @@ export function KpiRow({ metrics, loading, onNavigateProjects }: KpiRowProps) {
               </>
             )}
           </div>
-
-          <div className="flex flex-col items-end">
-            <ReadinessArc score={metrics.avgReadinessScore} />
-          </div>
         </div>
 
         <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
-          <span>Avg Install Readiness</span>
+          <span>Pending Retakes</span>
           <span className="rsc-num font-semibold text-slate-700">
-            {metrics.avgReadinessScore}%
-            {metrics.pendingRetakesTotal > 0 && (
-              <span className="ml-1.5 font-normal text-amber-700">
-                ({metrics.pendingRetakesTotal} retakes)
-              </span>
-            )}
+            {metrics.pendingRetakesTotal}
           </span>
         </div>
       </button>

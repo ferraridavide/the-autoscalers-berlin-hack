@@ -16,7 +16,6 @@ from app.agent.extract import normalize_spoken_meter_number
 from app.agent.llm import mask_pii
 from app.checklist import (
     build_mirror_map,
-    compute_mismatch,
     derive_meter_cabinet_replacement,
     evaluate_flags,
     evaluate_visibility,
@@ -46,7 +45,6 @@ def _make_audit(
     ordered_point_ids: list[str] | None = None,
     mode: str = "homeowner",
 ) -> AuditDetail:
-    deadline = datetime.now(timezone.utc) + timedelta(hours=24)
     audit = AuditDetail(
         audit_id="aud_test_001",
         thread_id="thr_test_001",
@@ -54,11 +52,9 @@ def _make_audit(
         homeowner_name="Fam. Becker",
         homeowner_phone="+4915198234410",
         mode=mode,  # type: ignore[arg-type]
-        deadline_at=deadline,
         session=AuditSessionState(
             audit_id="aud_test_001",
             thread_id="thr_test_001",
-            deadline_at=deadline,
             connection=AuditConnectionState(homeowner_phone="+4915198234410", homeowner_online=True),
         ),
     )
@@ -79,8 +75,6 @@ def _apply_result(audit: AuditDetail, res: AgentResult) -> None:
         audit.session.status = res.audit_status
     if res.flags is not None:
         audit.flags = res.flags
-    if res.mismatch is not None:
-        audit.mismatch = res.mismatch
 
 
 def test_schema_mirror_map_and_visibility() -> None:
@@ -154,7 +148,7 @@ def test_photo_quality_dark_blurry_and_sharp(tmp_path: Path) -> None:
     assert q_sharp.issues == []
 
 
-def test_derive_flags_crosscheck_and_mismatch() -> None:
+def test_derive_flags_and_crosscheck() -> None:
     old_cab = PhotoCheck(
         file="22_hsizg1.jpeg",
         sha="sha22",
@@ -220,35 +214,6 @@ def test_derive_flags_crosscheck_and_mismatch() -> None:
     assert "flag_asbestos_roof" in flag_ids
     assert "flag_old_meter_cabinet" in flag_ids
     assert any(f.needs_site_visit for f in flags)
-
-    mismatch = compute_mismatch(checked, flags)
-    assert mismatch.suggestion == "visit"
-    assert mismatch.score >= 5.0
-    assert len(mismatch.reasons) >= 2
-
-    # Retake-capped photo point must NOT also be double-counted as skipped_required_guided
-    failed_photo = PhotoCheck(
-        file="dark.jpg",
-        sha="shadark",
-        slot_part_id="slot_meter_cabinet_open",
-        slot_confidence=0.2,
-        on_target=False,
-        quality=PhotoQuality(blur=20.0, brightness=15.0, issues=["too_dark"]),
-        clear=False,
-    )
-    retake_capped_pts = {
-        "pv_meter_cabinet": PointCheck(
-            point_id="pv_meter_cabinet",
-            title="Meter cabinet",
-            verdict="skipped",
-            attempts=2,
-            photo_checks=[failed_photo, failed_photo],
-        )
-    }
-    mm_capped = compute_mismatch(retake_capped_pts, [])
-    assert mm_capped.score == 2.0
-    assert len(mm_capped.reasons) == 1
-    assert "after 2 attempts" in mm_capped.reasons[0].text
 
 
 def test_pii_masking_and_meter_number_normalization() -> None:
@@ -344,7 +309,7 @@ def test_session_agent_full_loop_retake_followup_and_request_more(tmp_path: Path
     assert res3.current_point_id == "hp_indoor_passage"
     assert "high" in (res3.outbound_messages[0].text or "").lower()
 
-    # 5. Door height -> completes audit, submits with flags and mismatch score
+    # 5. Door height -> completes audit, submits with flags
     msg4 = ChatMessage(
         message_id="msg_ho_4",
         thread_id=audit.thread_id,
@@ -358,8 +323,6 @@ def test_session_agent_full_loop_retake_followup_and_request_more(tmp_path: Path
     _apply_result(audit, res4)
     assert res4.audit_status == "submitted"
     assert res4.agent_state == "ready_for_review"
-    assert res4.mismatch is not None
-    assert res4.mismatch.suggestion in ("call", "visit")
     assert any(f.flag_id == "flag_old_meter_cabinet" for f in (res4.flags or []))
 
     # 6. Installer "Ask for more" loop

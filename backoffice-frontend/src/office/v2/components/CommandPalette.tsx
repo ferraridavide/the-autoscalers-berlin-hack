@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowRight,
   Box,
-  Clock,
   Filter,
   LayoutDashboard,
   MapPin,
@@ -18,11 +17,8 @@ import {
 import type { AuditSummary } from '../../../api/contracts'
 import type { NavSection, ProjectFilters, ProjectNavigationIntent } from '../types'
 import {
-  formatDeadlineCountdown,
   getStatusMeta,
-  isAuditClosed,
   isAuditReadyForReview,
-  matchesDeadlineBucket,
 } from '../utils/formatters'
 
 export interface CommandPaletteProps {
@@ -48,10 +44,8 @@ interface PaletteEntry {
   keywords: string
   badge?: string
   badgeClass?: string
-  urgencyLabel?: string
-  urgencyClass?: string
   online?: boolean
-  icon: 'project' | 'dashboard' | 'map' | '3d' | 'eval' | 'filter' | 'overdue' | 'online' | 'new' | 'refresh' | 'homeowner'
+  icon: 'project' | 'dashboard' | 'map' | '3d' | 'eval' | 'filter' | 'risk' | 'online' | 'new' | 'refresh' | 'homeowner'
   onSelect: () => void
 }
 
@@ -100,7 +94,7 @@ function renderIcon(kind: PaletteEntry['icon']) {
       return <Box className={`${base} text-indigo-600`} />
     case 'eval':
       return <Activity className={`${base} text-sky-600`} />
-    case 'overdue':
+    case 'risk':
       return <AlertTriangle className={`${base} text-rose-600`} />
     case 'online':
       return <Wifi className={`${base} text-emerald-600`} />
@@ -145,28 +139,20 @@ export function CommandPalette({
   }, [open])
 
   const allEntries = useMemo<PaletteEntry[]>(() => {
-    const overdueCount = audits.filter((a) => matchesDeadlineBucket(a, 'overdue')).length
-    const due24Count = audits.filter((a) => matchesDeadlineBucket(a, 'due_24h')).length
     const readyCount = audits.filter((a) => isAuditReadyForReview(a)).length
-    const highRiskCount = audits.filter((a) => !isAuditClosed(a.status) && a.mismatch.score >= 3).length
     const onlineCount = audits.filter(
       (a) => a.session_state.homeowner_online || Boolean(onlinePhoneSet?.has(a.homeowner_phone))
     ).length
+    const flaggedCount = audits.filter(
+      (a) =>
+        a.flags_summary.high + a.flags_summary.medium + a.flags_summary.low > 0 ||
+        a.flags_summary.needs_site_visit
+    ).length
 
     const projectEntries: PaletteEntry[] = audits.map((audit) => {
-      const statusMeta = getStatusMeta(audit.status, audit.is_overdue)
-      const countdown = formatDeadlineCountdown(audit.deadline_at, audit.is_overdue)
-      const closed = isAuditClosed(audit.status)
+      const statusMeta = getStatusMeta(audit.status)
       const isOnline =
         audit.session_state.homeowner_online || Boolean(onlinePhoneSet?.has(audit.homeowner_phone))
-
-      const urgencyClass = closed
-        ? 'text-slate-400'
-        : countdown.urgency === 'overdue'
-          ? 'text-rose-700 font-semibold'
-          : countdown.urgency === 'critical'
-            ? 'text-amber-700 font-semibold'
-            : 'text-slate-500'
 
       return {
         id: `project:${audit.audit_id}`,
@@ -180,14 +166,10 @@ export function CommandPalette({
           audit.audit_id,
           audit.status,
           statusMeta.label,
-          audit.is_overdue ? 'overdue sla' : '',
-          audit.mismatch.suggestion,
           isOnline ? 'online live' : '',
         ].join(' '),
         badge: statusMeta.label,
         badgeClass: statusMeta.badgeClass,
-        urgencyLabel: closed ? undefined : countdown.shortLabel,
-        urgencyClass,
         online: isOnline,
         icon: 'project',
         onSelect: () => {
@@ -202,8 +184,8 @@ export function CommandPalette({
         id: 'view:dashboard',
         group: 'Views',
         title: 'Dashboard',
-        subtitle: 'Executive KPIs, SLA urgency horizon & priority alerts',
-        keywords: 'dashboard overview kpi metrics home alerts sla',
+        subtitle: 'Executive KPIs, pipeline overview & priority alerts',
+        keywords: 'dashboard overview kpi metrics home alerts',
         icon: 'dashboard',
         onSelect: () => {
           onNavigateSection('dashboard')
@@ -250,34 +232,6 @@ export function CommandPalette({
 
     const filterEntries: PaletteEntry[] = [
       {
-        id: 'filter:overdue',
-        group: 'Quick Filters',
-        title: 'Show Overdue Projects',
-        subtitle: 'Jump to SLA-breached active audits',
-        keywords: 'filter overdue sla late urgent red',
-        badge: `${overdueCount}`,
-        badgeClass: overdueCount > 0 ? 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20' : 'bg-slate-100 text-slate-500',
-        icon: 'overdue',
-        onSelect: () => {
-          onApplyQuickFilter({ deadline: 'overdue', status: 'all', onlineOnly: false, risk: 'all' })
-          onClose()
-        },
-      },
-      {
-        id: 'filter:due24h',
-        group: 'Quick Filters',
-        title: 'Show Due < 24h',
-        subtitle: 'Active audits approaching SLA within 24 hours',
-        keywords: 'filter due 24h critical deadline soon',
-        badge: `${due24Count}`,
-        badgeClass: due24Count > 0 ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20' : 'bg-slate-100 text-slate-500',
-        icon: 'filter',
-        onSelect: () => {
-          onApplyQuickFilter({ deadline: 'due_24h', status: 'all', onlineOnly: false, risk: 'all' })
-          onClose()
-        },
-      },
-      {
         id: 'filter:ready',
         group: 'Quick Filters',
         title: 'Show Ready to Review',
@@ -287,7 +241,7 @@ export function CommandPalette({
         badgeClass: readyCount > 0 ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20' : 'bg-slate-100 text-slate-500',
         icon: 'filter',
         onSelect: () => {
-          onApplyQuickFilter({ status: 'submitted', deadline: 'all', onlineOnly: false, risk: 'all' })
+          onApplyQuickFilter({ status: 'submitted', onlineOnly: false, flaggedOnly: false })
           onClose()
         },
       },
@@ -301,21 +255,21 @@ export function CommandPalette({
         badgeClass: onlineCount > 0 ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20' : 'bg-slate-100 text-slate-500',
         icon: 'online',
         onSelect: () => {
-          onApplyQuickFilter({ onlineOnly: true, status: 'all', deadline: 'all', risk: 'all' })
+          onApplyQuickFilter({ onlineOnly: true, status: 'all', flaggedOnly: false })
           onClose()
         },
       },
       {
-        id: 'filter:high_risk',
+        id: 'filter:flagged',
         group: 'Quick Filters',
-        title: 'Show High-Risk Projects',
-        subtitle: 'Mismatch score >= 3.0 requiring close inspection',
-        keywords: 'filter high risk mismatch flags site visit',
-        badge: `${highRiskCount}`,
-        badgeClass: highRiskCount > 0 ? 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20' : 'bg-slate-100 text-slate-500',
-        icon: 'overdue',
+        title: 'Show Flagged Projects',
+        subtitle: 'Projects with raised flags or site visit requirements',
+        keywords: 'filter flagged flags site visit',
+        badge: `${flaggedCount}`,
+        badgeClass: flaggedCount > 0 ? 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20' : 'bg-slate-100 text-slate-500',
+        icon: 'risk',
         onSelect: () => {
-          onApplyQuickFilter({ risk: 'high', status: 'open', deadline: 'all', onlineOnly: false })
+          onApplyQuickFilter({ flaggedOnly: true, status: 'open', onlineOnly: false })
           onClose()
         },
       },
@@ -549,14 +503,6 @@ export function CommandPalette({
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1.5">
-                            {entry.urgencyLabel && (
-                              <span
-                                className={`rsc-num inline-flex items-center gap-0.5 text-[11px] ${entry.urgencyClass ?? 'text-slate-500'}`}
-                              >
-                                <Clock className="h-3 w-3" />
-                                {entry.urgencyLabel}
-                              </span>
-                            )}
                             {entry.badge && (
                               <span
                                 className={`rsc-num rounded-full px-2 py-0.5 text-[10px] font-semibold ${entry.badgeClass ?? 'bg-slate-100 text-slate-600'}`}

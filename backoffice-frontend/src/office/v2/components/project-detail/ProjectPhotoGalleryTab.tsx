@@ -40,7 +40,6 @@ const FILTER_OPTIONS: Array<{ key: GalleryFilterKey; label: string }> = [
   { key: 'needs_retake', label: 'Needs Retake / Issues' },
   { key: 'verified_clear', label: 'Verified Clear' },
   { key: 'off_target', label: 'Off-Target' },
-  { key: 'annotated_retake', label: 'Annotated Retakes' },
 ]
 
 export function ProjectPhotoGalleryTab({
@@ -193,97 +192,45 @@ export function ProjectPhotoGalleryTab({
   }
 
   return (
-    <div className="space-y-5">
-      {/* 1. Summary Stats Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-200/90 bg-white p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Total Photos</span>
-            <Camera className="h-4 w-4 text-slate-400" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight tabular-nums text-slate-900">
-            {stats.total}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">
-            Across {pointOptions.length} checklist {pointOptions.length === 1 ? 'point' : 'points'}
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-slate-200/90 bg-white p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Verified Clear</span>
-            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight tabular-nums text-emerald-700">
-            {stats.verifiedClear}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">
-            On-target &amp; passed quality checks
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-slate-200/90 bg-white p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Needs Retake / Issues</span>
-            <AlertTriangle
-              className={`h-4 w-4 ${stats.needsRetake > 0 ? 'text-amber-500' : 'text-slate-300'}`}
-            />
-          </div>
-          <p
-            className={`mt-1.5 font-mono text-2xl font-semibold tracking-tight tabular-nums ${
-              stats.needsRetake > 0 ? 'text-amber-700' : 'text-slate-900'
-            }`}
-          >
-            {stats.needsRetake}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">
-            {stats.offTarget > 0 ? `${stats.offTarget} off-target` : 'Clarity or framing flags'}
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-slate-200/90 bg-white p-3.5">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>AI Observations</span>
-            <Sparkles className="h-4 w-4 text-indigo-500" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight tabular-nums text-slate-900">
-            {stats.totalObservations}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">
-            Structured technical facts extracted
-          </p>
-        </div>
-      </div>
-
-      {/* 2. Smart Gallery Filter & View Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/90 bg-white px-3.5 py-2.5">
+    <div className="space-y-4">
+      {/* 1. Expanded Gallery Filter & View Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-4 py-3.5 shadow-2xs">
         {/* Filter Pills */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           {FILTER_OPTIONS.map((opt) => {
             const count = filterCountFor(opt.key)
             const active = activeFilter === opt.key
             const isWarnHighlight = opt.key === 'needs_retake' && count > 0 && !active
+            const isVerifiedHighlight = opt.key === 'verified_clear' && count > 0 && !active
             return (
               <button
                 key={opt.key}
                 type="button"
                 onClick={() => setActiveFilter(opt.key)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-[13px] font-semibold transition-colors cursor-pointer ${
                   active
                     ? 'bg-slate-900 text-white shadow-xs'
                     : isWarnHighlight
                       ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-200 hover:bg-amber-100/80'
-                      : 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                      : isVerifiedHighlight
+                        ? 'bg-emerald-50/70 text-emerald-800 ring-1 ring-inset ring-emerald-200/80 hover:bg-emerald-100/70'
+                        : 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
                 }`}
               >
+                {opt.key === 'all' && <Camera className="h-3.5 w-3.5 opacity-80" />}
+                {opt.key === 'needs_retake' && <AlertTriangle className="h-3.5 w-3.5 opacity-85" />}
+                {opt.key === 'verified_clear' && <CheckCircle2 className="h-3.5 w-3.5 opacity-85" />}
+                {opt.key === 'off_target' && <Crosshair className="h-3.5 w-3.5 opacity-80" />}
                 <span>{opt.label}</span>
                 <span
-                  className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] font-semibold tabular-nums ${
+                  className={`rounded-full px-2 py-0.5 font-mono text-xs font-semibold tabular-nums ${
                     active
                       ? 'bg-white/20 text-white'
                       : isWarnHighlight
-                        ? 'bg-amber-200/70 text-amber-900'
-                        : 'bg-white text-slate-600'
+                        ? 'bg-amber-200/75 text-amber-900'
+                        : isVerifiedHighlight
+                          ? 'bg-emerald-200/70 text-emerald-900'
+                          : 'bg-white text-slate-700'
                   }`}
                 >
                   {count}
@@ -296,12 +243,12 @@ export function ProjectPhotoGalleryTab({
         {/* Right Controls: Checklist Point Select + Card Annotations Toggle */}
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative flex items-center">
-            <Filter className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+            <Filter className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" />
             <select
               aria-label="Filter by Checklist Point"
               value={selectedPointId}
               onChange={(e) => setSelectedPointId(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-7 pl-8 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:bg-white focus:outline-none"
+              className="rounded-xl border border-slate-200 bg-slate-50 py-2 pr-8 pl-9 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:bg-white focus:outline-none"
             >
               <option value="all">All Checklist Points ({allPhotos.length})</option>
               {pointOptions.map((pt) => (
@@ -317,7 +264,7 @@ export function ProjectPhotoGalleryTab({
             role="switch"
             aria-checked={showCardAnnotations}
             onClick={() => setShowCardAnnotations((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer ${
               showCardAnnotations
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100/70'
                 : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'

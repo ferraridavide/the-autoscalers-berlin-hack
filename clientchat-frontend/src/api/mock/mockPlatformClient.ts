@@ -66,12 +66,7 @@ export class MockPlatformClient implements PlatformClient {
       )
     }
 
-    const sort = query.sort ?? 'deadline_asc'
-    filtered.sort((a, b) => {
-      if (sort === 'updated_desc') return Date.parse(b.updated_at) - Date.parse(a.updated_at)
-      if (sort === 'mismatch_desc') return b.mismatch.score - a.mismatch.score
-      return Date.parse(a.deadline_at) - Date.parse(b.deadline_at)
-    })
+    filtered.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
 
     return { items: filtered, total: filtered.length, counts_by_status: counts }
   }
@@ -116,8 +111,6 @@ export class MockPlatformClient implements PlatformClient {
       homeowner_phone: normalizedPhone,
       mode: req.mode ?? 'homeowner',
       status: isOnline ? 'in_progress' : 'pending_contact',
-      deadline_at: req.deadline_at,
-      is_overdue: Date.parse(req.deadline_at) < Date.now(),
       installer_note: req.initial_note ?? null,
       requested_point_ids: [],
       session: {
@@ -125,8 +118,6 @@ export class MockPlatformClient implements PlatformClient {
         thread_id: threadId,
         version: 1,
         status: isOnline ? 'in_progress' : 'pending_contact',
-        deadline_at: req.deadline_at,
-        is_overdue: Date.parse(req.deadline_at) < Date.now(),
         connection: {
           homeowner_phone: normalizedPhone,
           homeowner_online: isOnline,
@@ -165,7 +156,6 @@ export class MockPlatformClient implements PlatformClient {
         points: {},
       },
       flags: [],
-      mismatch: { score: 0, reasons: [], suggestion: 'approve' },
       decision: null,
       messages: [openingMsg],
       created_at: now,
@@ -224,12 +214,6 @@ export class MockPlatformClient implements PlatformClient {
     mockStore.mutate((draft) => {
       const a = draft.audits[auditId]
       if (!a) throw new Error(`Audit not found: ${auditId}`)
-      if (req.deadline_at) {
-        a.deadline_at = req.deadline_at
-        a.session.deadline_at = req.deadline_at
-        a.is_overdue = Date.parse(req.deadline_at) < Date.now()
-        a.session.is_overdue = a.is_overdue
-      }
       if (req.installer_note !== undefined) a.installer_note = req.installer_note
       if (req.agent_paused === true) {
         a.session.agent.state = 'paused'
@@ -397,7 +381,7 @@ export class MockPlatformClient implements PlatformClient {
       by: req.by,
       text:
         req.custom_text ||
-        'Friendly reminder: could you finish the remaining site check photo before the deadline? Thank you!',
+        'Friendly reminder: could you finish the remaining site check items when you have a moment? Thank you!',
     })
     return { ok: true }
   }

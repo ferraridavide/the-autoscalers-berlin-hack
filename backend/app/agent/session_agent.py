@@ -21,7 +21,6 @@ from app.agent.voice import is_audio_file, transcribe_audio
 from app.checklist.crosscheck import run_cross_checks
 from app.checklist.derive import derive_photo_quality_checkbox
 from app.checklist.flags import evaluate_flags
-from app.checklist.mismatch import compute_mismatch
 from app.checklist.points import (
     get_installer_points,
     get_interactive_points,
@@ -463,7 +462,6 @@ class SiteCheckSessionAgent:
                 status_detail="Checklist already complete.",
                 audit_status="submitted",
                 flags=fin.flags,
-                mismatch=fin.mismatch,
             )
 
         point = self._points_by_id[current_pid]
@@ -683,11 +681,10 @@ class SiteCheckSessionAgent:
                 attempts_on_current_point=0,
             )
 
-        # All interactive points finished -> run mirroring, cross-check, flags, mismatch!
+        # All interactive points finished -> run mirroring, cross-check, flags!
         checked_points = run_cross_checks(all_points)
         checked_points = self._apply_mirroring_and_photo_quality(checked_points)
         flags = evaluate_flags(checked_points, allow_live_tavily=self.allow_live_tavily)
-        mismatch = compute_mismatch(checked_points, flags)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         log_analytics_event(
@@ -697,8 +694,6 @@ class SiteCheckSessionAgent:
             latency_ms=elapsed_ms,
             payload={
                 "flags": len(flags),
-                "mismatch_score": mismatch.score,
-                "suggestion": mismatch.suggestion,
             },
         )
         return AgentResult(
@@ -711,7 +706,7 @@ class SiteCheckSessionAgent:
             ],
             updated_points=checked_points,
             agent_state="ready_for_review",
-            status_detail=f"Submitted for installer review (suggestion: {mismatch.suggestion}, score: {mismatch.score}).",
+            status_detail="Submitted for installer review.",
             audit_status="submitted",
             current_point_id=None,
             current_point_title=None,
@@ -719,7 +714,6 @@ class SiteCheckSessionAgent:
             total_steps=total_steps,
             attempts_on_current_point=0,
             flags=flags,
-            mismatch=mismatch,
         )
 
     async def handle_request_more(
@@ -777,7 +771,7 @@ class SiteCheckSessionAgent:
         )
 
     async def finalize(self, audit: AuditDetail) -> FinalizeResult:
-        """Compute cross-point contradictions, domain risk flags, and explainable mismatch score."""
+        """Compute cross-point contradictions and domain risk flags."""
         checked = run_cross_checks(
             audit.checklist.points, property_metadata=audit.property_metadata
         )
@@ -787,8 +781,7 @@ class SiteCheckSessionAgent:
             allow_live_tavily=self.allow_live_tavily,
             property_metadata=audit.property_metadata,
         )
-        mismatch = compute_mismatch(checked, flags)
-        return FinalizeResult(flags=flags, mismatch=mismatch)
+        return FinalizeResult(flags=flags)
 
     async def import_transcript(
         self,
@@ -848,7 +841,6 @@ class SiteCheckSessionAgent:
             allow_live_tavily=self.allow_live_tavily,
             property_metadata=audit.property_metadata,
         )
-        mismatch = compute_mismatch(checked, flags)
         return AgentResult(
             outbound_messages=[
                 self._msg(
@@ -861,7 +853,6 @@ class SiteCheckSessionAgent:
             status_detail="Transcript imported and evaluated.",
             audit_status="submitted",
             flags=flags,
-            mismatch=mismatch,
         )
 
 

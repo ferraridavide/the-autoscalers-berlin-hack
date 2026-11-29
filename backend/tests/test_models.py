@@ -39,7 +39,6 @@ def test_fixture_check_submitted_validates() -> None:
     raw = json.loads((FIXTURES_DIR / "check_submitted.json").read_text(encoding="utf-8"))
     check = Check.model_validate(raw)
     assert check.status == "submitted"
-    assert check.mismatch.suggestion == "visit"
     assert any(flag.needs_site_visit for flag in check.flags)
 
 
@@ -92,12 +91,10 @@ def test_messaging_and_platform_contracts() -> None:
     )
     assert ws_frame.type == "message.send"
 
-    deadline = datetime.now(timezone.utc) + timedelta(hours=24)
     create_req = CreateAuditRequest(
         homeowner_phone="+4915198234410",
         homeowner_name="Fam. Becker",
         address="Birkenweg 14, 14195 Berlin",
-        deadline_at=deadline,
     )
     audit = AuditDetail(
         audit_id="aud_001",
@@ -105,11 +102,9 @@ def test_messaging_and_platform_contracts() -> None:
         address=create_req.address,
         homeowner_name=create_req.homeowner_name,
         homeowner_phone=create_req.homeowner_phone,
-        deadline_at=create_req.deadline_at,
         session=AuditSessionState(
             audit_id="aud_001",
             thread_id="thr_001",
-            deadline_at=create_req.deadline_at,
             connection=AuditConnectionState(homeowner_phone=create_req.homeowner_phone),
         ),
     )

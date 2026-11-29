@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import {
-  CalendarClock,
   Loader2,
   MapPin,
   Phone,
@@ -24,24 +23,6 @@ export interface NewAuditModalProps {
   onCreate: (req: CreateAuditRequest) => Promise<AuditDetail>
 }
 
-const DEADLINE_PRESETS: Array<{ label: string; hours: number }> = [
-  { label: '+24h', hours: 24 },
-  { label: '+48h', hours: 48 },
-  { label: '+72h', hours: 72 },
-  { label: '+7d', hours: 168 },
-]
-
-function toDatetimeLocalValue(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours()
-  )}:${pad(date.getMinutes())}`
-}
-
-function defaultDeadlineValue(hoursFromNow = 48): string {
-  return toDatetimeLocalValue(new Date(Date.now() + hoursFromNow * 3_600_000))
-}
-
 export function NewAuditModal({
   open,
   onClose,
@@ -51,8 +32,6 @@ export function NewAuditModal({
   const [phone, setPhone] = useState('')
   const [homeownerName, setHomeownerName] = useState('')
   const [address, setAddress] = useState('')
-  const [deadlineLocal, setDeadlineLocal] = useState(() => defaultDeadlineValue(48))
-  const [activePresetHours, setActivePresetHours] = useState<number | null>(48)
   const [mode, setMode] = useState<CheckMode>('homeowner')
   const [initialNote, setInitialNote] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -63,8 +42,6 @@ export function NewAuditModal({
     setPhone('')
     setHomeownerName('')
     setAddress('')
-    setDeadlineLocal(defaultDeadlineValue(48))
-    setActivePresetHours(48)
     setMode('homeowner')
     setInitialNote('')
     setError(null)
@@ -84,11 +61,6 @@ export function NewAuditModal({
   }, [open, submitting, onClose])
 
   if (!open) return null
-
-  const applyPreset = (hours: number) => {
-    setDeadlineLocal(defaultDeadlineValue(hours))
-    setActivePresetHours(hours)
-  }
 
   const pickOnlinePhone = (item: OnlinePhone) => {
     setPhone(item.phone_number)
@@ -111,12 +83,6 @@ export function NewAuditModal({
       return
     }
 
-    const parsedDeadline = new Date(deadlineLocal)
-    if (Number.isNaN(parsedDeadline.getTime())) {
-      setError('Please provide a valid SLA deadline.')
-      return
-    }
-
     setSubmitting(true)
     setError(null)
     try {
@@ -124,7 +90,6 @@ export function NewAuditModal({
         homeowner_phone: trimmedPhone,
         homeowner_name: homeownerName.trim() || null,
         address: trimmedAddress,
-        deadline_at: parsedDeadline.toISOString(),
         mode,
         initial_note: initialNote.trim() || null,
       })
@@ -284,48 +249,6 @@ export function NewAuditModal({
                   className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
-            </div>
-          </div>
-
-          {/* SLA Deadline + Quick Presets */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <label
-                htmlFor="new-audit-deadline"
-                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500"
-              >
-                SLA Deadline <span className="text-rose-500">*</span>
-              </label>
-              <div className="flex items-center gap-1">
-                {DEADLINE_PRESETS.map((preset) => (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => applyPreset(preset.hours)}
-                    className={`rsc-num rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
-                      activePresetHours === preset.hours
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="relative">
-              <CalendarClock className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-slate-400" />
-              <input
-                id="new-audit-deadline"
-                type="datetime-local"
-                required
-                value={deadlineLocal}
-                onChange={(e) => {
-                  setDeadlineLocal(e.target.value)
-                  setActivePresetHours(null)
-                }}
-                className="rsc-num w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
-              />
             </div>
           </div>
 

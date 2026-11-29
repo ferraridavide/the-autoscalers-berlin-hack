@@ -314,7 +314,6 @@ class AgentOrchestrator:
             homeowner_phone=req.homeowner_phone,
             homeowner_name=req.homeowner_name,
             address=req.address,
-            deadline_at=req.deadline_at,
             checklist_template_id=req.checklist_template_id,
             mode=req.mode,
             installer_name=req.installer_name,
@@ -495,6 +494,115 @@ class AgentOrchestrator:
             )
             self._store.add_message(homeowner_msg)
 
+            # Intercept homeowner Accept / Reject replies to a scheduled call before running the checklist AI agent.
+            normalized_reply = (payload.text or "").strip().lower()
+            is_call_accept = normalized_reply in {
+                "accept scheduled call",
+                "accept call",
+                "accept",
+            } and audit.status in ("call", "call_rejected")
+            is_call_reject = normalized_reply in {
+                "reject scheduled call",
+                "reject call",
+                "decline scheduled call",
+                "reject",
+            } and audit.status in ("call", "call_confirmed")
+
+            if is_call_accept or is_call_reject:
+                call_next_status: AuditStatus = (
+                    "call_confirmed" if is_call_accept else "call_rejected"
+                )
+                call_agent_state: AuditAgentState = audit.session.agent.model_copy(
+                    update={
+                        "state": "completed" if is_call_accept else "awaiting_followup",
+                        "status_detail": (
+                            "Homeowner accepted scheduled call (tomorrow 9:00 AM–12:00 PM)."
+                            if is_call_accept
+                            else "Homeowner rejected scheduled call — rescheduling needed."
+                        ),
+                        "last_turn_at": now,
+                    }
+                )
+                reply_text = (
+                    "Thank you for confirming. Our engineer will call you tomorrow between "
+                    "9:00 AM and 12:00 PM as scheduled."
+                    if is_call_accept
+                    else "Understood — we have noted that tomorrow's 9:00 AM–12:00 PM window "
+                    "does not work for you. Our team has been notified and will reach out to "
+                    "arrange a more convenient time."
+                )
+                ack_msg = ChatMessage(
+                    message_id=f"msg_{uuid4().hex[:12]}",
+                    thread_id=audit.thread_id,
+                    audit_id=audit.audit_id,
+                    sender=MessageSender(role="installer", name="Reonic Engineer"),
+                    text=reply_text,
+                    attachments=[],
+                    delivery_status="delivered" if self._hub.is_online(audit.homeowner_phone) else "sent",
+                    created_at=utc_now(),
+                )
+                self._store.update_message_status(homeowner_msg.message_id, "read")
+                self._store.add_message(ack_msg)
+                audit = self._store.save_installation_state(
+                    audit_id=audit.audit_id,
+                    status=call_next_status,
+                    agent_state=call_agent_state,
+                    online_phones=self._hub.online_phones(),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.ack",
+                    WsMessageAckPayload(
+                        client_msg_id=payload.client_msg_id,
+                        message_id=homeowner_msg.message_id,
+                        thread_id=audit.thread_id,
+                        delivery_status="sent",
+                    ),
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.status",
+                    WsMessageStatusPayload(
+                        thread_id=audit.thread_id,
+                        message_id=homeowner_msg.message_id,
+                        delivery_status="read",
+                    ),
+                )
+                await self._hub.broadcast_platform(
+                    "audit.message_added",
+                    {"audit_id": audit.audit_id, "message": homeowner_msg.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.received",
+                    WsMessageReceivedPayload(message=ack_msg),
+                )
+                await self._hub.broadcast_platform(
+                    "audit.message_added",
+                    {"audit_id": audit.audit_id, "message": ack_msg.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+                await self._hub.broadcast_platform(
+                    "audit.state_changed",
+                    {"state": audit.session.model_dump(mode="json")},
+                    audit_id=audit.audit_id,
+                )
+                thread = to_thread_summary(
+                    audit, installer_company=self._store.get_installer_name(audit.audit_id)
+                )
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "thread.updated",
+                    WsThreadUpdatedPayload(
+                        thread_id=audit.thread_id,
+                        status=thread.status,
+                        completed_points=audit.checklist.completed_points,
+                        total_points=audit.checklist.total_points,
+                    ),
+                )
+                return homeowner_msg
+
             was_paused = audit.session.agent.state == "paused"
             next_status: AuditStatus = (
                 "in_progress"
@@ -638,7 +746,7 @@ class AgentOrchestrator:
                 prev_status = audit.status
                 audit, outbound_messages = self._apply_agent_result(audit, result)
 
-                flags_updated = result.flags is not None or result.mismatch is not None
+                flags_updated = result.flags is not None
                 if (
                     audit.status == "submitted"
                     and prev_status != "submitted"
@@ -648,7 +756,6 @@ class AgentOrchestrator:
                     audit = self._store.save_installation_state(
                         audit_id=audit.audit_id,
                         flags=finalize_res.flags,
-                        mismatch=finalize_res.mismatch,
                         online_phones=self._hub.online_phones(),
                     )
                     flags_updated = True
@@ -663,6 +770,12 @@ class AgentOrchestrator:
                         for pt in result.updated_points.values()
                         for r in pt.retake
                     ]
+                    skipped_bad_photo = any(
+                        pt.verdict == "skipped"
+                        and pt.photo_checks
+                        and not any(pc.clear and pc.on_target for pc in pt.photo_checks)
+                        for pt in result.updated_points.values()
+                    )
                     if result.agent_state == "waiting_retake" or retake_requests:
                         photo_verdict = "retake_needed"
                         retake_reason = (
@@ -670,6 +783,8 @@ class AgentOrchestrator:
                             if retake_requests
                             else result.status_detail
                         )
+                    elif skipped_bad_photo:
+                        photo_verdict = None
                     else:
                         photo_verdict = "accepted"
 
@@ -706,7 +821,6 @@ class AgentOrchestrator:
                         status=thread_summary.status,
                         completed_points=audit.checklist.completed_points,
                         total_points=audit.checklist.total_points,
-                        deadline_at=audit.deadline_at,
                     ),
                 )
 
@@ -735,7 +849,6 @@ class AgentOrchestrator:
                         {
                             "audit_id": audit.audit_id,
                             "flags": [f.model_dump(mode="json") for f in audit.flags],
-                            "mismatch": audit.mismatch.model_dump(mode="json"),
                         },
                         audit_id=audit.audit_id,
                     )
@@ -828,7 +941,6 @@ class AgentOrchestrator:
                 status=thread_summary.status,
                 completed_points=audit.checklist.completed_points,
                 total_points=audit.checklist.total_points,
-                deadline_at=audit.deadline_at,
             ),
         )
         for point_id, point_check in result.updated_points.items():
@@ -850,7 +962,7 @@ class AgentOrchestrator:
         return audit
 
     async def finalize_audit(self, audit_id: str) -> AuditDetail:
-        """Explicitly run SessionAgent.finalize and persist flags + mismatch."""
+        """Explicitly run SessionAgent.finalize and persist flags."""
         async with self._lock_for(audit_id):
             audit = self._store.get_installation(
                 audit_id, online_phones=self._hub.online_phones()
@@ -861,7 +973,6 @@ class AgentOrchestrator:
             audit = self._store.save_installation_state(
                 audit_id=audit_id,
                 flags=fin.flags,
-                mismatch=fin.mismatch,
                 online_phones=self._hub.online_phones(),
             )
         await self._hub.broadcast_platform(
@@ -869,7 +980,6 @@ class AgentOrchestrator:
             {
                 "audit_id": audit.audit_id,
                 "flags": [f.model_dump(mode="json") for f in audit.flags],
-                "mismatch": audit.mismatch.model_dump(mode="json"),
             },
             audit_id=audit.audit_id,
         )
@@ -970,7 +1080,6 @@ class AgentOrchestrator:
             checklist=checklist,
             agent_state=agent_state,
             flags=result.flags,
-            mismatch=result.mismatch,
             unread_delta=len(persisted_outbound),
             online_phones=self._hub.online_phones(),
         )

@@ -300,12 +300,19 @@ export function getCachedGeocode(address: string): GeoPoint | null {
 
 export function resolveAuditCoordinates(auditId: string, address: string): GeoPoint {
   const normalized = normalizeAddressKey(address)
-
-  // 1. Prefer previously geocoded result if cached
-  const cached = getCachedGeocode(address)
-  if (cached) return cached
-
   const seed = `${auditId}:${normalized}`
+
+  // 1. Prefer previously geocoded result if cached, with subtle per-audit spread
+  // so multiple projects at the exact same address do not collapse onto one pin.
+  const cached = getCachedGeocode(address)
+  if (cached) {
+    const { dLat, dLng } = deterministicOffset(seed, 0.0008)
+    return {
+      ...cached,
+      lat: Number((cached.lat + dLat).toFixed(6)),
+      lng: Number((cached.lng + dLng).toFixed(6)),
+    }
+  }
 
   // 2. Exact known streets / fixture addresses
   for (const entry of KNOWN_STREETS) {

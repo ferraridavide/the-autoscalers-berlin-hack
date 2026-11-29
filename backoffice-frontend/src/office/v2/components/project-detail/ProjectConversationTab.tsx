@@ -1,15 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
-  Bot,
-  Camera,
   ChevronRight,
   ClipboardList,
   MessageSquare,
-  Mic,
   RotateCcw,
   Search,
-  ShieldCheck,
   X,
 } from 'lucide-react'
 import type {
@@ -35,7 +31,10 @@ export interface ProjectConversationTabProps {
   onNavigateIntent: (intent: ProjectNavigationIntent) => void
 }
 
-type MessageFilter = 'all' | 'photos' | 'voice' | 'installer' | 'agent'
+const WALLPAPER_STYLE = {
+  backgroundColor: '#efeae2',
+  backgroundImage: `url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23b5aa99' fill-opacity='0.14'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E")`,
+}
 
 const VERDICT_DOT_CLASS: Record<PointVerdict, string> = {
   complete: 'bg-emerald-500',
@@ -91,11 +90,8 @@ export function ProjectConversationTab({
   focusedTurnId,
   onClearFocus,
   onSendMessage,
-  onToggleAgentPause,
-  onNudgeHomeowner,
   onNavigateIntent,
 }: ProjectConversationTabProps) {
-  const [filter, setFilter] = useState<MessageFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
   const [activeJumpPointId, setActiveJumpPointId] = useState<string | null>(null)
@@ -110,7 +106,6 @@ export function ProjectConversationTab({
   useEffect(() => {
     if (prevAuditIdRef.current !== audit.audit_id) {
       prevAuditIdRef.current = audit.audit_id
-      setFilter('all')
       setSearchQuery('')
       setHighlightedMessageId(null)
       setActiveJumpPointId(null)
@@ -198,58 +193,25 @@ export function ProjectConversationTab({
     }))
   }, [sortedMessages, audit.checklist.ordered_point_ids, audit.checklist.points, getPointTitle])
 
-  // Counts for filter chips
-  const filterCounts = useMemo(() => {
-    let photos = 0
-    let voice = 0
-    let installer = 0
-    let agent = 0
-    for (const msg of sortedMessages) {
-      if (msg.attachments.some((a) => a.kind === 'image')) photos += 1
-      if (msg.attachments.some((a) => a.kind === 'audio')) voice += 1
-      if (msg.sender.role === 'installer') installer += 1
-      if (msg.sender.role === 'agent') agent += 1
-    }
-    return {
-      all: sortedMessages.length,
-      photos,
-      voice,
-      installer,
-      agent,
-    }
-  }, [sortedMessages])
-
-  // Apply filter chip + search query
+  // Apply search query
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
+    if (!q) return sortedMessages
     return sortedMessages.filter((msg) => {
-      if (filter === 'photos' && !msg.attachments.some((a) => a.kind === 'image')) {
-        return false
-      }
-      if (filter === 'voice' && !msg.attachments.some((a) => a.kind === 'audio')) {
-        return false
-      }
-      if (filter === 'installer' && msg.sender.role !== 'installer') {
-        return false
-      }
-      if (filter === 'agent' && msg.sender.role !== 'agent') {
-        return false
-      }
-
-      if (!q) return true
-
       const pointTitle = msg.point_id ? getPointTitle(msg.point_id).toLowerCase() : ''
       const inText = (msg.text ?? '').toLowerCase().includes(q)
       const inSender = msg.sender.name.toLowerCase().includes(q)
-      const inCaptions = msg.attachments.some((a) =>
-        (a.caption ?? '').toLowerCase().includes(q)
+      const inCaptions = msg.attachments.some(
+        (a) =>
+          (a.caption ?? '').toLowerCase().includes(q) ||
+          (a.transcript ?? '').toLowerCase().includes(q)
       )
       const inReplies = (msg.quick_replies ?? []).some((qr) =>
         qr.label.toLowerCase().includes(q)
       )
       return inText || inSender || inCaptions || inReplies || pointTitle.includes(q)
     })
-  }, [sortedMessages, filter, searchQuery, getPointTitle])
+  }, [sortedMessages, searchQuery, getPointTitle])
 
   const scrollToMessage = useCallback((messageId: string, highlight = true) => {
     const container = feedRef.current
@@ -295,8 +257,7 @@ export function ProjectConversationTab({
 
     if (!target) return
 
-    // Ensure the target isn't hidden behind an active filter
-    setFilter('all')
+    // Ensure the target isn't hidden behind an active search
     setSearchQuery('')
     if (target.point_id) {
       setActiveJumpPointId(target.point_id)
@@ -348,8 +309,7 @@ export function ProjectConversationTab({
 
   function handleJumpToPoint(pointId: string, firstMessageId: string) {
     setActiveJumpPointId(pointId)
-    if (filter !== 'all' || searchQuery.trim()) {
-      setFilter('all')
+    if (searchQuery.trim()) {
       setSearchQuery('')
       window.requestAnimationFrame(() => scrollToMessage(firstMessageId, true))
     } else {
@@ -364,163 +324,117 @@ export function ProjectConversationTab({
     setShowScrollLatest(false)
   }
 
-  const filterChips: Array<{
-    key: MessageFilter
-    label: string
-    count: number
-    icon?: typeof Camera
-  }> = [
-    { key: 'all', label: 'All Messages', count: filterCounts.all },
-    { key: 'photos', label: 'With Photos', count: filterCounts.photos, icon: Camera },
-    { key: 'voice', label: 'Voice Notes', count: filterCounts.voice, icon: Mic },
-    { key: 'installer', label: 'Installer Only', count: filterCounts.installer, icon: ShieldCheck },
-    { key: 'agent', label: 'Agent Only', count: filterCounts.agent, icon: Bot },
-  ]
-
-  const hasActiveFilters = filter !== 'all' || searchQuery.trim().length > 0
+  const hasActiveFilters = searchQuery.trim().length > 0
+  const isAgentWorking = audit.session.agent.state === 'analyzing_input'
 
   return (
     <div className="flex h-[calc(100vh-14.5rem)] min-h-[560px] max-h-[880px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
-      {/* 1. Live Agent Telemetry & Control Header */}
+      {/* 1. WhatsApp-style Teal Chat Header */}
       <AgentStatusBar
         audit={audit}
-        onToggleAgentPause={onToggleAgentPause}
-        onNudgeHomeowner={onNudgeHomeowner}
         onNavigateIntent={onNavigateIntent}
       />
 
-      {/* 2. Conversation Search & Filter Strip */}
-      <div className="shrink-0 space-y-2 border-b border-slate-200/90 bg-slate-50/70 px-4 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {/* Filter Chips */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {filterChips.map((chip) => {
-              const Icon = chip.icon
-              const isActive = filter === chip.key
-              return (
-                <button
-                  key={chip.key}
-                  type="button"
-                  onClick={() => setFilter(chip.key)}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
-                    isActive
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'border border-slate-200/90 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
-                  }`}
-                >
-                  {Icon && <Icon className="h-3 w-3 opacity-80" />}
-                  <span>{chip.label}</span>
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
-                      isActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
+      {/* 2. Expanded Point-Jump & Search Toolbar */}
+      <div className="shrink-0 border-b border-slate-200/90 bg-[#f0f2f5] px-4 py-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          {/* Quick Point-Jump Pills (wrapped, full titles, no status dots) */}
+          {conversationPoints.length > 0 ? (
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <span className="shrink-0 text-xs font-medium text-slate-500">Jump:</span>
+              {conversationPoints.map((pt) => {
+                const isSelected = activeJumpPointId === pt.pointId
+                return (
+                  <button
+                    key={pt.pointId}
+                    type="button"
+                    onClick={() => handleJumpToPoint(pt.pointId, pt.firstMessageId)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-[#00a884]/50 bg-emerald-50 text-[#075e54]'
+                        : 'border-slate-200/80 bg-white text-slate-700 hover:border-[#00a884]/40 hover:text-slate-900'
                     }`}
                   >
-                    {chip.count}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
+                    <span>{pt.title}</span>
+                    <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                      {pt.count}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="flex-1" />
+          )}
 
           {/* Search Input */}
-          <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+          <div className="relative w-full shrink-0 sm:w-60">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search transcript..."
-              className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15"
+              placeholder="Search messages..."
+              className="w-full rounded-full border border-slate-200 bg-white py-1.5 pr-7 pl-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#00a884] focus:outline-none focus:ring-1 focus:ring-[#00a884]/30"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
-                className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-700"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
               >
                 <X className="h-3 w-3" />
               </button>
             )}
           </div>
         </div>
-
-        {/* Quick Point-Jump Pills */}
-        {conversationPoints.length > 0 && (
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            <span className="shrink-0 text-[11px] font-medium text-slate-400">
-              Jump to point:
-            </span>
-            {conversationPoints.map((pt) => {
-              const isSelected = activeJumpPointId === pt.pointId
-              return (
-                <button
-                  key={pt.pointId}
-                  type="button"
-                  onClick={() => handleJumpToPoint(pt.pointId, pt.firstMessageId)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                    isSelected
-                      ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
-                      : 'border-slate-200/80 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
-                  }`}
-                >
-                  {pt.verdict && (
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${VERDICT_DOT_CLASS[pt.verdict]}`}
-                    />
-                  )}
-                  <span className="max-w-[160px] truncate">{pt.title}</span>
-                  <span className="font-mono text-[10px] tabular-nums text-slate-400">
-                    {pt.count}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-        )}
       </div>
 
-      {/* 3. Chronological Message Feed with Context Dividers */}
-      <div className="relative min-h-0 flex-1 bg-slate-50/55">
+      {/* 3. Scrollable WhatsApp Wallpaper Message Feed */}
+      <div className="relative min-h-0 flex-1" style={WALLPAPER_STYLE}>
         <div
           ref={feedRef}
           onScroll={handleFeedScroll}
-          className="rsc-scrollbar h-full overflow-y-auto px-4 py-5 sm:px-6"
+          className="rsc-scrollbar h-full overflow-y-auto px-3 sm:px-6 py-4"
         >
           {sortedMessages.length === 0 ? (
-            <div className="flex h-full min-h-[260px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white/80 p-8 text-center">
-              <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
-                <MessageSquare className="h-5 w-5" />
+            <div className="flex h-full min-h-[260px] flex-col items-center justify-center p-8 text-center">
+              <div className="rounded-2xl bg-white/95 border border-black/5 px-6 py-6 shadow-xs max-w-sm">
+                <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-emerald-50 text-[#008069]">
+                  <MessageSquare className="h-5 w-5" />
+                </div>
+                <h3 className="text-sm font-semibold text-slate-900">No messages yet</h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                  Messages between the AI site assistant, homeowner, and installer will appear here
+                  in real time.
+                </p>
               </div>
-              <h3 className="text-sm font-semibold text-slate-900">No messages yet</h3>
-              <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500">
-                Messages between the AI site assistant, homeowner, and installer will appear here in
-                real time. Use the composer below or nudge the homeowner to start the thread.
-              </p>
             </div>
           ) : filteredMessages.length === 0 ? (
-            <div className="flex h-full min-h-[240px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white/80 p-8 text-center">
-              <Search className="mb-2.5 h-8 w-8 text-slate-300" />
-              <h3 className="text-sm font-semibold text-slate-800">No matching messages</h3>
-              <p className="mt-1 text-xs text-slate-500">
-                Try clearing your search or switching back to all messages.
-              </p>
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFilter('all')
-                    setSearchQuery('')
-                  }}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Reset Filters
-                </button>
-              )}
+            <div className="flex h-full min-h-[240px] flex-col items-center justify-center p-8 text-center">
+              <div className="rounded-2xl bg-white/95 border border-black/5 px-6 py-6 shadow-xs">
+                <Search className="mx-auto mb-2.5 h-7 w-7 text-slate-300" />
+                <h3 className="text-sm font-semibold text-slate-800">No matching messages</h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Try clearing your search or switching back to all messages.
+                </p>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('')
+                    }}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#00a884] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#008f70] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Clear Search
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-4xl space-y-4">
+            <div className="mx-auto max-w-4xl space-y-2.5">
               {filteredMessages.map((msg, idx) => {
                 const prev = idx > 0 ? filteredMessages[idx - 1] : null
                 const currDayKey = getCalendarDayKey(msg.created_at)
@@ -537,40 +451,34 @@ export function ProjectConversationTab({
                   : null
 
                 return (
-                  <div key={msg.message_id} className="space-y-4">
-                    {/* Calendar Day Divider */}
+                  <div key={msg.message_id} className="space-y-2">
+                    {/* WhatsApp-style Calendar Day Pill */}
                     {showDayDivider && (
-                      <div className="flex items-center gap-3 py-1">
-                        <div className="h-px flex-1 bg-slate-200/80" />
-                        <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
+                      <div className="flex justify-center py-1">
+                        <span className="rounded-lg bg-white/90 px-3 py-0.5 text-[11px] font-medium text-slate-600 shadow-2xs">
                           {formatDayDivider(msg.created_at)}
                         </span>
-                        <div className="h-px flex-1 bg-slate-200/80" />
                       </div>
                     )}
 
-                    {/* Checklist Point Context Divider */}
+                    {/* WhatsApp-style Warm Info Pill for Checklist Point Transitions */}
                     {showPointDivider && pointId && (
-                      <div className="flex items-center gap-3 py-0.5">
-                        <div className="h-px flex-1 bg-slate-200/70" />
+                      <div className="flex justify-center py-0.5">
                         <button
                           type="button"
-                          onClick={() =>
-                            onNavigateIntent({ tab: 'checklist', pointId })
-                          }
-                          className="group inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 bg-white px-3 py-1 text-[11px] font-medium text-slate-700 shadow-2xs transition-colors hover:border-indigo-300 hover:bg-indigo-50/60 hover:text-indigo-800"
+                          onClick={() => onNavigateIntent({ tab: 'checklist', pointId })}
+                          className="group inline-flex items-center gap-1.5 rounded-xl border border-amber-200/70 bg-[#fff8dc] px-3 py-1 text-[11px] font-medium text-amber-900/90 shadow-2xs transition-colors hover:bg-amber-50 cursor-pointer"
                           title="Inspect this checklist point"
                         >
-                          <ClipboardList className="h-3 w-3 text-slate-400 group-hover:text-indigo-500" />
+                          <ClipboardList className="h-3 w-3 text-amber-700/75" />
                           {pointCheck?.verdict && (
                             <span
                               className={`h-1.5 w-1.5 rounded-full ${VERDICT_DOT_CLASS[pointCheck.verdict]}`}
                             />
                           )}
                           <span className="font-semibold">{getPointTitle(pointId)}</span>
-                          <ChevronRight className="h-3 w-3 text-slate-400 transition-transform group-hover:translate-x-0.5 group-hover:text-indigo-600" />
+                          <ChevronRight className="h-3 w-3 text-amber-700/70 transition-transform group-hover:translate-x-0.5" />
                         </button>
-                        <div className="h-px flex-1 bg-slate-200/70" />
                       </div>
                     )}
 
@@ -588,6 +496,22 @@ export function ProjectConversationTab({
                   </div>
                 )
               })}
+
+              {/* Agent typing / analyzing bubble (matching chatui) */}
+              {isAgentWorking && (
+                <div className="flex items-end justify-end">
+                  <div className="rounded-2xl rounded-tr-xs bg-[#d9fdd3] px-3.5 py-2.5 shadow-xs flex items-center gap-2.5">
+                    <div className="flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-[#008069] animate-bounce [animation-delay:-0.2s]" />
+                      <span className="w-2 h-2 rounded-full bg-[#008069] animate-bounce [animation-delay:-0.1s]" />
+                      <span className="w-2 h-2 rounded-full bg-[#008069] animate-bounce" />
+                    </div>
+                    <span className="text-xs font-medium text-slate-700">
+                      {audit.session.agent.status_detail || 'Analyzing input…'}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -597,7 +521,7 @@ export function ProjectConversationTab({
           <button
             type="button"
             onClick={scrollToLatest}
-            className="rsc-fade-in absolute right-6 bottom-4 inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg transition-colors hover:bg-slate-800"
+            className="rsc-fade-in absolute right-6 bottom-4 inline-flex items-center gap-1.5 rounded-full bg-[#00a884] px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg transition-colors hover:bg-[#008f70] cursor-pointer"
           >
             <ArrowDown className="h-3.5 w-3.5" />
             <span>New messages</span>
@@ -605,19 +529,10 @@ export function ProjectConversationTab({
         )}
       </div>
 
-      {/* 4. Direct Installer Intervention Composer */}
+      {/* 4. WhatsApp-style Installer Composer */}
       <InstallerComposer
-        agentState={audit.session.agent.state}
-        auditStatus={audit.status}
         homeownerName={audit.homeowner_name}
-        currentPointTitle={
-          audit.session.agent.current_point_title ||
-          (audit.session.agent.current_point_id
-            ? getPointTitle(audit.session.agent.current_point_id)
-            : null)
-        }
         onSendMessage={onSendMessage}
-        onToggleAgentPause={onToggleAgentPause}
       />
     </div>
   )

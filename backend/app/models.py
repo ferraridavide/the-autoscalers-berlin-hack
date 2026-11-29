@@ -191,7 +191,7 @@ class PointCheck(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Flags, mismatch scoring, decisions & full Check state (A -> D)
+# Flags, decisions & full Check state (A -> D)
 # ---------------------------------------------------------------------------
 
 FlagLevel = Literal["low", "medium", "high"]
@@ -217,18 +217,6 @@ class Flag(BaseModel):
     guidance_url: str | None = None
 
 
-class MismatchReason(BaseModel):
-    text: str
-    weight: float
-    item_ids: list[str] = Field(default_factory=list)
-
-
-class Mismatch(BaseModel):
-    score: float = 0.0
-    reasons: list[MismatchReason] = Field(default_factory=list)
-    suggestion: DecisionSuggestion = "approve"
-
-
 class Decision(BaseModel):
     by: str
     at: datetime = Field(default_factory=utc_now)
@@ -251,7 +239,6 @@ class Check(BaseModel):
     points: dict[str, PointCheck] = Field(default_factory=dict)
     turns: list[Turn] = Field(default_factory=list)
     flags: list[Flag] = Field(default_factory=list)
-    mismatch: Mismatch = Field(default_factory=Mismatch)
     decision: Decision | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -411,7 +398,6 @@ class ThreadSummary(BaseModel):
     title: str
     installer_company: str = "Reonic Partner Installer"
     status: ThreadStatus = "active"
-    deadline_at: datetime
     unread_count: int = 0
     completed_points: int = 0
     total_points: int = 0
@@ -525,7 +511,6 @@ class WsThreadUpdatedPayload(BaseModel):
     status: ThreadStatus
     completed_points: int
     total_points: int
-    deadline_at: datetime
 
 
 class WsErrorPayload(BaseModel):
@@ -544,6 +529,8 @@ AuditStatus = Literal[
     "more_requested",
     "approved",
     "call",
+    "call_confirmed",
+    "call_rejected",
     "visit",
 ]
 
@@ -601,8 +588,6 @@ class AuditSessionState(BaseModel):
     thread_id: str
     version: int = 1
     status: AuditStatus = "pending_contact"
-    deadline_at: datetime
-    is_overdue: bool = False
     connection: AuditConnectionState
     agent: AuditAgentState = Field(default_factory=AuditAgentState)
     checklist_summary: ChecklistSummary = Field(default_factory=ChecklistSummary)
@@ -615,11 +600,6 @@ class AuditSessionBadge(BaseModel):
     current_point_id: str | None = None
     current_point_title: str | None = None
     last_activity_at: datetime | None = None
-
-
-class MismatchSummary(BaseModel):
-    score: float = 0.0
-    suggestion: DecisionSuggestion = "approve"
 
 
 # -- Property / Geospatial / Satellite Roof Intelligence --------------------
@@ -729,13 +709,9 @@ class AuditSummary(BaseModel):
     homeowner_name: str | None = None
     homeowner_phone: str
     status: AuditStatus = "pending_contact"
-    deadline_at: datetime
-    is_overdue: bool = False
-    time_remaining_seconds: int = 0
     session_state: AuditSessionBadge = Field(default_factory=AuditSessionBadge)
     checklist_summary: ChecklistSummary = Field(default_factory=ChecklistSummary)
     flags_summary: FlagsSummary = Field(default_factory=FlagsSummary)
-    mismatch: MismatchSummary = Field(default_factory=MismatchSummary)
     property_metadata: PropertyMetadata | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -757,15 +733,12 @@ class AuditDetail(BaseModel):
     homeowner_phone: str
     mode: CheckMode = "homeowner"
     status: AuditStatus = "pending_contact"
-    deadline_at: datetime
-    is_overdue: bool = False
     installer_note: str | None = None
     requested_point_ids: list[str] = Field(default_factory=list)
     property_metadata: PropertyMetadata | None = None
     session: AuditSessionState
     checklist: AuditChecklist = Field(default_factory=AuditChecklist)
     flags: list[Flag] = Field(default_factory=list)
-    mismatch: Mismatch = Field(default_factory=Mismatch)
     decision: Decision | None = None
     messages: list[ChatMessage] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
@@ -792,7 +765,6 @@ class CreateAuditRequest(BaseModel):
     homeowner_phone: str
     homeowner_name: str | None = None
     address: str
-    deadline_at: datetime
     checklist_template_id: str = "reonic_pv_hp_v1"
     mode: CheckMode = "homeowner"
     installer_name: str | None = None
@@ -804,7 +776,6 @@ class CreateAuditRequest(BaseModel):
 
 
 class UpdateAuditRequest(BaseModel):
-    deadline_at: datetime | None = None
     agent_paused: bool | None = None
     installer_note: str | None = None
 

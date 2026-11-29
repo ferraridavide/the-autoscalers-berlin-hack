@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Camera,
@@ -63,19 +63,36 @@ export function ProjectChecklistTab({
   onClearFocus,
 }: ProjectChecklistTabProps) {
   const [openPoints, setOpenPoints] = useState<Record<string, boolean>>({})
+  const [highlightedPointId, setHighlightedPointId] = useState<string | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
 
   // Default all accordions to closed when switching projects
   useEffect(() => {
     setOpenPoints({})
+    setHighlightedPointId(null)
   }, [audit.audit_id])
 
-  // Open focused point when navigating from another tab
+  // Open, highlight, and scroll to focused point when navigating from another tab
   useEffect(() => {
     if (!focusedPointId) return
     setOpenPoints((prev) => ({ ...prev, [focusedPointId]: true }))
-    if (onClearFocus) {
-      const timer = window.setTimeout(() => onClearFocus(), 3000)
-      return () => window.clearTimeout(timer)
+    setHighlightedPointId(focusedPointId)
+
+    const raf = window.requestAnimationFrame(() => {
+      const target = listRef.current?.querySelector<HTMLElement>(
+        `[data-point-id="${CSS.escape(focusedPointId)}"]`
+      )
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+
+    const timer = window.setTimeout(() => {
+      setHighlightedPointId((curr) => (curr === focusedPointId ? null : curr))
+      onClearFocus?.()
+    }, 3000)
+
+    return () => {
+      window.cancelAnimationFrame(raf)
+      window.clearTimeout(timer)
     }
   }, [focusedPointId, onClearFocus])
 
@@ -130,10 +147,14 @@ export function ProjectChecklistTab({
           No checklist items recorded yet.
         </div>
       ) : (
-        <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white">
+        <div
+          ref={listRef}
+          className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white"
+        >
           {orderedPoints.map((point) => {
             const items = Object.values(point.items).filter((it) => it.status !== 'hidden')
             const isPointOpen = Boolean(openPoints[point.point_id])
+            const isHighlighted = highlightedPointId === point.point_id
             const hasRequiresVisit = items.some((it) => it.status === 'installer_todo')
 
             const matchedChecks = new Map<string, PhotoCheck>(
@@ -163,7 +184,13 @@ export function ProjectChecklistTab({
             const claimedByOtherItem = new Set<string>()
 
             return (
-              <div key={point.point_id} className="bg-white">
+              <div
+                key={point.point_id}
+                data-point-id={point.point_id}
+                className={`bg-white transition-colors ${
+                  isHighlighted ? 'ring-2 ring-inset ring-emerald-500/60' : ''
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() =>

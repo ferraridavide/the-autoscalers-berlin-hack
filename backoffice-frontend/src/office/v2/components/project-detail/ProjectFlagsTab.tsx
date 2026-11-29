@@ -5,7 +5,6 @@ import {
   Camera,
   Car,
   CheckCircle2,
-  ChevronRight,
   Code2,
   ExternalLink,
   FileText,
@@ -22,7 +21,6 @@ import type { ProjectNavigationIntent } from '../../types'
 import {
   formatDateShort,
   formatRelativeTime,
-  getRiskTier,
   isAuditClosed,
 } from '../../utils/formatters'
 
@@ -125,8 +123,6 @@ export function ProjectFlagsTab({
     }
     return groups.filter((g) => g.items.length > 0)
   }, [filteredFlags])
-
-  const riskTier = getRiskTier(audit.mismatch.score)
 
   return (
     <div className="space-y-5">
@@ -356,20 +352,15 @@ export function ProjectFlagsTab({
 
       {/* Bottom Audit Trail & Raw Context JSON */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {/* Decision History & Mismatch Audit */}
+        {/* Decision History */}
         <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-2xs">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ShieldAlert className="h-4 w-4 text-slate-400" />
               <h3 className="text-sm font-semibold text-slate-900">
-                Decision History &amp; Mismatch Audit
+                Decision History
               </h3>
             </div>
-            <span
-              className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums ${riskTier.badgeClass}`}
-            >
-              Score {audit.mismatch.score.toFixed(1)}
-            </span>
           </div>
 
           {audit.decision ? (
@@ -417,38 +408,8 @@ export function ProjectFlagsTab({
             </div>
           ) : (
             <div className="mt-3.5 rounded-lg border border-dashed border-slate-200 bg-slate-50/60 px-3.5 py-4 text-xs text-slate-500">
-              No final decision recorded yet. Current AI recommendation:{' '}
-              <strong className="text-slate-800">
-                {audit.mismatch.suggestion === 'visit'
-                  ? 'Site Visit'
-                  : audit.mismatch.suggestion === 'call'
-                    ? 'Schedule Call'
-                    : audit.checklist.total_points > 0 &&
-                        audit.checklist.completed_points >= audit.checklist.total_points
-                      ? 'Approve'
-                      : 'Collect remaining checklist items'}
-              </strong>
-              .
+              No final decision recorded yet.
             </div>
-          )}
-
-          {audit.mismatch.reasons.length > 0 && (
-            <details className="group mt-3.5 rounded-lg border border-slate-200/80 bg-slate-50/50 px-3.5 py-2.5">
-              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-slate-900">
-                <ChevronRight className="h-3.5 w-3.5 text-slate-400 transition-transform group-open:rotate-90" />
-                Mismatch reasons ({audit.mismatch.reasons.length})
-              </summary>
-              <ul className="mt-2 space-y-1.5 border-t border-slate-200/70 pt-2 text-xs text-slate-600">
-                {audit.mismatch.reasons.map((r, idx) => (
-                  <li key={idx} className="flex items-start justify-between gap-2">
-                    <span>• {r.text}</span>
-                    <span className="shrink-0 font-mono text-[11px] font-semibold text-rose-700 tabular-nums">
-                      +{r.weight.toFixed(1)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </details>
           )}
         </section>
 

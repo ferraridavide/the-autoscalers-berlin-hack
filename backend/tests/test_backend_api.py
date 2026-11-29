@@ -22,8 +22,6 @@ from app.models import (
     Flag,
     GeoLocation,
     MessageSender,
-    Mismatch,
-    MismatchReason,
     PointCheck,
     PropertyMetadata,
     RetakeRequest,
@@ -218,17 +216,6 @@ class RecordingAgent:
                     needs_site_visit=True,
                 )
             ],
-            mismatch=Mismatch(
-                score=6.5,
-                reasons=[
-                    MismatchReason(
-                        text="Old meter cabinet requires electrician review",
-                        weight=6.5,
-                        item_ids=["pv_meter_cabinet_photo"],
-                    )
-                ],
-                suggestion="visit",
-            ),
         )
 
 
@@ -342,7 +329,6 @@ def test_full_dual_frontend_ws_and_agent_loop_with_sqlite_persistence(tmp_path: 
                     "homeowner_phone": "+49 151 9823 4410",
                     "homeowner_name": "Fam. Becker",
                     "address": "Birkenweg 14, 14195 Berlin",
-                    "deadline_at": deadline,
                     "installer_name": "Sonne & Wärme Berlin",
                 },
             )
@@ -436,7 +422,7 @@ def test_full_dual_frontend_ws_and_agent_loop_with_sqlite_persistence(tmp_path: 
             ]
             assert plat_events_1[-1]["payload"]["state"]["agent"]["state"] == "waiting_retake"
 
-            # 6. Homeowner sends clear photo -> agent accepts, submits & auto-finalizes flags + mismatch
+            # 6. Homeowner sends clear photo -> agent accepts, submits & auto-finalizes flags
             clear_upload = client.post(
                 "/api/v1/media/upload",
                 files={"file": ("clear.png", _make_png_bytes(640, 480, (200, 200, 200)), "image/png")},
@@ -471,7 +457,7 @@ def test_full_dual_frontend_ws_and_agent_loop_with_sqlite_persistence(tmp_path: 
                 "audit.state_changed",
             ]
             assert agent.finalize_calls == 1
-            assert plat_events_2[4]["payload"]["mismatch"]["suggestion"] == "visit"
+            assert len(plat_events_2[4]["payload"]["flags"]) == 1
 
             # Verify /media listing for installation
             audit_media = client.get(f"/api/v1/audits/{audit_id}/media").json()
@@ -496,7 +482,6 @@ def test_full_dual_frontend_ws_and_agent_loop_with_sqlite_persistence(tmp_path: 
         detail = client2.get(f"/api/v1/audits/{audit_id}").json()
         assert detail["status"] == "submitted"
         assert detail["session"]["agent"]["state"] == "ready_for_review"
-        assert detail["mismatch"]["score"] == 6.5
         assert len(detail["flags"]) == 1
         assert len(detail["messages"]) == 5
         assert detail["checklist"]["points"]["pv_meter_cabinet"]["verdict"] == "complete"
@@ -524,7 +509,6 @@ def test_installer_platform_actions_pause_patch_request_more_and_decision(tmp_pa
                 "homeowner_phone": "+491701112233",
                 "homeowner_name": "Herr Hoffmann",
                 "address": "Lindenstraße 8, Berlin",
-                "deadline_at": past_deadline,
             },
         ).json()
         a2 = client.post(
@@ -533,16 +517,13 @@ def test_installer_platform_actions_pause_patch_request_more_and_decision(tmp_pa
                 "homeowner_phone": "+491709998877",
                 "homeowner_name": "Fam. Fischer",
                 "address": "Kastanienallee 42, Berlin",
-                "deadline_at": future_deadline,
             },
         ).json()
 
-        # List filtering, overdue detection, and search
-        open_list = client.get("/api/v1/audits?status=open&sort=deadline_asc").json()
+        # List filtering and search
+        open_list = client.get("/api/v1/audits?status=open&sort=updated_desc").json()
         assert open_list["total"] == 2
-        assert open_list["items"][0]["audit_id"] == a1["audit_id"]
-        assert open_list["items"][0]["is_overdue"] is True
-        assert open_list["items"][1]["is_overdue"] is False
+        assert {item["audit_id"] for item in open_list["items"]} == {a1["audit_id"], a2["audit_id"]}
 
         search_list = client.get("/api/v1/audits?status=all&search=Kastanienallee").json()
         assert search_list["total"] == 1
@@ -829,7 +810,6 @@ def test_property_roof_math_and_agent_enrichment_flow(tmp_path: Path) -> None:
                 "homeowner_phone": "+4915188899900",
                 "homeowner_name": "Fam. Fischer",
                 "address": "Kastanienallee 42, 10435 Berlin",
-                "deadline_at": deadline,
             },
         )
         assert created.status_code == 201, created.text
@@ -884,4 +864,105 @@ def test_property_roof_math_and_agent_enrichment_flow(tmp_path: Path) -> None:
         assert persisted["status"] == "ready"
         assert persisted["roof"]["roof_pitch_deg"] == 30.0
         assert persisted["imagery"]["media_id"].startswith("med_")
+
+
+def test_schedule_call_decision_automatically_messages_homeowner(tmp_path: Path) -> None:
+    settings = _build_settings(tmp_path)
+    app = create_app(settings=settings, agent=RecordingAgent())
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+4915177766655", "display_name": "Anna Weber"},
+        ).json()
+        audit = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915177766655",
+                "homeowner_name": "Anna Weber",
+                "address": "Torstraße 10, 10119 Berlin",
+            },
+        ).json()
+
+        with client.websocket_connect(reg["ws_url"]) as ws_ho:
+            assert ws_ho.receive_json()["type"] == "session.connected"
+
+            res = client.post(
+                f"/api/v1/audits/{audit['audit_id']}/decision",
+                json={"by": "Davide", "choice": "call"},
+            )
+            assert res.status_code == 200, res.text
+            decided = res.json()
+            assert decided["status"] == "call"
+            assert decided["decision"]["choice"] == "call"
+
+            last_msg = decided["messages"][-1]
+            assert last_msg["sender"]["role"] == "installer"
+            assert last_msg["sender"]["name"] == "Reonic Engineer"
+            assert "Anna Weber" in last_msg["text"]
+            assert "tomorrow between 9:00 AM and 12:00 PM" in last_msg["text"]
+            assert [qr["label"] for qr in last_msg["quick_replies"]] == [
+                "Accept scheduled call",
+                "Reject scheduled call",
+            ]
+
+            msg_evt = ws_ho.receive_json()
+            assert msg_evt["type"] == "message.received"
+            assert msg_evt["payload"]["message"]["message_id"] == last_msg["message_id"]
+            assert len(msg_evt["payload"]["message"]["quick_replies"]) == 2
+
+            thread_evt = ws_ho.receive_json()
+            assert thread_evt["type"] == "thread.updated"
+            assert thread_evt["payload"]["status"] == "completed"
+
+            # Homeowner clicks "Accept scheduled call" -> status updates to call_confirmed
+            ws_ho.send_json(
+                {
+                    "id": "evt_accept_call",
+                    "type": "message.send",
+                    "ts": "2026-11-29T01:30:00Z",
+                    "payload": {
+                        "client_msg_id": "cli_accept_1",
+                        "thread_id": audit["thread_id"],
+                        "text": "Accept scheduled call",
+                        "attachments": [],
+                    },
+                }
+            )
+            assert ws_ho.receive_json()["type"] == "message.ack"
+            assert ws_ho.receive_json()["type"] == "message.status"
+            confirm_evt = ws_ho.receive_json()
+            assert confirm_evt["type"] == "message.received"
+            assert "confirming" in confirm_evt["payload"]["message"]["text"].lower()
+            assert ws_ho.receive_json()["type"] == "thread.updated"
+
+            after_accept = client.get(f"/api/v1/audits/{audit['audit_id']}").json()
+            assert after_accept["status"] == "call_confirmed"
+
+            # Homeowner clicks "Reject scheduled call" -> status updates to call_rejected
+            ws_ho.send_json(
+                {
+                    "id": "evt_reject_call",
+                    "type": "message.send",
+                    "ts": "2026-11-29T01:31:00Z",
+                    "payload": {
+                        "client_msg_id": "cli_reject_1",
+                        "thread_id": audit["thread_id"],
+                        "text": "Reject scheduled call",
+                        "attachments": [],
+                    },
+                }
+            )
+            assert ws_ho.receive_json()["type"] == "message.ack"
+            assert ws_ho.receive_json()["type"] == "message.status"
+            reject_evt = ws_ho.receive_json()
+            assert reject_evt["type"] == "message.received"
+            assert "does not work" in reject_evt["payload"]["message"]["text"].lower()
+            reject_thread_evt = ws_ho.receive_json()
+            assert reject_thread_evt["type"] == "thread.updated"
+            assert reject_thread_evt["payload"]["status"] == "more_requested"
+
+            after_reject = client.get(f"/api/v1/audits/{audit['audit_id']}").json()
+            assert after_reject["status"] == "call_rejected"
+
 

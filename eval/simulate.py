@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -40,18 +40,15 @@ RESULTS_PATH = EVAL_DIR / "results" / "latest.json"
 
 
 def _make_audit(sheet: TruthSheet) -> AuditDetail:
-    deadline = datetime.now(timezone.utc) + timedelta(hours=24)
     return AuditDetail(
         audit_id=f"aud_sim_{sheet.case_id}",
         thread_id=f"thr_sim_{sheet.case_id}",
         address=f"{sheet.label} Demo House, Berlin",
         homeowner_name=sheet.label,
         homeowner_phone="+4915100000000",
-        deadline_at=deadline,
         session=AuditSessionState(
             audit_id=f"aud_sim_{sheet.case_id}",
             thread_id=f"thr_sim_{sheet.case_id}",
-            deadline_at=deadline,
             connection=AuditConnectionState(homeowner_phone="+4915100000000", homeowner_online=True),
         ),
     )
@@ -76,8 +73,6 @@ def _apply_agent_result(audit: AuditDetail, res: Any) -> None:
         audit.session.agent.attempts_on_current_point = res.attempts_on_current_point
     if res.flags is not None:
         audit.flags = res.flags
-    if res.mismatch is not None:
-        audit.mismatch = res.mismatch
 
 
 def _score_facts(sheet: TruthSheet, audit: AuditDetail) -> float:
@@ -158,7 +153,25 @@ async def simulate_one(
         turns += len(res.outbound_messages)
 
     val_acc = _score_facts(sheet, audit)
-    suggested = audit.mismatch.suggestion
+    has_visit_flag = any(f.needs_site_visit for f in audit.flags)
+    has_conflicts_or_skips = any(
+        (
+            pc.conflicts
+            or (
+                pc.verdict == "skipped"
+                and pc.attempts > 0
+                and not (pc.items and all(it.status == "not_applicable" for it in pc.items.values()))
+            )
+        )
+        for pc in audit.checklist.points.values()
+    )
+    high_or_med_flags = sum(1 for f in audit.flags if f.level in ("high", "medium"))
+    if has_visit_flag or (high_or_med_flags >= 2 and has_conflicts_or_skips):
+        suggested = "visit"
+    elif has_conflicts_or_skips or any(f.level == "high" for f in audit.flags):
+        suggested = "call"
+    else:
+        suggested = "approve"
     passed = suggested == sheet.expected_decision
 
     return {
@@ -169,7 +182,6 @@ async def simulate_one(
         "expected_decision": sheet.expected_decision,
         "suggested_decision": suggested,
         "turns": turns,
-        "mismatch_score": audit.mismatch.score,
         "flags": [f.flag_id for f in audit.flags],
         "passed": passed,
     }

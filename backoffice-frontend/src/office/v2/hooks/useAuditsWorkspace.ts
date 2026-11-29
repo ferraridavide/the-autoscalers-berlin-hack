@@ -31,7 +31,7 @@ import {
   filterAndSortAudits,
 } from '../utils/analytics'
 
-const DEFAULT_OPERATOR_NAME = 'Planner'
+const DEFAULT_OPERATOR_NAME = 'Reonic Engineer'
 const FALLBACK_POLL_INTERVAL_MS = 15_000
 const MAX_VISIBLE_TOASTS = 5
 
@@ -979,7 +979,10 @@ export function useAuditsWorkspace(
           pushToast({
             tone: choice === 'approve' ? 'success' : 'info',
             title: labels[choice],
-            detail: updated.address,
+            detail:
+              choice === 'call'
+                ? `${updated.address} · Homeowner notified of tomorrow's 9:00 AM–12:00 PM call.`
+                : updated.address,
           })
           void refreshAudits({ silent: true })
           return updated

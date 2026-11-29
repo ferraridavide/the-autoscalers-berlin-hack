@@ -6,10 +6,8 @@ import {
   Camera,
   Check,
   CheckCircle2,
-  Clock,
   Flag,
   Loader2,
-  ShieldAlert,
   Sparkles,
 } from 'lucide-react'
 import type {
@@ -76,16 +74,12 @@ function AlertCategoryIcon({
   className?: string
 }) {
   switch (category) {
-    case 'overdue':
-      return <Clock className={className} />
     case 'site_visit_flag':
       return <Flag className={className} />
     case 'ready_to_approve':
       return <CheckCircle2 className={className} />
     case 'retake_stall':
       return <Camera className={className} />
-    case 'high_mismatch':
-      return <ShieldAlert className={className} />
     default:
       return <AlertTriangle className={className} />
   }
@@ -184,7 +178,7 @@ export function PriorityAlertsPanel({
               </span>
             </div>
             <p className="text-xs text-slate-500">
-              Ranked by SLA urgency, site-visit risk, and review readiness
+              Ranked by site-visit flags, photo retakes, and pending reviews
             </p>
           </div>
         </div>

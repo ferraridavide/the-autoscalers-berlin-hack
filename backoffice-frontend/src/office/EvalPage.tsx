@@ -60,7 +60,6 @@ export function EvalPage() {
                   <th className="py-2 pr-4">Home</th>
                   <th className="py-2 pr-4">Persona</th>
                   <th className="py-2 pr-4">Value Acc</th>
-                  <th className="py-2 pr-4">Mismatch</th>
                   <th className="py-2 pr-4">Expected</th>
                   <th className="py-2 pr-4">Suggested</th>
                   <th className="py-2 pr-4">Turns</th>
@@ -73,7 +72,6 @@ export function EvalPage() {
                     <td className="py-2.5 pr-4 font-medium text-slate-900">{run.home}</td>
                     <td className="py-2.5 pr-4 capitalize">{run.persona}</td>
                     <td className="py-2.5 pr-4">{pct(run.value_accuracy)}</td>
-                    <td className="py-2.5 pr-4 font-mono">{run.mismatch_score.toFixed(1)}</td>
                     <td className="py-2.5 pr-4 uppercase text-xs font-semibold">
                       {run.expected_decision}
                     </td>

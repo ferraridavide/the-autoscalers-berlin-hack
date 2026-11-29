@@ -397,8 +397,11 @@ export function aggregateAuditPhotos(audit: AuditDetail): GalleryPhoto[] {
   }> = []
 
   for (const msg of audit.messages) {
+    // Only include photos submitted by the homeowner; skip reference examples / retake guides we sent.
+    if (msg.sender.role !== 'homeowner') continue
     for (const att of msg.attachments) {
       if (att.kind !== 'image') continue
+      if (att.role === 'reference_example' || att.role === 'annotated_retake') continue
       const entry = {
         messageId: msg.message_id,
         pointId: msg.point_id ?? null,
@@ -564,18 +567,18 @@ export function aggregateAuditPhotos(audit: AuditDetail): GalleryPhoto[] {
     }
   }
 
-  // 2. Collect remaining image attachments from audit.messages (e.g. annotated_retake, reference_example, or newly uploaded photos)
+  // 2. Collect remaining homeowner-uploaded image attachments from audit.messages
   for (const entry of imageAttachments) {
     const { attachment: att } = entry
     if (claimedAttachmentIds.has(att.media_id)) continue
+    if (entry.senderRole !== 'homeowner') continue
+    if (att.role === 'reference_example' || att.role === 'annotated_retake') continue
     claimedAttachmentIds.add(att.media_id)
 
     const file = att.caption || att.media_id
     const stem = getFileStem(file)
     const point = entry.pointId ? audit.checklist.points[entry.pointId] : undefined
-    const role: AttachmentRole =
-      att.role ??
-      (entry.senderRole === 'homeowner' ? 'homeowner_photo' : 'reference_example')
+    const role: AttachmentRole = att.role ?? 'homeowner_photo'
 
     const retakeReasons: string[] = []
     if (point) {
@@ -586,9 +589,9 @@ export function aggregateAuditPhotos(audit: AuditDetail): GalleryPhoto[] {
       }
     }
 
-    const isAnnotatedRetake = role === 'annotated_retake'
-    const isReference = role === 'reference_example'
-    const needsRetakeOrIssues = retakeReasons.length > 0 || isAnnotatedRetake
+    const isAnnotatedRetake = false
+    const isReference = false
+    const needsRetakeOrIssues = retakeReasons.length > 0
 
     photos.push({
       id: `att_${att.media_id}_${photos.length}`,

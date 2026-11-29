@@ -1,4 +1,4 @@
-"""Checklist schema, points, derive rules, cross-checks, flags, and mismatch scoring."""
+"""Checklist schema, points, derive rules, cross-checks, and flags."""
 
 from app.checklist.crosscheck import run_cross_checks
 from app.checklist.derive import (
@@ -7,7 +7,6 @@ from app.checklist.derive import (
     derive_photo_quality_checkbox,
 )
 from app.checklist.flags import evaluate_flags, load_flag_rules
-from app.checklist.mismatch import compute_mismatch, load_decision_config
 from app.checklist.points import (
     PointMeta,
     get_installer_points,
@@ -30,7 +29,6 @@ __all__ = [
     "PointMeta",
     "apply_point_derive_rules",
     "build_mirror_map",
-    "compute_mismatch",
     "default_checklist_items",
     "derive_meter_cabinet_replacement",
     "derive_photo_quality_checkbox",
@@ -41,7 +39,6 @@ __all__ = [
     "get_points_by_id",
     "get_points_meta_by_id",
     "load_checklist_items",
-    "load_decision_config",
     "load_flag_rules",
     "load_points",
     "load_points_meta",

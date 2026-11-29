@@ -319,7 +319,6 @@ export class MockMessagingClient implements MessagingClient {
   simulateIncomingAudit(overrides?: Partial<ThreadSummary>): void {
     const phone = this.currentPhone ?? '+4915199990000'
     const now = new Date().toISOString()
-    const deadlineAt = new Date(Date.now() + 36 * 3600_000).toISOString()
     const idSuffix = Math.random().toString(36).slice(2, 8)
     const auditId = overrides?.audit_id ?? `aud_demo_${idSuffix}`
     const threadId = overrides?.thread_id ?? `thr_demo_${idSuffix}`
@@ -364,8 +363,6 @@ export class MockMessagingClient implements MessagingClient {
       homeowner_phone: phone,
       mode: 'homeowner',
       status: 'in_progress',
-      deadline_at: overrides?.deadline_at ?? deadlineAt,
-      is_overdue: false,
       installer_note: null,
       requested_point_ids: [],
       session: {
@@ -373,8 +370,6 @@ export class MockMessagingClient implements MessagingClient {
         thread_id: threadId,
         version: 1,
         status: 'in_progress',
-        deadline_at: overrides?.deadline_at ?? deadlineAt,
-        is_overdue: false,
         connection: {
           homeowner_phone: phone,
           homeowner_online: true,
@@ -411,7 +406,6 @@ export class MockMessagingClient implements MessagingClient {
         points: {},
       },
       flags: [],
-      mismatch: { score: 0, reasons: [], suggestion: 'approve' },
       decision: null,
       messages: [openingMsg],
       created_at: now,
@@ -615,7 +609,6 @@ export class MockMessagingClient implements MessagingClient {
             status: toThreadSummary(latest).status,
             completed_points: latest.checklist.completed_points,
             total_points: latest.checklist.total_points,
-            deadline_at: latest.deadline_at,
           },
         })
         mockStore.emitPlatformEvent({

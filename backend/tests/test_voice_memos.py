@@ -160,7 +160,7 @@ class VoiceCapturingAgent:
         )
 
     async def finalize(self, audit: AuditDetail) -> FinalizeResult:
-        return FinalizeResult(flags=audit.flags, mismatch=audit.mismatch)
+        return FinalizeResult(flags=audit.flags)
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -207,7 +207,6 @@ def test_whatsapp_ws_voice_memo_flow_file_storage_and_sqlite_persistence(tmp_pat
                     "homeowner_phone": "+4915177788899",
                     "homeowner_name": "Frau Weber",
                     "address": "Schönhauser Allee 99, Berlin",
-                    "deadline_at": deadline,
                 },
             ).json()
             audit_id = audit["audit_id"]
@@ -357,7 +356,6 @@ def test_rest_voice_memo_endpoint_idempotency_and_error_retry(tmp_path: Path) ->
                 "homeowner_phone": "+491705556677",
                 "homeowner_name": "Herr Klein",
                 "address": "Torstraße 10, Berlin",
-                "deadline_at": deadline,
             },
         ).json()
         thread_id = audit["thread_id"]
@@ -455,7 +453,6 @@ def test_paused_agent_still_transcribes_homeowner_voice_memo(tmp_path: Path) -> 
             json={
                 "homeowner_phone": "+491513334455",
                 "address": "Bergmannstraße 5, Berlin",
-                "deadline_at": deadline,
             },
         ).json()
         client.patch(f"/api/v1/audits/{audit['audit_id']}", json={"agent_paused": True})

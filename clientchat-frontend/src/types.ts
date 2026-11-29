@@ -126,18 +126,6 @@ export interface Flag {
   guidance_url?: string | null
 }
 
-export interface MismatchReason {
-  text: string
-  weight: number
-  item_ids: string[]
-}
-
-export interface Mismatch {
-  score: number
-  reasons: MismatchReason[]
-  suggestion: DecisionSuggestion
-}
-
 export interface Decision {
   by: string
   at: string
@@ -160,7 +148,6 @@ export interface Check {
   points: Record<string, PointCheck>
   turns: Turn[]
   flags: Flag[]
-  mismatch: Mismatch
   decision?: Decision | null
   created_at: string
   updated_at: string
@@ -182,7 +169,6 @@ export interface SimulatedRun {
   expected_decision: DecisionSuggestion
   suggested_decision: DecisionSuggestion
   turns: number
-  mismatch_score: number
   passed: boolean
 }
 
