@@ -43,6 +43,7 @@ from app.models import (
     utc_now,
 )
 from app.services.property_intel import ImageryFetchResult, PropertyEnrichmentResult
+from app.services.scene3d import Scene3DService
 from app.services.vonage_verify import VerifyExpiredError, VerifyInvalidCodeError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -309,6 +310,21 @@ class StubPropertyService:
         return PropertyEnrichmentResult(metadata=meta, imagery_fetch=imagery_fetch)
 
 
+def _clear_gcp_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force local_demo mode so endpoint tests never hit live GCS or dispatch Cloud Run GPU jobs."""
+    for var in (
+        "GCP_PROJECT_ID",
+        "GCP_REGION",
+        "GCP_3DGS_RAW_BUCKET",
+        "GCP_3DGS_SCENES_BUCKET",
+        "GCP_3DGS_JOB_NAME",
+        "GCP_3DGS_SIGNING_SA",
+        "GCP_3DGS_WEBHOOK_URL",
+        "GCP_3DGS_WEBHOOK_SECRET",
+    ):
+        monkeypatch.setenv(var, "")
+
+
 def _build_app(tmp_path: Path, *, auth_required: bool = True):
     settings = Settings(
         data_dir=tmp_path,
@@ -526,9 +542,16 @@ def test_protected_used_endpoints_reject_unauthenticated_requests(tmp_path: Path
             ("POST", "/api/v1/audits", {"homeowner_phone": "+4915771986174", "address": "Teststr. 1"}),
             ("GET", "/api/v1/audits/aud_missing", None),
             ("GET", "/api/v1/audits/aud_missing/export", None),
+            ("GET", "/api/v1/export-api/keys", None),
+            ("POST", "/api/v1/export-api/keys", {"service_name": "CRM"}),
+            ("POST", "/api/v1/export-api/keys/skey_missing/rotate", None),
+            ("DELETE", "/api/v1/export-api/keys/skey_missing", None),
+            ("GET", "/api/v1/public/audits/aud_missing/export", None),
             ("GET", "/api/v1/audits/aud_missing/state", None),
             ("PATCH", "/api/v1/audits/aud_missing", {"installer_note": "hi"}),
             ("PATCH", "/api/v1/audits/aud_missing/items/item_1", {"display_value": "x"}),
+            ("POST", "/api/v1/audits/aud_missing/flags/flag_1/dismiss", None),
+            ("POST", "/api/v1/audits/aud_missing/items/item_1/photo", {"media_id": "med_1"}),
             ("POST", "/api/v1/audits/aud_missing/request-more", {"by": "op", "point_ids": ["p1"]}),
             ("POST", "/api/v1/audits/aud_missing/messages", {"by": "op", "text": "hi"}),
             ("POST", "/api/v1/audits/aud_missing/nudge", {"by": "op"}),
@@ -548,6 +571,11 @@ def test_protected_used_endpoints_reject_unauthenticated_requests(tmp_path: Path
             ("GET", "/api/v1/scenes3d/jobs/job_1/progress", None),
             ("GET", "/api/v1/scenes3d/jobs/job_1/events", None),
             ("GET", "/api/v1/scenes3d/jobs/job_1/asset/scene.spz", None),
+            ("GET", "/api/v1/telemetry/overview", None),
+            ("GET", "/api/v1/telemetry/fleet", None),
+            ("POST", "/api/v1/telemetry/backfill", None),
+            ("POST", "/api/v1/telemetry/flush", None),
+            ("GET", "/api/v1/eval/latest", None),
         ]
 
         for method, path, payload in protected_calls:
@@ -740,14 +768,24 @@ def test_clientchat_messaging_media_and_homeowner_audit_endpoints(tmp_path: Path
             assert "message.received" in seen_types
             assert "thread.updated" in seen_types
 
-            # Confirm audit progressed to submitted with new messages
+            # Confirm audit progressed to submitted with new messages and finalize flag
             token, _ = _login_backoffice(client)
+            auth_headers = {"Authorization": f"Bearer {token}"}
             detail = client.get(
                 f"/api/v1/audits/{audit_id}",
-                headers={"Authorization": f"Bearer {token}"},
+                headers=auth_headers,
             ).json()
             assert detail["status"] == "submitted"
             assert len(detail["messages"]) >= 3
+            assert any(f["flag_id"] == "flag_panel_age" for f in detail["flags"])
+
+            # POST /api/v1/audits/{audit_id}/flags/{flag_id}/dismiss (livePlatformClient.ts:dismissFlag)
+            dismiss_res = client.post(
+                f"/api/v1/audits/{audit_id}/flags/flag_panel_age/dismiss",
+                headers=auth_headers,
+            )
+            assert dismiss_res.status_code == 200, dismiss_res.text
+            assert all(f["flag_id"] != "flag_panel_age" for f in dismiss_res.json()["flags"])
 
 
 # ---------------------------------------------------------------------------
@@ -999,7 +1037,69 @@ def test_backoffice_audits_full_lifecycle_and_platform_ws(tmp_path: Path) -> Non
                 },
             )
             assert bulk_res.status_code == 201, bulk_res.text
-            assert bulk_res.json()["mode"] == "bulk_upload"
+            bulk_audit = bulk_res.json()
+            bulk_audit_id = bulk_audit["audit_id"]
+            assert bulk_audit["mode"] == "bulk_upload"
+
+            # POST /api/v1/audits/{audit_id}/items/{item_id}/photo (livePlatformClient.ts:uploadItemPhoto)
+            correction_photo = client.post(
+                "/api/v1/media/upload",
+                headers=auth_headers,
+                data={"role": "homeowner_photo", "uploaded_by": "installer"},
+                files={"file": ("cabinet_fix.png", _make_png_bytes(400, 300), "image/png")},
+            )
+            assert correction_photo.status_code == 200, correction_photo.text
+            item_photo_res = client.post(
+                f"/api/v1/audits/{bulk_audit_id}/items/pv_meter_cabinet_photo/photo",
+                headers=auth_headers,
+                json={"media_id": correction_photo.json()["media_id"], "note": "Clear closeup"},
+            )
+            assert item_photo_res.status_code == 200, item_photo_res.text
+            assert item_photo_res.json()["audit_id"] == bulk_audit_id
+
+            # GET /api/v1/audits/{audit_id}/export (livePlatformClient.ts:exportAudit)
+            export_res = client.get(f"/api/v1/audits/{audit_id}/export", headers=auth_headers)
+            assert export_res.status_code == 200, export_res.text
+            export_body = export_res.json()
+            assert export_body["audit"]["audit_id"] == audit_id
+            assert "checklist_output" in export_body
+
+            # GET/POST/DELETE /api/v1/export-api/keys & public export endpoint
+            keys_0 = client.get("/api/v1/export-api/keys", headers=auth_headers)
+            assert keys_0.status_code == 200, keys_0.text
+            assert keys_0.json()["keys"] == []
+
+            key_created = client.post(
+                "/api/v1/export-api/keys",
+                headers=auth_headers,
+                json={"service_name": "Reonic CRM"},
+            )
+            assert key_created.status_code == 201, key_created.text
+            key_info = key_created.json()
+            assert key_info["api_key"]
+            service_key_id = key_info["key"]["key_id"]
+
+            pub_res = client.get(
+                f"/api/v1/public/audits/{audit_id}/export",
+                headers={"X-API-Key": key_info["api_key"]},
+            )
+            assert pub_res.status_code == 200, pub_res.text
+            assert pub_res.json()["audit"]["audit_id"] == audit_id
+
+            # Same service key works for another audit too
+            pub_bulk_res = client.get(
+                f"/api/v1/public/audits/{bulk_audit_id}/export",
+                headers={"X-API-Key": key_info["api_key"]},
+            )
+            assert pub_bulk_res.status_code == 200, pub_bulk_res.text
+            assert pub_bulk_res.json()["audit"]["audit_id"] == bulk_audit_id
+
+            key_rev = client.delete(
+                f"/api/v1/export-api/keys/{service_key_id}",
+                headers=auth_headers,
+            )
+            assert key_rev.status_code == 200, key_rev.text
+            assert key_rev.json()["ok"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1007,8 +1107,12 @@ def test_backoffice_audits_full_lifecycle_and_platform_ws(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_scenes3d_used_endpoints_and_query_token_auth(tmp_path: Path) -> None:
+def test_scenes3d_used_endpoints_and_query_token_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_gcp_env(monkeypatch)
     app = _build_app(tmp_path, auth_required=True)
+    app.state.scene3d_service = Scene3DService(state_dir=tmp_path, demo_step_delay=0.05)
     with TestClient(app) as client:
         token, _ = _login_backoffice(client)
         auth_headers = {"Authorization": f"Bearer {token}"}
@@ -1018,8 +1122,8 @@ def test_scenes3d_used_endpoints_and_query_token_auth(tmp_path: Path) -> None:
         cfg_res = client.get("/api/v1/scenes3d/config", headers=auth_headers)
         assert cfg_res.status_code == 200, cfg_res.text
         cfg = cfg_res.json()
-        assert cfg["mode"] in {"local_demo", "gcp"}
-        assert isinstance(cfg["gcp_configured"], bool)
+        assert cfg["mode"] == "local_demo"
+        assert cfg["gcp_configured"] is False
         assert cfg["gpu_type"]
 
         # GET /api/v1/audits/{audit_id}/scenes3d (scenes3dClient.ts:listAuditScenes3D)
@@ -1091,16 +1195,19 @@ def test_scenes3d_used_endpoints_and_query_token_auth(tmp_path: Path) -> None:
             assert key in prog, f"Missing {key} in /scenes3d/jobs/{{id}}/progress"
 
         # Wait briefly for local_demo reconstruction to reach terminal state so SSE terminates cleanly
+        snap = prog
         deadline = time.time() + 10.0
         while time.time() < deadline:
             snap = client.get(f"/api/v1/scenes3d/jobs/{job_id}/progress", headers=auth_headers).json()
             if snap["is_terminal"]:
                 break
-            time.sleep(0.15)
+            time.sleep(0.05)
+        assert snap["is_terminal"] is True, f"Local demo job did not finish: {snap}"
+        assert snap["status"] == "ready"
 
         # GET /api/v1/scenes3d/jobs/{job_id}/events?poll_interval=0.20&token=... (scenes3dClient.ts:subscribeScene3DJobProgress)
         sse_res = client.get(
-            f"/api/v1/scenes3d/jobs/{demo_job_id}/events",
+            f"/api/v1/scenes3d/jobs/{job_id}/events",
             params={"poll_interval": "0.20", "token": token},
         )
         assert sse_res.status_code == 200, sse_res.text
@@ -1112,6 +1219,51 @@ def test_scenes3d_used_endpoints_and_query_token_auth(tmp_path: Path) -> None:
         ]
         assert len(data_lines) >= 1
         sse_payload = json.loads(data_lines[0])
-        assert sse_payload["job_id"] == demo_job_id
+        assert sse_payload["job_id"] == job_id
         assert sse_payload["status"] == "ready"
         assert sse_payload["is_terminal"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Telemetry & Eval Endpoints (telemetryClient.ts)
+# ---------------------------------------------------------------------------
+
+
+def test_telemetry_and_eval_used_endpoints(tmp_path: Path) -> None:
+    app = _build_app(tmp_path, auth_required=True)
+    with TestClient(app) as client:
+        token, _ = _login_backoffice(client)
+        auth_headers = {"Authorization": f"Bearer {token}"}
+
+        # GET /api/v1/telemetry/overview
+        ov_res = client.get("/api/v1/telemetry/overview", headers=auth_headers)
+        assert ov_res.status_code == 200, ov_res.text
+        ov = ov_res.json()
+        for key in ("generated_at", "data_source", "connection", "metrics"):
+            assert key in ov, f"Missing {key} in /telemetry/overview"
+
+        # GET /api/v1/telemetry/fleet
+        fleet_res = client.get("/api/v1/telemetry/fleet", headers=auth_headers)
+        assert fleet_res.status_code == 200, fleet_res.text
+        fleet = fleet_res.json()
+        for key in ("generated_at", "source", "sync_status", "totals", "by_status", "by_mode"):
+            assert key in fleet, f"Missing {key} in /telemetry/fleet"
+
+        # POST /api/v1/telemetry/backfill
+        bf_res = client.post("/api/v1/telemetry/backfill", headers=auth_headers)
+        assert bf_res.status_code == 200, bf_res.text
+        bf = bf_res.json()
+        assert "ok" in bf and "status" in bf
+
+        # POST /api/v1/telemetry/flush
+        fl_res = client.post("/api/v1/telemetry/flush", headers=auth_headers)
+        assert fl_res.status_code == 200, fl_res.text
+        fl = fl_res.json()
+        assert fl["ok"] is True
+        assert "connection" in fl
+
+        # GET /api/v1/eval/latest
+        ev_res = client.get("/api/v1/eval/latest", headers=auth_headers)
+        assert ev_res.status_code == 200, ev_res.text
+        ev = ev_res.json()
+        assert "point_cases" in ev and "simulated_homeowners" in ev

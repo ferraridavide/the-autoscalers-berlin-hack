@@ -443,3 +443,221 @@ def test_eval_suite_point_cases_and_simulations() -> None:
     assert report["point_cases"]["flag_recall"] >= 0.95
     assert len(report["simulated_homeowners"]["runs"]) == 6
     assert report["simulated_homeowners"]["decision_accuracy"] >= 0.83
+
+
+def test_extract_option_validation_and_ownership_word_boundaries() -> None:
+    from app.agent.extract import _heuristic_extract, _validate_option_value
+    from app.checklist.points import get_points_by_id
+    from app.checklist.schema import default_checklist_items
+    from app.models import ChecklistItem, ChecklistPart
+
+    radio = ChecklistItem(
+        id="test_radio",
+        path=[0, 0],
+        block_title="PV",
+        segment_title="Test",
+        type="Radio",
+        title="Listed building?",
+        required=True,
+        parts=[
+            ChecklistPart(id="yes", text="Yes"),
+            ChecklistPart(id="not_sure", text="Not sure"),
+            ChecklistPart(id="no", text="No"),
+        ],
+    )
+    checkbox = ChecklistItem(
+        id="test_cb",
+        path=[0, 1],
+        block_title="PV",
+        segment_title="Test",
+        type="Checkbox",
+        title="Options",
+        required=False,
+        parts=[
+            ChecklistPart(id="hot_water_storage_tank", text="Hot water storage tank"),
+            ChecklistPart(id="instantaneous_water_heater", text="Instantaneous water heater"),
+        ],
+    )
+
+    # Empty strings, empty lists, and loose 1-2 char substrings must NOT match options
+    assert _validate_option_value(radio, "") == (None, None)
+    assert _validate_option_value(radio, "   ") == (None, None)
+    assert _validate_option_value(radio, []) == (None, None)
+    assert _validate_option_value(radio, "o") == (None, None)
+    assert _validate_option_value(radio, "no") == ("no", "No")
+    assert _validate_option_value(checkbox, ["", "  "]) == (None, None)
+    assert _validate_option_value(checkbox, ["storage tank"]) == (
+        ["hot_water_storage_tank"],
+        "Hot water storage tank",
+    )
+
+    # "own" inside words like "down", "town", "brown", "known" must NOT match pv_ownership
+    pt = get_points_by_id()["pv_building_scaffolding"]
+    items_by_id = {it.id: it for it in default_checklist_items()}
+    pt_items = [items_by_id[iid] for iid in pt.item_ids if iid in items_by_id]
+
+    false_pos = _heuristic_extract(
+        pt,
+        pt_items,
+        "The brown house down in town is known locally.",
+        [],
+        turn_id="t1",
+    )
+    assert "pv_ownership" not in false_pos.filled_items
+
+    negated = _heuristic_extract(
+        pt,
+        pt_items,
+        "We do not own the building, we are renting.",
+        [],
+        turn_id="t2",
+    )
+    assert negated.filled_items["pv_ownership"].value == "tenant"
+
+    true_pos = _heuristic_extract(
+        pt,
+        pt_items,
+        "Yes, we own the house and live here.",
+        [],
+        turn_id="t3",
+    )
+    assert true_pos.filled_items["pv_ownership"].value == "owner_primary"
+
+
+def test_gemini_client_singleton_timeout_and_fallback_logging(
+    monkeypatch, caplog
+) -> None:
+    import logging
+
+    from app.agent import extract as extract_mod
+    from app.agent import llm as llm_mod
+    from app.checklist.points import get_points_by_id
+    from app.checklist.schema import default_checklist_items
+    from app.config import DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS, Settings
+    from app.vision import inspector as inspector_mod
+
+    # Centralized defaults align across config, llm, and vision inspector
+    assert llm_mod.DEFAULT_FAST_MODEL == inspector_mod.DEFAULT_VISION_MODEL or bool(
+        os.environ.get("GEMINI_FAST_MODEL") or os.environ.get("GEMINI_VISION_MODEL")
+    )
+    s = Settings.from_env()
+    assert s.gemini_timeout_ms >= 5_000
+    assert DEFAULT_GEMINI_MODEL
+    assert DEFAULT_GEMINI_TIMEOUT_MS == 45_000
+
+    # Singleton genai.Client reuses client for identical (api_key, timeout_ms) and sets HttpOptions(timeout=...)
+    created_clients: list[tuple[str, object]] = []
+
+    class _FakeGenaiClient:
+        def __init__(self, *, api_key: str, http_options: object = None) -> None:
+            self.api_key = api_key
+            self.http_options = http_options
+            created_clients.append((api_key, http_options))
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test_key_singleton_1")
+    monkeypatch.setenv("GEMINI_TIMEOUT_MS", "30000")
+    monkeypatch.setattr(llm_mod, "_CACHED_CLIENT", None)
+    monkeypatch.setattr(llm_mod, "_CACHED_CLIENT_KEY", None)
+    import google.genai as _genai_mod
+
+    monkeypatch.setattr(_genai_mod, "Client", _FakeGenaiClient)
+
+    c1 = llm_mod.get_gemini_client()
+    c2 = llm_mod.get_gemini_client()
+    assert c1 is c2
+    assert len(created_clients) == 1
+    assert getattr(c1.http_options, "timeout", None) == 30_000
+
+    # Fallback warning is emitted when structured extraction LLM fails
+    pt = get_points_by_id()["pv_building_scaffolding"]
+    items_by_id = {it.id: it for it in default_checklist_items()}
+    pt_items = [items_by_id[iid] for iid in pt.item_ids if iid in items_by_id]
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated gemini 404")
+
+    monkeypatch.setattr(extract_mod, "generate_structured", _boom)
+    with caplog.at_level(logging.WARNING, logger="app.agent.extract"):
+        res = asyncio.run(
+            extract_mod.extract_point_answers(
+                pt,
+                pt_items,
+                "We own the house and live here.",
+                [],
+                turn_id="t_warn",
+                use_llm=True,
+            )
+        )
+    assert res.filled_items["pv_ownership"].value == "owner_primary"
+    assert any("falling back to heuristic extractor" in rec.message for rec in caplog.records)
+
+
+def test_multi_slot_photo_judge_preserves_missing_hak_and_triggers_main_fuse_flag() -> None:
+    """Uploading only a meter 1.8.0 photo must not fill grid_connection_box_photo or suppress flag_main_fuse_unknown."""
+    from app.agent.extract import PointExtractionResult
+    from app.agent.judge import judge_point
+    from app.checklist.flags import evaluate_flags
+    from app.checklist.points import get_points_by_id
+    from app.checklist.schema import default_checklist_items
+    from app.models import FilledItem, PhotoCheck, PhotoQuality, PointCheck
+
+    pts = get_points_by_id()
+    items_by_id = {it.id: it for it in default_checklist_items()}
+    grid_pt = pts["grid_connection_box"]
+    grid_items_meta = [items_by_id[iid] for iid in grid_pt.item_ids if iid in items_by_id]
+
+    meter_photo = PhotoCheck(
+        file="meter_180.jpg",
+        sha="b" * 64,
+        slot_part_id="slot_meter_180",
+        slot_confidence=0.95,
+        on_target=True,
+        clear=True,
+        quality=PhotoQuality(blur=140.0, brightness=135.0, width=800, height=600),
+        observations=[],
+    )
+    judged = judge_point(
+        grid_pt,
+        grid_items_meta,
+        PointExtractionResult(),
+        [meter_photo],
+        combined_text="Meter number is 1ESY1161204937 in the hallway.",
+        turn_id="t_grid",
+    )
+
+    # Only meter 1.8.0 slot gets the photo; HAK connection box stays needs_more
+    assert judged.items["grid_pv_meter_180_photo"].status == "complete"
+    assert judged.items["grid_pv_meter_180_photo"].value == ["meter_180.jpg"]
+    assert judged.items["grid_connection_box_photo"].status == "needs_more"
+    assert judged.items["grid_connection_box_photo"].value == []
+
+    # With a heat pump point present, flag_main_fuse_unknown must NOT be suppressed
+    flags = evaluate_flags(
+        {
+            "grid_connection_box": judged,
+            "hp_hot_water": PointCheck(point_id="hp_hot_water", title="Hot water", verdict="complete"),
+        },
+        allow_live_tavily=False,
+    )
+    assert any(f.flag_id == "flag_main_fuse_unknown" for f in flags)
+
+    # Installer-locked image slots must never be overwritten by subsequent judge_point calls
+    locked_pc = judged.model_copy(deep=True)
+    locked_pc.items["grid_pv_meter_180_photo"] = FilledItem(
+        item_id="grid_pv_meter_180_photo",
+        title="Meter 1.8.0",
+        value=["installer_verified.jpg"],
+        display_value="installer_verified.jpg",
+        status="complete",
+        source="installer",
+    )
+    rejudged = judge_point(
+        grid_pt,
+        grid_items_meta,
+        PointExtractionResult(),
+        [meter_photo],
+        existing_point_check=locked_pc,
+        turn_id="t_grid_2",
+    )
+    assert rejudged.items["grid_pv_meter_180_photo"].source == "installer"
+    assert rejudged.items["grid_pv_meter_180_photo"].value == ["installer_verified.jpg"]

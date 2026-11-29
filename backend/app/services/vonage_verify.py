@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Protocol
 
 import httpx
+
+from app.telemetry import get_tracer, record_span_exception, record_verify_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -119,73 +122,149 @@ class VonageVerifyService:
                 }
             ],
         }
-        try:
-            async with self._client() as client:
-                response = await client.post(self._base_url, json=payload)
-        except VerifyConfigError:
-            raise
-        except httpx.HTTPError as exc:
-            logger.warning("Vonage Verify start network error: %s", exc)
-            raise VerifyUpstreamError("Unable to reach Vonage Verify service.") from exc
+        tracer = get_tracer("app.services.vonage_verify")
+        t0 = time.perf_counter()
+        with tracer.start_as_current_span("vonage.start_verification") as span:
+            span.set_attribute("verify.provider", "vonage")
+            span.set_attribute("verify.operation", "start")
+            span.set_attribute("verify.channel", "sms")
+            try:
+                async with self._client() as client:
+                    response = await client.post(self._base_url, json=payload)
+            except VerifyConfigError as exc:
+                record_span_exception(span, exc)
+                record_verify_metrics(
+                    operation="start",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="config_error",
+                )
+                raise
+            except httpx.HTTPError as exc:
+                record_span_exception(span, exc)
+                record_verify_metrics(
+                    operation="start",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="network_error",
+                )
+                logger.warning("Vonage Verify start network error: %s", exc)
+                raise VerifyUpstreamError("Unable to reach Vonage Verify service.") from exc
 
-        if response.status_code in (200, 202):
-            data = response.json()
-            request_id = data.get("request_id")
-            if not isinstance(request_id, str) or not request_id.strip():
-                raise VerifyUpstreamError("Vonage Verify returned an empty request_id.")
-            return request_id.strip()
+            span.set_attribute("http.response.status_code", response.status_code)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if response.status_code in (200, 202):
+                data = response.json()
+                request_id = data.get("request_id")
+                if not isinstance(request_id, str) or not request_id.strip():
+                    record_verify_metrics(
+                        operation="start",
+                        duration_ms=elapsed_ms,
+                        status="upstream_error",
+                        http_status=response.status_code,
+                    )
+                    raise VerifyUpstreamError("Vonage Verify returned an empty request_id.")
+                record_verify_metrics(
+                    operation="start",
+                    duration_ms=elapsed_ms,
+                    status="ok",
+                    http_status=response.status_code,
+                )
+                return request_id.strip()
 
-        detail = _extract_error_detail(response)
-        if response.status_code in (401, 403):
-            logger.error("Vonage Verify authentication failed (%s): %s", response.status_code, detail)
-            raise VerifyConfigError("Vonage Verify credentials were rejected by upstream.")
-        if response.status_code == 409:
-            raise VerifyRateLimitError(
-                "A verification code was already sent to this number. Please wait before resending."
-            )
-        if response.status_code == 422:
-            raise VerifyInvalidPhoneError(f"Invalid phone number: {detail}")
-        if response.status_code == 429:
-            raise VerifyRateLimitError("Too many verification requests. Please try again shortly.")
-        logger.warning("Vonage Verify start failed (%s): %s", response.status_code, detail)
-        raise VerifyUpstreamError(f"Failed to send verification code: {detail}")
+            detail = _extract_error_detail(response)
+            if response.status_code in (401, 403):
+                record_verify_metrics(operation="start", duration_ms=elapsed_ms, status="auth_error", http_status=response.status_code)
+                logger.error("Vonage Verify authentication failed (%s): %s", response.status_code, detail)
+                raise VerifyConfigError("Vonage Verify credentials were rejected by upstream.")
+            if response.status_code == 409:
+                record_verify_metrics(operation="start", duration_ms=elapsed_ms, status="rate_limited", http_status=response.status_code)
+                raise VerifyRateLimitError(
+                    "A verification code was already sent to this number. Please wait before resending."
+                )
+            if response.status_code == 422:
+                record_verify_metrics(operation="start", duration_ms=elapsed_ms, status="invalid_phone", http_status=response.status_code)
+                raise VerifyInvalidPhoneError(f"Invalid phone number: {detail}")
+            if response.status_code == 429:
+                record_verify_metrics(operation="start", duration_ms=elapsed_ms, status="rate_limited", http_status=response.status_code)
+                raise VerifyRateLimitError("Too many verification requests. Please try again shortly.")
+            record_verify_metrics(operation="start", duration_ms=elapsed_ms, status="upstream_error", http_status=response.status_code)
+            logger.warning("Vonage Verify start failed (%s): %s", response.status_code, detail)
+            raise VerifyUpstreamError(f"Failed to send verification code: {detail}")
 
     async def check_verification(self, request_id: str, code: str) -> bool:
         url = f"{self._base_url}/{request_id}"
-        try:
-            async with self._client() as client:
-                response = await client.post(url, json={"code": code.strip()})
-        except VerifyConfigError:
-            raise
-        except httpx.HTTPError as exc:
-            logger.warning("Vonage Verify check network error: %s", exc)
-            raise VerifyUpstreamError("Unable to reach Vonage Verify service.") from exc
+        tracer = get_tracer("app.services.vonage_verify")
+        t0 = time.perf_counter()
+        with tracer.start_as_current_span("vonage.check_verification") as span:
+            span.set_attribute("verify.provider", "vonage")
+            span.set_attribute("verify.operation", "check")
+            try:
+                async with self._client() as client:
+                    response = await client.post(url, json={"code": code.strip()})
+            except VerifyConfigError as exc:
+                record_span_exception(span, exc)
+                record_verify_metrics(
+                    operation="check",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="config_error",
+                )
+                raise
+            except httpx.HTTPError as exc:
+                record_span_exception(span, exc)
+                record_verify_metrics(
+                    operation="check",
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="network_error",
+                )
+                logger.warning("Vonage Verify check network error: %s", exc)
+                raise VerifyUpstreamError("Unable to reach Vonage Verify service.") from exc
 
-        if response.status_code == 200:
-            data = response.json()
-            status_val = str(data.get("status", "")).lower()
-            if status_val == "completed":
-                return True
-            raise VerifyInvalidCodeError("Verification code was not accepted.")
+            span.set_attribute("http.response.status_code", response.status_code)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if response.status_code == 200:
+                data = response.json()
+                status_val = str(data.get("status", "")).lower()
+                if status_val == "completed":
+                    record_verify_metrics(
+                        operation="check",
+                        duration_ms=elapsed_ms,
+                        status="ok",
+                        http_status=response.status_code,
+                    )
+                    return True
+                record_verify_metrics(
+                    operation="check",
+                    duration_ms=elapsed_ms,
+                    status="invalid_code",
+                    http_status=response.status_code,
+                )
+                raise VerifyInvalidCodeError("Verification code was not accepted.")
 
-        detail = _extract_error_detail(response)
-        if response.status_code == 400:
-            raise VerifyInvalidCodeError("Incorrect verification code. Please try again.")
-        if response.status_code == 404:
-            raise VerifyExpiredError("Verification request expired or was not found. Request a new code.")
-        if response.status_code == 409:
-            raise VerifyExpiredError("Verification request is no longer active. Request a new code.")
-        if response.status_code == 410:
-            raise VerifyExpiredError("Too many incorrect attempts. Please request a new code.")
-        if response.status_code in (401, 403):
-            logger.error("Vonage Verify check auth failed (%s): %s", response.status_code, detail)
-            raise VerifyConfigError("Vonage Verify credentials were rejected by upstream.")
-        if response.status_code == 422:
-            raise VerifyInvalidCodeError(f"Invalid verification code format: {detail}")
-        if response.status_code == 429:
-            raise VerifyRateLimitError("Too many verification checks. Please wait a moment.")
-        logger.warning("Vonage Verify check failed (%s): %s", response.status_code, detail)
-        raise VerifyUpstreamError(f"Failed to verify code: {detail}")
+            detail = _extract_error_detail(response)
+            if response.status_code == 400:
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="invalid_code", http_status=response.status_code)
+                raise VerifyInvalidCodeError("Incorrect verification code. Please try again.")
+            if response.status_code == 404:
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="expired", http_status=response.status_code)
+                raise VerifyExpiredError("Verification request expired or was not found. Request a new code.")
+            if response.status_code == 409:
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="expired", http_status=response.status_code)
+                raise VerifyExpiredError("Verification request is no longer active. Request a new code.")
+            if response.status_code == 410:
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="expired", http_status=response.status_code)
+                raise VerifyExpiredError("Too many incorrect attempts. Please request a new code.")
+            if response.status_code in (401, 403):
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="auth_error", http_status=response.status_code)
+                logger.error("Vonage Verify check auth failed (%s): %s", response.status_code, detail)
+                raise VerifyConfigError("Vonage Verify credentials were rejected by upstream.")
+            if response.status_code == 422:
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="invalid_code", http_status=response.status_code)
+                raise VerifyInvalidCodeError(f"Invalid verification code format: {detail}")
+            if response.status_code == 429:
+                record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="rate_limited", http_status=response.status_code)
+                raise VerifyRateLimitError("Too many verification checks. Please wait a moment.")
+            record_verify_metrics(operation="check", duration_ms=elapsed_ms, status="upstream_error", http_status=response.status_code)
+            logger.warning("Vonage Verify check failed (%s): %s", response.status_code, detail)
+            raise VerifyUpstreamError(f"Failed to verify code: {detail}")
 
     async def cancel_verification(self, request_id: str) -> None:
         url = f"{self._base_url}/{request_id}"

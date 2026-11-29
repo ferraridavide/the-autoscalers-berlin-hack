@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import struct
 import threading
 import time
@@ -29,6 +30,13 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
+
+from app.telemetry import (
+    emit_security_event,
+    get_tracer,
+    record_scene3d_metrics,
+    record_span_exception,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +125,10 @@ class Scene3DNotFoundError(Scene3DError):
 
 class Scene3DValidationError(Scene3DError):
     """Raised on invalid filenames, empty payloads, or bad requests."""
+
+
+class Scene3DConflictError(Scene3DError):
+    """Raised on invalid job state transitions (e.g. double-starting an active/ready job)."""
 
 
 class Scene3DAuthError(Scene3DError):
@@ -227,6 +239,7 @@ class Scene3DConfigResponse(BaseModel):
     scenes_bucket: str | None = None
     job_name: str = "sitecheck-3dgs-worker"
     gpu_type: str = "nvidia-l4"
+    max_video_mb: int = MAX_VIDEO_UPLOAD_BYTES // (1024 * 1024)
 
 
 class Scene3DUploadUrlRequest(BaseModel):
@@ -1280,6 +1293,7 @@ class Scene3DService:
             scenes_bucket=env["scenes_bucket"] or None,
             job_name=env["job_name"],
             gpu_type=env["gpu_type"],
+            max_video_mb=MAX_VIDEO_UPLOAD_BYTES // (1024 * 1024),
         )
 
     def _parse_gcs_uri(self, uri: str) -> tuple[str, str] | None:
@@ -1350,12 +1364,22 @@ class Scene3DService:
         if parsed is None:
             raise Scene3DValidationError(f"Invalid GCS URI: {gcs_uri}")
         try:
-            from google.cloud import storage  # type: ignore[import-not-found]
+            client = self._get_gcs_client()
         except ImportError as exc:
             raise Scene3DUnavailableError("`google-cloud-storage` is not installed.") from exc
-        client = storage.Client(project=self._gcp_env()["project_id"] or None)
         blob = client.bucket(parsed[0]).blob(parsed[1])
         blob.upload_from_string(data, content_type=content_type)
+
+    def _upload_file_to_gcs(self, gcs_uri: str, local_path: Path, content_type: str) -> None:
+        parsed = self._parse_gcs_uri(gcs_uri)
+        if parsed is None:
+            raise Scene3DValidationError(f"Invalid GCS URI: {gcs_uri}")
+        try:
+            client = self._get_gcs_client()
+        except ImportError as exc:
+            raise Scene3DUnavailableError("`google-cloud-storage` is not installed.") from exc
+        blob = client.bucket(parsed[0]).blob(parsed[1])
+        blob.upload_from_filename(str(local_path), content_type=content_type)
 
     def _get_gcs_client(self) -> Any:
         from google.cloud import storage  # type: ignore[import-not-found]
@@ -1894,6 +1918,8 @@ class Scene3DService:
         content_type: str = "video/mp4",
         preset: Scene3DPreset = "fast",
     ) -> Scene3DUploadUrlResponse:
+        if not SAFE_ID_RE.match(audit_id):
+            raise Scene3DValidationError("Invalid audit identifier.")
         safe_filename = _sanitize_upload_filename(filename)
         job_id = f"s3d_{uuid4().hex[:12]}"
         now = _utc_now_iso()
@@ -1962,6 +1988,53 @@ class Scene3DService:
             expires_in_seconds=900,
         )
 
+    def save_uploaded_video_file(
+        self,
+        job_id: str,
+        source_path: Path,
+        size_bytes: int,
+        *,
+        filename: str | None = None,
+        content_type: str | None = None,
+    ) -> Scene3DJob:
+        """Persist a streamed walkthrough video temp file without buffering the full payload in RAM."""
+        if size_bytes <= 0:
+            raise Scene3DValidationError("Uploaded walkthrough video payload is empty.")
+        if size_bytes > MAX_VIDEO_UPLOAD_BYTES:
+            raise Scene3DValidationError(
+                f"Uploaded video exceeds maximum allowed size ({MAX_VIDEO_UPLOAD_BYTES} bytes)."
+            )
+
+        job = self.get_job(job_id)
+        safe_name = _sanitize_upload_filename(filename or job.video_filename or "walkthrough.mp4")
+        job_dir = self.root_dir / job.job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        video_path = job_dir / safe_name
+        tmp_path = video_path.with_suffix(video_path.suffix + ".tmp")
+        try:
+            shutil.move(str(source_path), str(tmp_path))
+            tmp_path.replace(video_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        if job.execution_mode == "gcp" and job.gcs_video_uri:
+            raw_ct = (content_type or "").split(";")[0].strip().lower()
+            if raw_ct and raw_ct not in ("application/octet-stream", "multipart/form-data"):
+                resolved_ct = raw_ct
+            else:
+                resolved_ct = ASSET_MEDIA_TYPES.get(Path(safe_name).suffix.lower(), "video/mp4")
+            self._upload_file_to_gcs(job.gcs_video_uri, video_path, resolved_ct)
+
+        return self._update_job(
+            job_id,
+            video_filename=safe_name,
+            progress_pct=max(job.progress_pct, 10),
+            stage_message="Walkthrough video uploaded to GCS. Ready to start 3D reconstruction."
+            if job.execution_mode == "gcp"
+            else "Walkthrough video uploaded. Ready to start 3D reconstruction.",
+        )
+
     def save_uploaded_video(
         self,
         job_id: str,
@@ -2004,10 +2077,21 @@ class Scene3DService:
         )
 
     async def start_reconstruction(self, job_id: str) -> Scene3DJob:
-        job = self.get_job(job_id)
+        job = await asyncio.to_thread(self.get_job, job_id)
+
+        if job.status in IN_FLIGHT_SCENE3D_STATUSES or job.status == "ready":
+            raise Scene3DConflictError(
+                f"3D scene job '{job_id}' cannot be started because it is already {job.status}."
+            )
 
         if job.execution_mode == "gcp":
             return await self._start_gcp_cloud_run_job(job)
+
+        video_path = self.root_dir / job.job_id / (job.video_filename or "walkthrough.mp4")
+        if not video_path.exists() or video_path.stat().st_size == 0:
+            raise Scene3DValidationError(
+                "Walkthrough video must be uploaded before starting 3D reconstruction."
+            )
 
         updated = self._update_job(
             job_id,
@@ -2015,6 +2099,13 @@ class Scene3DService:
             progress_pct=15,
             stage_message="Queued for local 3D Gaussian Splatting reconstruction...",
             error_message=None,
+        )
+        record_scene3d_metrics(
+            event="started",
+            execution_mode=job.execution_mode,
+            audit_id=job.audit_id,
+            job_id=job.job_id,
+            preset=job.preset,
         )
         task = asyncio.create_task(self._run_local_demo_pipeline(job_id))
         self._active_tasks.add(task)
@@ -2033,8 +2124,9 @@ class Scene3DService:
             ) from exc
 
         try:
-            credentials, _ = google.auth.default(
-                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            credentials, _ = await asyncio.to_thread(
+                google.auth.default,
+                scopes=["https://www.googleapis.com/auth/cloud-platform"],
             )
             await asyncio.to_thread(credentials.refresh, GoogleAuthRequest())
             access_token = credentials.token
@@ -2107,7 +2199,7 @@ class Scene3DService:
             or resp_data.get("name")
             or f"projects/{env['project_id']}/locations/{env['region']}/jobs/{env['job_name']}/executions/pending"
         )
-        return self._update_job(
+        updated = self._update_job(
             job.job_id,
             status="queued",
             progress_pct=15,
@@ -2122,6 +2214,14 @@ class Scene3DService:
             gcp_execution_name=str(execution_name),
             error_message=None,
         )
+        record_scene3d_metrics(
+            event="started",
+            execution_mode="gcp",
+            audit_id=job.audit_id,
+            job_id=job.job_id,
+            preset=job.preset,
+        )
+        return updated
 
     async def _run_local_demo_pipeline(self, job_id: str) -> None:
         """Fast local walkthrough reconstruction pipeline producing real SPZ v2 + thumbnail."""
@@ -2235,6 +2335,7 @@ class Scene3DService:
             await asyncio.sleep(self.demo_step_delay * 0.6)
 
             # Stage 4: Ready
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
             self._update_job(
                 job_id,
                 status="ready",
@@ -2261,8 +2362,33 @@ class Scene3DService:
                 risk_pins=default_becker_risk_pins(),
                 error_message=None,
             )
+            record_scene3d_metrics(
+                event="completed",
+                execution_mode=job.execution_mode,
+                audit_id=job.audit_id,
+                job_id=job_id,
+                preset=job.preset,
+                duration_ms=elapsed_ms,
+                gaussian_count=gaussian_count,
+                file_size_bytes=file_size,
+                status="ok",
+            )
         except Exception as exc:
             logger.exception("Local demo 3DGS reconstruction failed for job %s", job_id)
+            try:
+                job_ref = self.get_job(job_id)
+                record_scene3d_metrics(
+                    event="failed",
+                    execution_mode=job_ref.execution_mode,
+                    audit_id=job_ref.audit_id,
+                    job_id=job_id,
+                    preset=job_ref.preset,
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                    status="error",
+                    error=str(exc),
+                )
+            except Exception:
+                pass
             try:
                 self._update_job(
                     job_id,
@@ -2273,6 +2399,41 @@ class Scene3DService:
             except Exception:
                 pass
 
+    def _validate_job_gcs_uri(self, uri: str, job: Scene3DJob) -> str:
+        """Ensure a GCS URI belongs strictly to the configured scenes bucket & job prefix."""
+        parsed = self._parse_gcs_uri(uri)
+        if parsed is None:
+            raise Scene3DValidationError(f"Invalid GCS URI: {uri}")
+        bucket_name, blob_name = parsed
+        expected_bucket = self._gcp_env()["scenes_bucket"]
+        if not expected_bucket or bucket_name != expected_bucket:
+            raise Scene3DValidationError(
+                "GCS URI bucket does not match configured GCP_3DGS_SCENES_BUCKET."
+            )
+        if not SAFE_ID_RE.match(job.audit_id) or not SAFE_ID_RE.match(job.job_id):
+            raise Scene3DValidationError("Invalid job or audit identifier.")
+        expected_prefix = f"scenes/{job.audit_id}/{job.job_id}/"
+        if (
+            ".." in blob_name.split("/")
+            or "\\" in blob_name
+            or "\x00" in blob_name
+            or not blob_name.startswith(expected_prefix)
+        ):
+            raise Scene3DValidationError(
+                f"GCS URI path must stay within {expected_prefix}."
+            )
+        return uri
+
+    def _validate_webhook_asset_url(self, url: str, job: Scene3DJob) -> str:
+        cleaned = url.strip()
+        if cleaned.startswith("gs://"):
+            return self._validate_job_gcs_uri(cleaned, job)
+        if cleaned.startswith(f"/api/v1/scenes3d/jobs/{job.job_id}/asset/"):
+            return cleaned
+        if cleaned.startswith("https://"):
+            return cleaned
+        raise Scene3DValidationError("Unsupported asset URL scheme in 3DGS webhook payload.")
+
     def handle_webhook(
         self,
         job_id: str,
@@ -2281,13 +2442,23 @@ class Scene3DService:
         secret_header: str | None = None,
     ) -> Scene3DJob:
         expected_secret = self._gcp_env()["webhook_secret"]
-        if expected_secret:
-            provided = (secret_header or "").strip()
-            if not provided or not hmac.compare_digest(provided, expected_secret):
-                raise Scene3DAuthError("Invalid or missing 3DGS webhook secret.")
+        if not expected_secret:
+            raise Scene3DUnavailableError(
+                "3DGS webhook is disabled because GCP_3DGS_WEBHOOK_SECRET is not configured."
+            )
+        provided = (secret_header or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected_secret):
+            emit_security_event(
+                "scene3d.webhook_auth_failed",
+                outcome="denied",
+                audit_id="system",
+                detail="Invalid or missing 3DGS webhook secret",
+                metadata={"job_id": job_id},
+            )
+            raise Scene3DAuthError("Invalid or missing 3DGS webhook secret.")
 
-        # Verify job exists
-        self.get_job(job_id)
+        # Verify job exists and guard against stale/out-of-order regressions
+        existing = self.get_job(job_id)
 
         updates: dict[str, Any] = {}
         meta = payload.metadata or {}
@@ -2312,6 +2483,35 @@ class Scene3DService:
 
         if "progress_pct" not in updates and payload.progress is not None:
             updates["progress_pct"] = payload.progress
+
+        incoming_status = updates.get("status")
+        if existing.status in TERMINAL_SCENE3D_STATUSES:
+            # Never regress a terminal job (ready/failed) back to an earlier in-flight/upload stage
+            if incoming_status is None or incoming_status not in TERMINAL_SCENE3D_STATUSES:
+                return self._hydrate_job_urls(existing)
+            if existing.status == "ready" and incoming_status != "ready":
+                return self._hydrate_job_urls(existing)
+        elif existing.status in IN_FLIGHT_SCENE3D_STATUSES:
+            stage_order = {
+                "awaiting_upload": 0,
+                "queued": 1,
+                "extracting_frames": 2,
+                "reconstructing_3dgs": 3,
+                "compressing_spz": 4,
+                "ready": 5,
+                "failed": 5,
+            }
+            if (
+                incoming_status in stage_order
+                and stage_order[incoming_status] < stage_order[existing.status]
+            ):
+                return self._hydrate_job_urls(existing)
+            if (
+                "progress_pct" in updates
+                and incoming_status not in TERMINAL_SCENE3D_STATUSES
+                and updates["progress_pct"] < existing.progress_pct
+            ):
+                updates["progress_pct"] = existing.progress_pct
         if "stage_message" not in updates and payload.message is not None:
             updates["stage_message"] = payload.message
         if "error_message" not in updates and payload.error is not None:
@@ -2354,11 +2554,20 @@ class Scene3DService:
 
         scene_uri = payload.gcs_scene_uri or payload.scene_spz_uri or meta.get("scene_spz_uri")
         if scene_uri is not None:
-            updates["gcs_scene_uri"] = str(scene_uri)
+            updates["gcs_scene_uri"] = self._validate_job_gcs_uri(str(scene_uri), existing)
+
+        if "scene_url" in updates and updates["scene_url"] is not None:
+            updates["scene_url"] = self._validate_webhook_asset_url(
+                str(updates["scene_url"]), existing
+            )
 
         thumb_uri = payload.gcs_thumbnail_uri or payload.thumbnail_uri or meta.get("thumbnail_uri")
         if thumb_uri is not None and "thumbnail_url" not in updates:
-            updates["thumbnail_url"] = str(thumb_uri)
+            updates["thumbnail_url"] = self._validate_webhook_asset_url(str(thumb_uri), existing)
+        elif "thumbnail_url" in updates and updates["thumbnail_url"] is not None:
+            updates["thumbnail_url"] = self._validate_webhook_asset_url(
+                str(updates["thumbnail_url"]), existing
+            )
 
         if "gaussian_count" not in updates and isinstance(meta.get("gaussian_count"), int):
             updates["gaussian_count"] = meta["gaussian_count"]
@@ -2386,6 +2595,24 @@ class Scene3DService:
                 updates["camera_presets"] = normalized_presets
 
         updated = self._update_job(job_id, **updates)
+        if incoming_status in ("ready", "failed") and existing.status != incoming_status:
+            elapsed_ms = (
+                float(updated.progress_detail.elapsed_seconds) * 1000.0
+                if updated.progress_detail and updated.progress_detail.elapsed_seconds
+                else None
+            )
+            record_scene3d_metrics(
+                event="completed" if incoming_status == "ready" else "failed",
+                execution_mode=updated.execution_mode,
+                audit_id=updated.audit_id,
+                job_id=updated.job_id,
+                preset=updated.preset,
+                duration_ms=elapsed_ms,
+                gaussian_count=updated.gaussian_count,
+                file_size_bytes=updated.file_size_bytes,
+                status="ok" if incoming_status == "ready" else "failed",
+                error=updated.error_message,
+            )
         return self._hydrate_job_urls(updated)
 
     def resolve_asset_path(self, job_id: str, filename: str) -> tuple[Path, str]:
@@ -2418,15 +2645,18 @@ class Scene3DService:
             except Scene3DNotFoundError:
                 job = None
             if job is not None and job.execution_mode == "gcp" and job.gcs_scene_uri:
-                parsed = self._parse_gcs_uri(job.gcs_scene_uri)
+                try:
+                    validated_uri = self._validate_job_gcs_uri(job.gcs_scene_uri, job)
+                    parsed = self._parse_gcs_uri(validated_uri)
+                except Scene3DValidationError as exc:
+                    logger.warning("Refusing unvalidated GCS asset download for %s: %s", job_id, exc)
+                    parsed = None
                 if parsed is not None:
                     bucket_name, scene_blob = parsed
                     prefix = scene_blob.rsplit("/", 1)[0]
                     target_blob = f"{prefix}/{filename}"
                     try:
-                        from google.cloud import storage  # type: ignore[import-not-found]
-
-                        client = storage.Client(project=self._gcp_env()["project_id"] or None)
+                        client = self._get_gcs_client()
                         blob = client.bucket(bucket_name).blob(target_blob)
                         if blob.exists():
                             job_dir.mkdir(parents=True, exist_ok=True)

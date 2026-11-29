@@ -10,6 +10,7 @@ import math
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from collections import Counter, deque
@@ -133,6 +134,47 @@ def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def estimate_llm_cost_eur(
+    model: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+) -> float:
+    """Estimate Gemini API cost in EUR from token counts (Flash vs Pro pricing tiers)."""
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
+    if in_tok == 0 and out_tok == 0:
+        return 0.0
+    low_model = (model or "").lower()
+    if "pro" in low_model:
+        in_rate_per_1k = 0.00115
+        out_rate_per_1k = 0.00460
+    elif "lite" in low_model:
+        in_rate_per_1k = 0.00007
+        out_rate_per_1k = 0.00028
+    else:
+        # Gemini Flash default (~€0.10 / 1M in, €0.40 / 1M out)
+        in_rate_per_1k = 0.00010
+        out_rate_per_1k = 0.00040
+    return round((in_tok / 1000.0) * in_rate_per_1k + (out_tok / 1000.0) * out_rate_per_1k, 6)
+
+
+def estimate_voice_cost_eur(
+    *,
+    operation: str,
+    cached: bool = False,
+    audio_duration_s: float | None = None,
+    text_chars: int | None = None,
+) -> float:
+    """Estimate Gradium STT/TTS cost in EUR (cached TTS costs €0)."""
+    if cached:
+        return 0.0
+    if operation == "stt":
+        secs = max(1.0, float(audio_duration_s or 5.0))
+        return round(secs * 0.0004, 6)
+    chars = max(1, int(text_chars or 120))
+    return round(chars * 0.000015, 6)
+
+
 @dataclass(frozen=True)
 class TelemetryConfig:
     """Resolved ClickHouse OTLP + optional ClickHouse SQL configuration."""
@@ -197,13 +239,16 @@ def resolve_telemetry_config() -> TelemetryConfig:
         or os.environ.get("CLICKHOUSE_PASSWORD", "").strip()
     )
 
-    # Disable cleanly if explicitly opted out or during pytest unless explicitly allowed
+    # Disable cleanly if explicitly opted out or during pytest (including collection/import time)
+    # unless explicitly allowed via RSC_TELEMETRY_ALLOW_IN_TESTS=1.
     disabled_reason: str | None = None
     if _is_truthy(os.environ.get("OTEL_SDK_DISABLED"), default=False):
         disabled_reason = "OTEL_SDK_DISABLED=true"
     elif not _is_truthy(os.environ.get("RSC_TELEMETRY_ENABLED"), default=True):
         disabled_reason = "RSC_TELEMETRY_ENABLED=false"
-    elif os.environ.get("PYTEST_CURRENT_TEST") and not _is_truthy(
+    elif (
+        bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
+    ) and not _is_truthy(
         os.environ.get("RSC_TELEMETRY_ALLOW_IN_TESTS"), default=False
     ):
         disabled_reason = "disabled_in_pytest"
@@ -250,6 +295,7 @@ class _AnalyticsMirror:
             self.llm_errors_total: int = 0
             self.llm_input_tokens_total: int = 0
             self.llm_output_tokens_total: int = 0
+            self.llm_estimated_cost_eur: float = 0.0
             self.llm_by_model: Counter[str] = Counter()
             self.llm_by_operation: Counter[str] = Counter()
 
@@ -258,14 +304,50 @@ class _AnalyticsMirror:
             self.vision_cached: int = 0
             self.vision_clear: int = 0
             self.vision_on_target: int = 0
+            self.vision_short_circuit: int = 0
+            self.vision_fallback: int = 0
+            self.vision_issues: Counter[str] = Counter()
 
             self.voice_stt_latencies_ms: deque[float] = deque(maxlen=self._max_samples)
             self.voice_tts_latencies_ms: deque[float] = deque(maxlen=self._max_samples)
             self.voice_stt_total: int = 0
             self.voice_stt_errors: int = 0
+            self.voice_stt_audio_seconds_total: float = 0.0
             self.voice_tts_total: int = 0
             self.voice_tts_cached: int = 0
             self.voice_tts_errors: int = 0
+            self.voice_estimated_cost_eur: float = 0.0
+
+            self.property_intel_latencies_ms: deque[float] = deque(maxlen=self._max_samples)
+            self.property_intel_total: int = 0
+            self.property_intel_by_status: Counter[str] = Counter()
+            self.property_intel_sources_hit: Counter[str] = Counter()
+            self.property_intel_source_errors: Counter[str] = Counter()
+
+            self.scene3d_latencies_ms: deque[float] = deque(maxlen=self._max_samples)
+            self.scene3d_events: Counter[str] = Counter()
+            self.scene3d_by_mode: Counter[str] = Counter()
+
+            self.verify_latencies_ms: deque[float] = deque(maxlen=self._max_samples)
+            self.verify_total: int = 0
+            self.verify_errors: int = 0
+            self.verify_by_operation: Counter[str] = Counter()
+
+            self.ops_audits_created: int = 0
+            self.ops_decisions_by_choice: Counter[str] = Counter()
+            self.ops_decision_reverts: int = 0
+            self.ops_flags_dismissed: int = 0
+            self.ops_flags_dismissed_by_id: Counter[str] = Counter()
+            self.ops_item_overrides: int = 0
+            self.ops_request_more_total: int = 0
+            self.ops_nudges_total: int = 0
+            self.ops_exports_total: int = 0
+            self.ops_exports_by_channel: Counter[str] = Counter()
+            self.ops_media_uploads_by_kind: Counter[str] = Counter()
+            self.ops_media_bytes_total: int = 0
+            self.ops_decision_age_s: deque[float] = deque(maxlen=self._max_samples)
+            self.ops_ws_active_homeowners: int = 0
+            self.ops_ws_connections_total: int = 0
 
             self.turn_latencies_ms: deque[float] = deque(maxlen=self._max_samples)
             self.event_counts: Counter[str] = Counter()
@@ -290,6 +372,7 @@ class _AnalyticsMirror:
         status: str,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        estimated_cost_eur: float = 0.0,
     ) -> None:
         with self._lock:
             self.llm_calls_total += 1
@@ -302,6 +385,8 @@ class _AnalyticsMirror:
                 self.llm_input_tokens_total += int(input_tokens)
             if output_tokens is not None and output_tokens > 0:
                 self.llm_output_tokens_total += int(output_tokens)
+            if estimated_cost_eur > 0:
+                self.llm_estimated_cost_eur += float(estimated_cost_eur)
 
     def record_vision(
         self,
@@ -310,6 +395,9 @@ class _AnalyticsMirror:
         cached: bool,
         clear: bool,
         on_target: bool,
+        short_circuit: bool = False,
+        fallback: bool = False,
+        issues: list[str] | None = None,
     ) -> None:
         with self._lock:
             self.vision_total += 1
@@ -319,6 +407,14 @@ class _AnalyticsMirror:
                 self.vision_clear += 1
             if on_target:
                 self.vision_on_target += 1
+            if short_circuit:
+                self.vision_short_circuit += 1
+            if fallback:
+                self.vision_fallback += 1
+            for issue in issues or ():
+                norm = str(issue).strip().lower()
+                if norm:
+                    self.vision_issues[norm] += 1
             self.vision_latencies_ms.append(float(duration_ms))
 
     def record_voice(
@@ -328,12 +424,18 @@ class _AnalyticsMirror:
         duration_ms: float,
         status: str,
         cached: bool = False,
+        audio_duration_s: float | None = None,
+        estimated_cost_eur: float = 0.0,
     ) -> None:
         with self._lock:
+            if estimated_cost_eur > 0:
+                self.voice_estimated_cost_eur += float(estimated_cost_eur)
             if operation == "stt":
                 self.voice_stt_total += 1
                 if status != "ok":
                     self.voice_stt_errors += 1
+                if audio_duration_s is not None and audio_duration_s > 0:
+                    self.voice_stt_audio_seconds_total += float(audio_duration_s)
                 self.voice_stt_latencies_ms.append(float(duration_ms))
             else:
                 self.voice_tts_total += 1
@@ -342,6 +444,97 @@ class _AnalyticsMirror:
                 if status != "ok":
                     self.voice_tts_errors += 1
                 self.voice_tts_latencies_ms.append(float(duration_ms))
+
+    def record_property_intel(
+        self,
+        *,
+        status: str,
+        duration_ms: float,
+        data_sources: list[str],
+        error_sources: list[str],
+    ) -> None:
+        with self._lock:
+            self.property_intel_total += 1
+            self.property_intel_by_status[status] += 1
+            self.property_intel_latencies_ms.append(float(duration_ms))
+            for src in data_sources:
+                if src:
+                    self.property_intel_sources_hit[src] += 1
+            for err_src in error_sources:
+                if err_src:
+                    self.property_intel_source_errors[err_src] += 1
+
+    def record_scene3d(
+        self,
+        *,
+        event: str,
+        execution_mode: str,
+        duration_ms: float | None = None,
+    ) -> None:
+        with self._lock:
+            self.scene3d_events[event] += 1
+            if execution_mode:
+                self.scene3d_by_mode[execution_mode] += 1
+            if duration_ms is not None and duration_ms > 0:
+                self.scene3d_latencies_ms.append(float(duration_ms))
+
+    def record_verify(
+        self,
+        *,
+        operation: str,
+        duration_ms: float,
+        status: str,
+    ) -> None:
+        with self._lock:
+            self.verify_total += 1
+            self.verify_by_operation[operation] += 1
+            if status != "ok":
+                self.verify_errors += 1
+            self.verify_latencies_ms.append(float(duration_ms))
+
+    def record_media_upload(self, *, kind: str, size_bytes: int) -> None:
+        with self._lock:
+            self.ops_media_uploads_by_kind[kind or "other"] += 1
+            self.ops_media_bytes_total += max(0, int(size_bytes))
+
+    def record_audit_lifecycle(
+        self,
+        *,
+        action: str,
+        choice: str | None = None,
+        flag_id: str | None = None,
+        channel: str | None = None,
+        decision_age_s: float | None = None,
+    ) -> None:
+        with self._lock:
+            if action == "audit_created":
+                self.ops_audits_created += 1
+            elif action == "audit_decision_submitted" and choice:
+                self.ops_decisions_by_choice[choice] += 1
+                if decision_age_s is not None and decision_age_s >= 0:
+                    self.ops_decision_age_s.append(float(decision_age_s))
+            elif action == "audit_decision_reverted":
+                self.ops_decision_reverts += 1
+            elif action == "flag_dismissed":
+                self.ops_flags_dismissed += 1
+                if flag_id:
+                    self.ops_flags_dismissed_by_id[flag_id] += 1
+            elif action == "checklist_item_edited":
+                self.ops_item_overrides += 1
+            elif action == "audit_more_requested":
+                self.ops_request_more_total += 1
+            elif action == "homeowner_nudged":
+                self.ops_nudges_total += 1
+            elif action == "audit_exported":
+                self.ops_exports_total += 1
+                if channel:
+                    self.ops_exports_by_channel[channel] += 1
+
+    def record_ws_presence(self, *, connected: bool, active_count: int) -> None:
+        with self._lock:
+            self.ops_ws_active_homeowners = max(0, int(active_count))
+            if connected:
+                self.ops_ws_connections_total += 1
 
     def record_event(
         self,
@@ -386,13 +579,21 @@ class _AnalyticsMirror:
             stt_lat = list(self.voice_stt_latencies_ms)
             tts_lat = list(self.voice_tts_latencies_ms)
             turn_lat = list(self.turn_latencies_ms)
+            prop_lat = list(self.property_intel_latencies_ms)
+            s3d_lat = list(self.scene3d_latencies_ms)
+            ver_lat = list(self.verify_latencies_ms)
+            dec_ages = list(self.ops_decision_age_s)
             return {
                 "started_at": self.started_at,
                 "llm": {
                     "calls_total": self.llm_calls_total,
                     "errors_total": self.llm_errors_total,
+                    "error_rate": round(self.llm_errors_total / self.llm_calls_total, 3)
+                    if self.llm_calls_total
+                    else 0.0,
                     "input_tokens_total": self.llm_input_tokens_total,
                     "output_tokens_total": self.llm_output_tokens_total,
+                    "estimated_cost_eur": round(self.llm_estimated_cost_eur, 5),
                     "p50_ms": _percentile(llm_lat, 50),
                     "p95_ms": _percentile(llm_lat, 95),
                     "by_model": dict(self.llm_by_model),
@@ -410,12 +611,16 @@ class _AnalyticsMirror:
                     "on_target_rate": round(self.vision_on_target / self.vision_total, 3)
                     if self.vision_total
                     else 0.0,
+                    "short_circuits": self.vision_short_circuit,
+                    "fallbacks": self.vision_fallback,
+                    "issues_by_type": dict(self.vision_issues),
                     "p50_ms": _percentile(vis_lat, 50),
                     "p95_ms": _percentile(vis_lat, 95),
                 },
                 "voice": {
                     "stt_total": self.voice_stt_total,
                     "stt_errors": self.voice_stt_errors,
+                    "stt_audio_seconds_total": round(self.voice_stt_audio_seconds_total, 1),
                     "stt_p50_ms": _percentile(stt_lat, 50),
                     "stt_p95_ms": _percentile(stt_lat, 95),
                     "tts_total": self.voice_tts_total,
@@ -423,6 +628,45 @@ class _AnalyticsMirror:
                     "tts_errors": self.voice_tts_errors,
                     "tts_p50_ms": _percentile(tts_lat, 50),
                     "tts_p95_ms": _percentile(tts_lat, 95),
+                    "estimated_cost_eur": round(self.voice_estimated_cost_eur, 5),
+                },
+                "property_intel": {
+                    "enrich_total": self.property_intel_total,
+                    "by_status": dict(self.property_intel_by_status),
+                    "sources_hit": dict(self.property_intel_sources_hit),
+                    "source_errors": dict(self.property_intel_source_errors),
+                    "p50_ms": _percentile(prop_lat, 50),
+                    "p95_ms": _percentile(prop_lat, 95),
+                },
+                "scene3d": {
+                    "events": dict(self.scene3d_events),
+                    "by_mode": dict(self.scene3d_by_mode),
+                    "p50_ms": _percentile(s3d_lat, 50),
+                    "p95_ms": _percentile(s3d_lat, 95),
+                },
+                "verify": {
+                    "calls_total": self.verify_total,
+                    "errors_total": self.verify_errors,
+                    "by_operation": dict(self.verify_by_operation),
+                    "p50_ms": _percentile(ver_lat, 50),
+                    "p95_ms": _percentile(ver_lat, 95),
+                },
+                "operations": {
+                    "audits_created": self.ops_audits_created,
+                    "decisions_by_choice": dict(self.ops_decisions_by_choice),
+                    "decision_reverts": self.ops_decision_reverts,
+                    "flags_dismissed": self.ops_flags_dismissed,
+                    "flags_dismissed_by_id": dict(self.ops_flags_dismissed_by_id),
+                    "item_overrides": self.ops_item_overrides,
+                    "request_more_total": self.ops_request_more_total,
+                    "nudges_total": self.ops_nudges_total,
+                    "exports_total": self.ops_exports_total,
+                    "exports_by_channel": dict(self.ops_exports_by_channel),
+                    "media_uploads_by_kind": dict(self.ops_media_uploads_by_kind),
+                    "media_bytes_total": self.ops_media_bytes_total,
+                    "decision_age_p50_s": _percentile(dec_ages, 50),
+                    "ws_active_homeowners": self.ops_ws_active_homeowners,
+                    "ws_connections_total": self.ops_ws_connections_total,
                 },
                 "turns": {
                     "samples": len(turn_lat),
@@ -446,11 +690,35 @@ _ANALYTICS = _AnalyticsMirror()
 
 
 class _ClickHouseBatchWriter:
-    """Non-blocking background batch writer for ClickHouse SQL (`rsc_events` MergeTree table).
+    """Non-blocking background batch writer for ClickHouse SQL (`rsc_events` & `rsc_ai_metrics`).
 
     Replaces per-event client/thread spawning with a single persistent queue & reused client,
     flushing on batch size (`batch_size`) or interval (`flush_interval_s`).
     """
+
+    _EVENT_COLUMNS = [
+        "event_type",
+        "category",
+        "audit_id",
+        "point_id",
+        "latency_ms",
+        "payload",
+    ]
+    _AI_METRIC_COLUMNS = [
+        "subsystem",
+        "provider",
+        "operation",
+        "model",
+        "status",
+        "cached",
+        "duration_ms",
+        "input_tokens",
+        "output_tokens",
+        "estimated_cost_eur",
+        "audit_id",
+        "point_id",
+        "metadata",
+    ]
 
     def __init__(
         self,
@@ -465,13 +733,14 @@ class _ClickHouseBatchWriter:
         self._batch_size = max(1, batch_size)
         self._flush_interval_s = max(0.2, flush_interval_s)
         self._client_factory = client_factory
-        self._queue: queue.Queue[list[Any] | None] = queue.Queue(maxsize=max_queue_size)
+        self._queue: queue.Queue[tuple[str, list[Any]] | None] = queue.Queue(maxsize=max_queue_size)
         self._stop_event = threading.Event()
         self._flush_event = threading.Event()
         self._flush_done = threading.Event()
         self._client: Any = None
         self._table_ready: bool = False
         self.rows_written: int = 0
+        self.ai_metrics_written: int = 0
         self.batches_written: int = 0
         self.dropped_rows: int = 0
         self.last_error: str | None = None
@@ -494,7 +763,49 @@ class _ClickHouseBatchWriter:
             return False
         row = [event_type, category, audit_id, point_id, float(latency_ms), safe_payload]
         try:
-            self._queue.put_nowait(row)
+            self._queue.put_nowait(("rsc_events", row))
+            return True
+        except queue.Full:
+            self.dropped_rows += 1
+            return False
+
+    def enqueue_ai_metric(
+        self,
+        *,
+        subsystem: str,
+        provider: str,
+        operation: str,
+        model: str = "",
+        status: str = "ok",
+        cached: bool = False,
+        duration_ms: float = 0.0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        estimated_cost_eur: float = 0.0,
+        audit_id: str = "",
+        point_id: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        if self._stop_event.is_set():
+            return False
+        safe_meta = mask_pii(json.dumps(metadata or {}, default=str))[:800]
+        row = [
+            subsystem,
+            provider,
+            operation,
+            model,
+            status,
+            1 if cached else 0,
+            float(duration_ms),
+            max(0, int(input_tokens or 0)),
+            max(0, int(output_tokens or 0)),
+            float(estimated_cost_eur or 0.0),
+            audit_id,
+            point_id,
+            safe_meta,
+        ]
+        try:
+            self._queue.put_nowait(("rsc_ai_metrics", row))
             return True
         except queue.Full:
             self.dropped_rows += 1
@@ -562,6 +873,28 @@ class _ClickHouseBatchWriter:
             ORDER BY (category, event_type, ts, audit_id)
             """
         )
+        client.command(
+            """
+            CREATE TABLE IF NOT EXISTS rsc_ai_metrics (
+                ts DateTime64(3) DEFAULT now64(3),
+                subsystem LowCardinality(String),
+                provider LowCardinality(String),
+                operation LowCardinality(String),
+                model LowCardinality(String),
+                status LowCardinality(String),
+                cached UInt8,
+                duration_ms Float32,
+                input_tokens UInt32,
+                output_tokens UInt32,
+                estimated_cost_eur Float64,
+                audit_id String,
+                point_id LowCardinality(String),
+                metadata String
+            ) ENGINE = MergeTree()
+            PARTITION BY toYYYYMM(ts)
+            ORDER BY (subsystem, provider, operation, ts)
+            """
+        )
         # Keep compatibility if table was created by an older schema without `category`.
         try:
             client.command(
@@ -571,36 +904,48 @@ class _ClickHouseBatchWriter:
             pass
         self._table_ready = True
 
-    def _flush_batch(self, batch: list[list[Any]]) -> None:
-        if not batch:
+    def _flush_buckets(self, buckets: dict[str, list[list[Any]]]) -> None:
+        if not any(buckets.values()):
             return
+        total_rows = sum(len(v) for v in buckets.values())
         try:
             client = self._get_client()
             self._ensure_table(client)
-            client.insert(
-                "rsc_events",
-                batch,
-                column_names=[
-                    "event_type",
-                    "category",
-                    "audit_id",
-                    "point_id",
-                    "latency_ms",
-                    "payload",
-                ],
-            )
-            self.rows_written += len(batch)
+            col_map = {
+                "rsc_events": self._EVENT_COLUMNS,
+                "rsc_ai_metrics": self._AI_METRIC_COLUMNS,
+            }
+            for table, rows in buckets.items():
+                if not rows:
+                    continue
+                client.insert(table, rows, column_names=col_map[table])
+                if table == "rsc_events":
+                    self.rows_written += len(rows)
+                elif table == "rsc_ai_metrics":
+                    self.ai_metrics_written += len(rows)
             self.batches_written += 1
             self.last_error = None
         except Exception as exc:
             self.last_error = mask_pii(str(exc))[:240]
-            logger.warning("ClickHouse SQL batch insert failed (%d rows): %s", len(batch), self.last_error)
-            # Reset client on transport error so next flush reconnects cleanly
-            self._client = None
+            logger.warning("ClickHouse SQL batch insert failed (%d rows): %s", total_rows, self.last_error)
+            # Close and reset client on transport error so next flush reconnects cleanly without leaking sockets
+            if self._client is not None:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+                self._client = None
 
     def _run(self) -> None:
-        batch: list[list[Any]] = []
+        buckets: dict[str, list[list[Any]]] = {
+            "rsc_events": [],
+            "rsc_ai_metrics": [],
+        }
         last_flush = time.monotonic()
+
+        def _total_rows() -> int:
+            return sum(len(v) for v in buckets.values())
+
         while True:
             timeout = max(0.05, self._flush_interval_s - (time.monotonic() - last_flush))
             try:
@@ -611,35 +956,37 @@ class _ClickHouseBatchWriter:
                         try:
                             extra = self._queue.get_nowait()
                             if extra is not None:
-                                batch.append(extra)
+                                buckets[extra[0]].append(extra[1])
                         except queue.Empty:
                             break
-                    self._flush_batch(batch)
-                    batch.clear()
+                    self._flush_buckets(buckets)
+                    for v in buckets.values():
+                        v.clear()
                     self._flush_done.set()
                     return
-                batch.append(item)
+                buckets[item[0]].append(item[1])
             except queue.Empty:
                 pass
 
             now = time.monotonic()
             should_flush = (
-                len(batch) >= self._batch_size
-                or (batch and (now - last_flush) >= self._flush_interval_s)
+                _total_rows() >= self._batch_size
+                or (_total_rows() > 0 and (now - last_flush) >= self._flush_interval_s)
                 or self._flush_event.is_set()
             )
             if should_flush:
-                while len(batch) < self._batch_size * 2:
+                while _total_rows() < self._batch_size * 2:
                     try:
                         extra = self._queue.get_nowait()
                         if extra is None:
                             self._stop_event.set()
                             break
-                        batch.append(extra)
+                        buckets[extra[0]].append(extra[1])
                     except queue.Empty:
                         break
-                self._flush_batch(batch)
-                batch.clear()
+                self._flush_buckets(buckets)
+                for v in buckets.values():
+                    v.clear()
                 last_flush = time.monotonic()
                 if self._flush_event.is_set():
                     self._flush_event.clear()
@@ -651,6 +998,7 @@ class _ClickHouseBatchWriter:
         return {
             "queued_rows": self._queue.qsize(),
             "rows_written": self.rows_written,
+            "ai_metrics_written": self.ai_metrics_written,
             "batches_written": self.batches_written,
             "dropped_rows": self.dropped_rows,
             "last_error": self.last_error,
@@ -675,6 +1023,13 @@ class _TelemetryRuntime:
         self.llm_latency_hist: Any = None
         self.vision_latency_hist: Any = None
         self.voice_latency_hist: Any = None
+        self.property_intel_latency_hist: Any = None
+        self.scene3d_latency_hist: Any = None
+        self.verify_latency_hist: Any = None
+        self.vision_issues_counter: Any = None
+        self.ops_counter: Any = None
+        self.media_bytes_counter: Any = None
+        self.llm_cost_counter: Any = None
         self.sql_writer: _ClickHouseBatchWriter | None = None
         self._instrumented_apps: set[int] = set()
         self._logging_handler: logging.Handler | None = None
@@ -772,6 +1127,9 @@ class _TelemetryRuntime:
             }
 
             def emit(self, record: logging.LogRecord) -> None:
+                # Never re-emit logs originating from app.telemetry itself (prevents OTLP error recursion).
+                if record.name == "app.telemetry" or record.name.startswith("app.telemetry."):
+                    return
                 try:
                     msg = mask_pii(self.format(record))
                     ts_ns = int(record.created * 1e9)
@@ -851,6 +1209,76 @@ class _TelemetryRuntime:
             description="Gradium STT/TTS latency",
             unit="ms",
         )
+        self.property_intel_latency_hist = meter.create_histogram(
+            name="rsc.property_intel.duration_ms",
+            description="Property intelligence (ALKIS/LoD2/PVGIS/WMS) enrichment latency",
+            unit="ms",
+        )
+        self.scene3d_latency_hist = meter.create_histogram(
+            name="rsc.scene3d.duration_ms",
+            description="3D Gaussian Splatting reconstruction latency",
+            unit="ms",
+        )
+        self.verify_latency_hist = meter.create_histogram(
+            name="rsc.verify.duration_ms",
+            description="Vonage Verify 2FA API latency",
+            unit="ms",
+        )
+        self.vision_issues_counter = meter.create_counter(
+            name="rsc.vision.issues",
+            description="Count of photo quality defects detected by OpenCV / Gemini Vision",
+            unit="1",
+        )
+        self.ops_counter = meter.create_counter(
+            name="rsc.audit.operations",
+            description="Count of audit lifecycle & installer review operations",
+            unit="1",
+        )
+        self.media_bytes_counter = meter.create_counter(
+            name="rsc.media.upload_bytes",
+            description="Total uploaded media payload bytes by kind",
+            unit="By",
+        )
+        self.llm_cost_counter = meter.create_counter(
+            name="rsc.llm.estimated_cost_eur",
+            description="Estimated cumulative Gemini API cost in EUR",
+            unit="EUR",
+        )
+        self.property_intel_latency_hist = meter.create_histogram(
+            name="rsc.property_intel.duration_ms",
+            description="Geospatial/cadastre/LoD2/PVGIS property enrichment latency",
+            unit="ms",
+        )
+        self.scene3d_latency_hist = meter.create_histogram(
+            name="rsc.scene3d.duration_ms",
+            description="3D Gaussian Splatting reconstruction latency",
+            unit="ms",
+        )
+        self.verify_latency_hist = meter.create_histogram(
+            name="rsc.verify.duration_ms",
+            description="Vonage Verify 2FA API latency",
+            unit="ms",
+        )
+        self.vision_issues_counter = meter.create_counter(
+            name="rsc.vision.issues",
+            description="Count of detected homeowner photo quality/target defects",
+            unit="1",
+        )
+        self.ops_counter = meter.create_counter(
+            name="rsc.audit.operations",
+            description="Count of backoffice installer lifecycle actions (decisions, dismissals, overrides, exports)",
+            unit="1",
+        )
+        self.media_bytes_counter = meter.create_counter(
+            name="rsc.media.upload_bytes",
+            description="Uploaded photo and voice memo payload size in bytes",
+            unit="By",
+        )
+        self.llm_cost_counter = meter.create_counter(
+            name="rsc.llm.estimated_cost_eur",
+            description="Estimated Gemini API cost in EUR",
+            unit="EUR",
+        )
 
     def _instrument_fastapi_locked(self, app: Any) -> None:
         app_id = id(app)
@@ -915,6 +1343,13 @@ class _TelemetryRuntime:
         self.llm_latency_hist = None
         self.vision_latency_hist = None
         self.voice_latency_hist = None
+        self.property_intel_latency_hist = None
+        self.scene3d_latency_hist = None
+        self.verify_latency_hist = None
+        self.vision_issues_counter = None
+        self.ops_counter = None
+        self.media_bytes_counter = None
+        self.llm_cost_counter = None
         self._instrumented_apps.clear()
         self.initialized = False
 
@@ -993,7 +1428,10 @@ def record_llm_metrics(
     status: str = "ok",
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    audit_id: str = "",
+    point_id: str = "",
 ) -> None:
+    cost_eur = estimate_llm_cost_eur(model, input_tokens, output_tokens) if status == "ok" else 0.0
     _ANALYTICS.record_llm(
         model=model,
         operation=operation,
@@ -1001,6 +1439,7 @@ def record_llm_metrics(
         status=status,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        estimated_cost_eur=cost_eur,
     )
     if _RUNTIME.llm_latency_hist is not None:
         try:
@@ -1036,6 +1475,29 @@ def record_llm_metrics(
                 )
         except Exception:
             pass
+    if cost_eur > 0 and _RUNTIME.llm_cost_counter is not None:
+        try:
+            _RUNTIME.llm_cost_counter.add(
+                float(cost_eur),
+                attributes={"gen_ai.request.model": model, "llm.operation": operation},
+            )
+        except Exception:
+            pass
+    if _RUNTIME.sql_writer is not None:
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="llm",
+            provider="gemini",
+            operation=operation,
+            model=model,
+            status=status,
+            cached=False,
+            duration_ms=duration_ms,
+            input_tokens=int(input_tokens or 0),
+            output_tokens=int(output_tokens or 0),
+            estimated_cost_eur=cost_eur,
+            audit_id=audit_id,
+            point_id=point_id,
+        )
 
 
 def record_vision_metrics(
@@ -1045,12 +1507,20 @@ def record_vision_metrics(
     cached: bool,
     clear: bool,
     on_target: bool,
+    short_circuit: bool = False,
+    fallback: bool = False,
+    issues: list[str] | None = None,
+    audit_id: str = "",
+    model: str = "",
 ) -> None:
     _ANALYTICS.record_vision(
         duration_ms=duration_ms,
         cached=cached,
         clear=clear,
         on_target=on_target,
+        short_circuit=short_circuit,
+        fallback=fallback,
+        issues=issues,
     )
     if _RUNTIME.vision_latency_hist is not None:
         try:
@@ -1061,10 +1531,44 @@ def record_vision_metrics(
                     "vision.cached": cached,
                     "vision.clear": clear,
                     "vision.on_target": on_target,
+                    "vision.short_circuit": short_circuit,
+                    "vision.fallback": fallback,
                 },
             )
         except Exception:
             pass
+    if issues and _RUNTIME.vision_issues_counter is not None:
+        for issue in issues:
+            norm = str(issue).strip().lower()
+            if not norm:
+                continue
+            try:
+                _RUNTIME.vision_issues_counter.add(
+                    1,
+                    attributes={"vision.issue": norm, "point.id": point_id},
+                )
+            except Exception:
+                pass
+    if _RUNTIME.sql_writer is not None:
+        vis_status = "fallback" if fallback else ("ok" if clear and on_target else "needs_retake")
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="vision",
+            provider="opencv_gate" if short_circuit else "gemini_vision",
+            operation="inspect_photo",
+            model=model,
+            status=vis_status,
+            cached=cached,
+            duration_ms=duration_ms,
+            audit_id=audit_id,
+            point_id=point_id,
+            metadata={
+                "clear": clear,
+                "on_target": on_target,
+                "short_circuit": short_circuit,
+                "fallback": fallback,
+                "issues": list(issues or ()),
+            },
+        )
 
 
 def record_voice_metrics(
@@ -1074,12 +1578,27 @@ def record_voice_metrics(
     duration_ms: float,
     status: str = "ok",
     cached: bool = False,
+    audio_duration_s: float | None = None,
+    text_chars: int | None = None,
+    audit_id: str = "",
 ) -> None:
+    cost_eur = (
+        estimate_voice_cost_eur(
+            operation=operation,
+            cached=cached,
+            audio_duration_s=audio_duration_s,
+            text_chars=text_chars,
+        )
+        if status == "ok"
+        else 0.0
+    )
     _ANALYTICS.record_voice(
         operation=operation,
         duration_ms=duration_ms,
         status=status,
         cached=cached,
+        audio_duration_s=audio_duration_s,
+        estimated_cost_eur=cost_eur,
     )
     if _RUNTIME.voice_latency_hist is not None:
         try:
@@ -1094,6 +1613,285 @@ def record_voice_metrics(
             )
         except Exception:
             pass
+    if _RUNTIME.sql_writer is not None:
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="voice",
+            provider=provider,
+            operation=operation,
+            status=status,
+            cached=cached,
+            duration_ms=duration_ms,
+            estimated_cost_eur=cost_eur,
+            audit_id=audit_id,
+            metadata={
+                "audio_duration_s": audio_duration_s,
+                "text_chars": text_chars,
+            },
+        )
+
+
+def record_property_intel_metrics(
+    *,
+    status: str,
+    duration_ms: float,
+    data_sources: list[str] | None = None,
+    error_sources: list[str] | None = None,
+    audit_id: str = "",
+    estimated_pv_kwp: float | None = None,
+    pitch_assumed: bool | None = None,
+) -> None:
+    """Record geospatial/solar enrichment (ALKIS/LoD2/PVGIS/WMS) latency, source hits, and errors."""
+    sources_list = list(data_sources or ())
+    errors_list = list(error_sources or ())
+    _ANALYTICS.record_property_intel(
+        status=status,
+        duration_ms=duration_ms,
+        data_sources=sources_list,
+        error_sources=errors_list,
+    )
+    if _RUNTIME.property_intel_latency_hist is not None:
+        try:
+            _RUNTIME.property_intel_latency_hist.record(
+                float(duration_ms),
+                attributes={
+                    "property_intel.status": status,
+                    "property_intel.sources_count": len(sources_list),
+                    "property_intel.errors_count": len(errors_list),
+                },
+            )
+        except Exception:
+            pass
+    if _RUNTIME.sql_writer is not None:
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="property_intel",
+            provider="geospatial_pipeline",
+            operation="enrich",
+            status=status,
+            duration_ms=duration_ms,
+            audit_id=audit_id,
+            metadata={
+                "data_sources": sources_list,
+                "error_sources": errors_list,
+                "estimated_pv_kwp": estimated_pv_kwp,
+                "pitch_assumed": pitch_assumed,
+            },
+        )
+    emit_analytics_event(
+        "property_intel_enriched",
+        audit_id=audit_id or "property_lookup",
+        latency_ms=duration_ms,
+        outcome="ok" if status == "ready" else status,
+        payload={
+            "status": status,
+            "sources_count": len(sources_list),
+            "data_sources": sources_list,
+            "error_sources": errors_list,
+            "estimated_pv_kwp": estimated_pv_kwp,
+            "pitch_assumed": pitch_assumed,
+        },
+    )
+
+
+def record_scene3d_metrics(
+    *,
+    event: str,
+    execution_mode: str,
+    audit_id: str,
+    job_id: str = "",
+    preset: str = "",
+    duration_ms: float | None = None,
+    gaussian_count: int | None = None,
+    file_size_bytes: int | None = None,
+    status: str = "ok",
+    error: str | None = None,
+) -> None:
+    """Record 3D Gaussian Splatting pipeline lifecycle events and reconstruction timings."""
+    _ANALYTICS.record_scene3d(
+        event=event,
+        execution_mode=execution_mode,
+        duration_ms=duration_ms,
+    )
+    if duration_ms is not None and duration_ms > 0 and _RUNTIME.scene3d_latency_hist is not None:
+        try:
+            _RUNTIME.scene3d_latency_hist.record(
+                float(duration_ms),
+                attributes={
+                    "scene3d.event": event,
+                    "scene3d.mode": execution_mode,
+                    "scene3d.preset": preset,
+                    "status": status,
+                },
+            )
+        except Exception:
+            pass
+    if _RUNTIME.sql_writer is not None:
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="scene3d",
+            provider=execution_mode or "local_demo",
+            operation=event,
+            model=preset,
+            status=status,
+            duration_ms=float(duration_ms or 0.0),
+            audit_id=audit_id,
+            metadata={
+                "job_id": job_id,
+                "gaussian_count": gaussian_count,
+                "file_size_bytes": file_size_bytes,
+                "error": error[:200] if error else None,
+            },
+        )
+    emit_analytics_event(
+        f"scene3d.{event}",
+        audit_id=audit_id,
+        latency_ms=duration_ms,
+        outcome=status,
+        payload={
+            "job_id": job_id,
+            "execution_mode": execution_mode,
+            "preset": preset,
+            "gaussian_count": gaussian_count,
+            "file_size_bytes": file_size_bytes,
+            "error": error[:200] if error else None,
+        },
+    )
+
+
+def record_verify_metrics(
+    *,
+    operation: str,
+    duration_ms: float,
+    status: str = "ok",
+    provider: str = "vonage",
+    http_status: int | None = None,
+) -> None:
+    """Record Vonage Verify 2FA API upstream latency and error/outcome breakdown."""
+    _ANALYTICS.record_verify(
+        operation=operation,
+        duration_ms=duration_ms,
+        status=status,
+    )
+    if _RUNTIME.verify_latency_hist is not None:
+        try:
+            _RUNTIME.verify_latency_hist.record(
+                float(duration_ms),
+                attributes={
+                    "verify.provider": provider,
+                    "verify.operation": operation,
+                    "status": status,
+                },
+            )
+        except Exception:
+            pass
+    if _RUNTIME.sql_writer is not None:
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="verify",
+            provider=provider,
+            operation=operation,
+            status=status,
+            duration_ms=duration_ms,
+            metadata={"http_status": http_status},
+        )
+
+
+def record_tavily_metrics(
+    *,
+    flag_id: str,
+    duration_ms: float,
+    status: str = "ok",
+    cached: bool = False,
+) -> None:
+    """Record Tavily regulatory guidance search latency and cache hit rate."""
+    if _RUNTIME.sql_writer is not None:
+        _RUNTIME.sql_writer.enqueue_ai_metric(
+            subsystem="guidance",
+            provider="tavily",
+            operation="search",
+            status=status,
+            cached=cached,
+            duration_ms=duration_ms,
+            metadata={"flag_id": flag_id},
+        )
+
+
+def record_media_upload_metrics(
+    *,
+    kind: str,
+    size_bytes: int,
+    audit_id: str = "",
+    uploaded_by: str = "",
+    role: str = "",
+) -> None:
+    """Record media upload volume (count & bytes) by media kind."""
+    _ANALYTICS.record_media_upload(kind=kind, size_bytes=size_bytes)
+    if _RUNTIME.media_bytes_counter is not None:
+        try:
+            _RUNTIME.media_bytes_counter.add(
+                max(0, int(size_bytes)),
+                attributes={"media.kind": kind or "other", "media.uploaded_by": uploaded_by or "unknown"},
+            )
+        except Exception:
+            pass
+    emit_analytics_event(
+        "media_uploaded",
+        audit_id=audit_id or "unassigned",
+        payload={
+            "kind": kind,
+            "size_bytes": max(0, int(size_bytes)),
+            "uploaded_by": uploaded_by,
+            "role": role,
+        },
+    )
+
+
+def record_audit_lifecycle_event(
+    action: str,
+    *,
+    audit_id: str,
+    choice: str | None = None,
+    flag_id: str | None = None,
+    channel: str | None = None,
+    decision_age_s: float | None = None,
+    point_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    """Record an installer/backoffice audit workflow action (decision, dismissal, override, export)."""
+    _ANALYTICS.record_audit_lifecycle(
+        action=action,
+        choice=choice,
+        flag_id=flag_id,
+        channel=channel,
+        decision_age_s=decision_age_s,
+    )
+    if _RUNTIME.ops_counter is not None:
+        try:
+            attrs: dict[str, Any] = {"audit.action": action}
+            if choice:
+                attrs["audit.choice"] = choice
+            if channel:
+                attrs["audit.channel"] = channel
+            _RUNTIME.ops_counter.add(1, attributes=attrs)
+        except Exception:
+            pass
+    ev_payload: dict[str, Any] = dict(payload or {})
+    if choice:
+        ev_payload.setdefault("choice", choice)
+    if flag_id:
+        ev_payload.setdefault("flag_id", flag_id)
+    if channel:
+        ev_payload.setdefault("channel", channel)
+    if decision_age_s is not None:
+        ev_payload.setdefault("decision_age_s", round(float(decision_age_s), 1))
+    emit_analytics_event(
+        action,
+        audit_id=audit_id,
+        point_id=point_id,
+        payload=ev_payload,
+    )
+
+
+def record_ws_presence_metrics(*, connected: bool, active_count: int) -> None:
+    """Track live homeowner WebSocket presence counts."""
+    _ANALYTICS.record_ws_presence(connected=connected, active_count=active_count)
 
 
 def _flatten_safe_attrs(payload: dict[str, Any] | None) -> dict[str, str | int | float | bool]:
@@ -1303,8 +2101,13 @@ def _query_clickhouse_sql_overview(cfg: TelemetryConfig) -> dict[str, Any] | Non
                 SELECT
                     count() AS total_events,
                     countIf(category = 'security') AS security_events,
-                    quantile(0.50)(latency_ms) AS p50_ms,
-                    quantile(0.95)(latency_ms) AS p95_ms
+                    quantileIf(0.50)(latency_ms, latency_ms > 0) AS p50_ms,
+                    quantileIf(0.95)(latency_ms, latency_ms > 0) AS p95_ms,
+                    countIf(
+                        NOT startsWith(audit_id, 'aud_sim_')
+                        AND NOT startsWith(audit_id, 'aud_test_')
+                        AND NOT startsWith(audit_id, 'aud_edge_')
+                    ) AS non_test_events
                 FROM rsc_events
                 WHERE ts >= now() - INTERVAL 24 HOUR
                 """
@@ -1327,17 +2130,56 @@ def _query_clickhouse_sql_overview(cfg: TelemetryConfig) -> dict[str, Any] | Non
                 LIMIT 30
                 """
             ).result_rows
+            ai_metrics_24h: dict[str, Any] = {}
+            try:
+                ai_rows = client.query(
+                    """
+                    SELECT
+                        subsystem,
+                        count() AS calls,
+                        countIf(status != 'ok') AS errors,
+                        sum(cached) AS cache_hits,
+                        sum(input_tokens) AS in_tokens,
+                        sum(output_tokens) AS out_tokens,
+                        round(sum(estimated_cost_eur), 6) AS cost_eur,
+                        quantileIf(0.50)(duration_ms, duration_ms > 0) AS p50_ms,
+                        quantileIf(0.95)(duration_ms, duration_ms > 0) AS p95_ms
+                    FROM rsc_ai_metrics
+                    WHERE ts >= now() - INTERVAL 24 HOUR
+                    GROUP BY subsystem
+                    ORDER BY calls DESC
+                    """
+                ).result_rows
+                for r in ai_rows:
+                    p50_v = round(float(r[7]), 1) if r[7] is not None and not math.isnan(float(r[7])) else None
+                    p95_v = round(float(r[8]), 1) if r[8] is not None and not math.isnan(float(r[8])) else None
+                    ai_metrics_24h[str(r[0])] = {
+                        "calls": int(r[1] or 0),
+                        "errors": int(r[2] or 0),
+                        "cache_hits": int(r[3] or 0),
+                        "input_tokens": int(r[4] or 0),
+                        "output_tokens": int(r[5] or 0),
+                        "estimated_cost_eur": float(r[6] or 0.0),
+                        "p50_ms": p50_v,
+                        "p95_ms": p95_v,
+                    }
+            except Exception:
+                ai_metrics_24h = {}
         finally:
             client.close()
 
-        total_events, security_events, p50_ms, p95_ms = agg_rows[0] if agg_rows else (0, 0, None, None)
+        row0 = agg_rows[0] if agg_rows else (0, 0, None, None, 0)
+        total_events, security_events, p50_ms, p95_ms = row0[0], row0[1], row0[2], row0[3]
+        non_test_events = row0[4] if len(row0) > 4 else total_events
         return {
             "window": "24h",
             "total_events": int(total_events or 0),
+            "non_test_events": int(non_test_events or 0),
             "security_events": int(security_events or 0),
             "p50_ms": round(float(p50_ms), 1) if p50_ms is not None and not math.isnan(float(p50_ms)) else None,
             "p95_ms": round(float(p95_ms), 1) if p95_ms is not None and not math.isnan(float(p95_ms)) else None,
             "events_by_type": {str(r[0]): int(r[1]) for r in by_type_rows},
+            "ai_metrics_by_subsystem": ai_metrics_24h,
             "recent_events": [
                 {
                     "ts": str(r[0]),

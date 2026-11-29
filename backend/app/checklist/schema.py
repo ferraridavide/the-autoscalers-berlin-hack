@@ -988,3 +988,44 @@ def mirror_filled_items(
                 note=f"Automatically mirrored from {src_id}.",
             )
     return updated
+
+
+def apply_mirrored_items_to_points(
+    point_checks: dict[str, Any],
+    mirrored: dict[str, FilledItem],
+    points_by_id: dict[str, Any],
+    mirror_map: dict[str, list[str]],
+) -> set[str]:
+    """Propagate mirrored items back onto PointCheck objects, even if target point started empty.
+
+    Returns the set of point_ids whose ``items`` dict was modified.
+    """
+    owner_by_item: dict[str, str] = {
+        iid: pid for pid, pt in points_by_id.items() for iid in getattr(pt, "item_ids", ())
+    }
+    mutated_pids: set[str] = set()
+
+    # 1. Populate declared item_ids & existing items on every point (even when pc.items started empty)
+    for pid, pc in point_checks.items():
+        pt_def = points_by_id.get(pid)
+        candidate_iids = list(
+            dict.fromkeys([*(getattr(pt_def, "item_ids", ()) if pt_def else ()), *pc.items.keys()])
+        )
+        for iid in candidate_iids:
+            if iid in mirrored and pc.items.get(iid) != mirrored[iid]:
+                pc.items[iid] = mirrored[iid]
+                mutated_pids.add(pid)
+
+    # 2. Propagate mirror targets whose item_id is not explicitly listed in points.yaml
+    for pid, pc in point_checks.items():
+        for src_id in list(pc.items.keys()):
+            for dst_id in mirror_map.get(src_id, ()):
+                if dst_id not in mirrored:
+                    continue
+                target_pid = owner_by_item.get(dst_id, pid)
+                target_pc = point_checks.get(target_pid)
+                if target_pc is not None and target_pc.items.get(dst_id) != mirrored[dst_id]:
+                    target_pc.items[dst_id] = mirrored[dst_id]
+                    mutated_pids.add(target_pid)
+
+    return mutated_pids

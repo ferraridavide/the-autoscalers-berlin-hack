@@ -24,6 +24,8 @@ import asyncio
 import logging
 import math
 import os
+import re
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -38,6 +40,7 @@ from app.models import (
     SolarPotential,
     utc_now,
 )
+from app.telemetry import get_tracer, record_property_intel_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -558,6 +561,26 @@ def build_agent_context_summary(metadata: PropertyMetadata) -> str:
 # ---------------------------------------------------------------------------
 
 
+_RE_QUERY_SECRET = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|secret)=)[^&\s'\"\\)]+"
+)
+_RE_GOOGLE_API_KEY = re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b")
+
+
+def _sanitize_upstream_error(exc: BaseException) -> str:
+    """Format upstream HTTP/network errors without leaking query strings or API keys."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        url = exc.request.url
+        return f"HTTP {exc.response.status_code} {exc.response.reason_phrase} ({url.host}{url.path})"
+    if isinstance(exc, httpx.RequestError):
+        req = getattr(exc, "request", None)
+        host = req.url.host if req is not None else "upstream"
+        return f"{type(exc).__name__} contacting {host}"
+    text = _RE_QUERY_SECRET.sub(r"\1[REDACTED]", str(exc))
+    text = _RE_GOOGLE_API_KEY.sub("[REDACTED_API_KEY]", text)
+    return text
+
+
 class LivePropertyIntelService:
     """Async geospatial + cadastre + 3D LoD2 roof + satellite orthophoto + solar enrichment service."""
 
@@ -586,216 +609,260 @@ class LivePropertyIntelService:
         flat_footprint_m2: float | None = None,
         fetch_imagery: bool = True,
     ) -> PropertyEnrichmentResult:
+        tracer = get_tracer("app.services.property_intel")
+        t0 = time.perf_counter()
         errors: list[str] = []
+        error_sources: list[str] = []
         data_sources: list[str] = []
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(self._timeout),
-            headers={"User-Agent": USER_AGENT},
-            follow_redirects=True,
-        ) as client:
-            location: GeoLocation | None = None
-            if latitude is not None and longitude is not None:
-                location = GeoLocation(
-                    latitude=latitude,
-                    longitude=longitude,
-                    formatted_address=address,
-                    geocoder_source="provided",
-                )
-            else:
-                try:
-                    location = await self._geocode_nominatim(client, address)
-                    if location is not None:
-                        data_sources.append("osm_nominatim")
-                except Exception as exc:
-                    logger.warning("Nominatim geocoding failed for %r: %s", address, exc)
-                    errors.append(f"Geocoding failed: {exc}")
+        with tracer.start_as_current_span("property_intel.enrich") as span:
+            span.set_attribute("property.has_coords", latitude is not None and longitude is not None)
+            span.set_attribute("property.fetch_imagery", fetch_imagery)
 
-            if location is None:
-                meta = PropertyMetadata(
-                    status="failed",
-                    data_sources=data_sources,
-                    errors=errors or [f"Could not geocode address: {address}"],
-                    enriched_at=utc_now(),
-                )
-                meta = recompute_roof_and_solar_metrics(meta)
-                return PropertyEnrichmentResult(metadata=meta, imagery_fetch=None)
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(self._timeout),
+                headers={"User-Agent": USER_AGENT},
+                follow_redirects=True,
+            ) as client:
+                location: GeoLocation | None = None
+                if latitude is not None and longitude is not None:
+                    location = GeoLocation(
+                        latitude=latitude,
+                        longitude=longitude,
+                        formatted_address=address,
+                        geocoder_source="provided",
+                    )
+                else:
+                    try:
+                        location = await self._geocode_nominatim(client, address)
+                        if location is not None:
+                            data_sources.append("osm_nominatim")
+                    except Exception as exc:
+                        safe_err = _sanitize_upstream_error(exc)
+                        logger.warning("Nominatim geocoding failed for %r: %s", address, safe_err)
+                        errors.append(f"Geocoding failed: {safe_err}")
+                        error_sources.append("osm_nominatim")
 
-            lat, lon = location.latitude, location.longitude
+                if location is None:
+                    meta = PropertyMetadata(
+                        status="failed",
+                        data_sources=data_sources,
+                        errors=errors or [f"Could not geocode address: {address}"],
+                        enriched_at=utc_now(),
+                    )
+                    meta = recompute_roof_and_solar_metrics(meta)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    span.set_attribute("property.status", "failed")
+                    record_property_intel_metrics(
+                        status="failed",
+                        duration_ms=elapsed_ms,
+                        data_sources=data_sources,
+                        error_sources=error_sources or ["osm_nominatim"],
+                    )
+                    return PropertyEnrichmentResult(metadata=meta, imagery_fetch=None)
 
-            tasks: list[Any] = [
-                self._fetch_pvgis(client, lat, lon),
-                self._fetch_cadastre_footprint(client, lat, lon),
-                self._fetch_berlin_building_heights(client, lat, lon),
-                self._fetch_lod2_roof_surfaces(client, lat, lon),
-                self._fetch_google_solar(client, lat, lon)
-                if self._google_solar_api_key
-                else _noop_none(),
-                self._fetch_satellite_imagery(client, lat, lon)
-                if fetch_imagery
-                else _noop_none(),
-            ]
-            (
-                pvgis_res,
-                cadastre_res,
-                heights_res,
-                lod2_res,
-                google_res,
-                imagery_res,
-            ) = await asyncio.gather(*tasks, return_exceptions=True)
+                lat, lon = location.latitude, location.longitude
 
-        roof = RoofAnalysis()
-        solar = SolarPotential()
-        imagery_fetch: ImageryFetchResult | None = None
+                tasks: list[Any] = [
+                    self._fetch_pvgis(client, lat, lon),
+                    self._fetch_cadastre_footprint(client, lat, lon),
+                    self._fetch_berlin_building_heights(client, lat, lon),
+                    self._fetch_lod2_roof_surfaces(client, lat, lon),
+                    self._fetch_google_solar(client, lat, lon)
+                    if self._google_solar_api_key
+                    else _noop_none(),
+                    self._fetch_satellite_imagery(client, lat, lon)
+                    if fetch_imagery
+                    else _noop_none(),
+                ]
+                (
+                    pvgis_res,
+                    cadastre_res,
+                    heights_res,
+                    lod2_res,
+                    google_res,
+                    imagery_res,
+                ) = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 1. Process cadastre footprint (Berlin ALKIS Open Data)
-        if isinstance(cadastre_res, Exception):
-            logger.warning("Cadastre lookup failed: %s", cadastre_res)
-            errors.append(f"Cadastre lookup failed: {cadastre_res}")
-        elif isinstance(cadastre_res, dict):
-            data_sources.append(cadastre_res["source"])
-            roof.flat_footprint_m2 = cadastre_res.get("flat_footprint_m2")
-            roof.footprint_polygon = cadastre_res.get("footprint_polygon", [])
-            roof.dominant_azimuth_deg = cadastre_res.get("dominant_azimuth_deg")
-            roof.building_function = cadastre_res.get("building_function")
-            roof.floors_above_ground = cadastre_res.get("floors_above_ground")
-            roof.nearest_neighbour_m = cadastre_res.get("nearest_neighbour_m")
-            roof.cadastre_id = cadastre_res.get("cadastre_id")
+            roof = RoofAnalysis()
+            solar = SolarPotential()
+            imagery_fetch: ImageryFetchResult | None = None
 
-        # 2. Process Berlin Official Building Heights & Roof Shape WFS (Open Data)
-        heights_matched_cadastre = False
-        if isinstance(heights_res, Exception):
-            logger.warning("Berlin building heights lookup failed: %s", heights_res)
-            errors.append(f"Berlin building heights lookup failed: {heights_res}")
-        elif isinstance(heights_res, dict):
-            chosen_h = _select_height_candidate(heights_res, preferred_gmlid=roof.cadastre_id)
-            if chosen_h is not None:
-                data_sources.append("berlin_gdi_ua_gebaeudehoehen")
-                heights_matched_cadastre = bool(
-                    roof.cadastre_id and chosen_h.get("gml_id") == roof.cadastre_id
-                )
-                if chosen_h.get("roof_shape"):
-                    roof.roof_shape = chosen_h["roof_shape"]
-                if chosen_h.get("building_height_m") is not None:
-                    roof.building_height_m = chosen_h["building_height_m"]
-                if roof.cadastre_id is None and chosen_h.get("gml_id"):
-                    roof.cadastre_id = chosen_h["gml_id"]
-                if roof.flat_footprint_m2 is None and chosen_h.get("flat_footprint_m2"):
-                    roof.flat_footprint_m2 = chosen_h["flat_footprint_m2"]
-                if roof.floors_above_ground is None and chosen_h.get("floors_above_ground") is not None:
-                    roof.floors_above_ground = chosen_h["floors_above_ground"]
-                if not roof.building_function and chosen_h.get("building_function"):
-                    roof.building_function = chosen_h["building_function"]
+            # 1. Process cadastre footprint (Berlin ALKIS Open Data)
+            if isinstance(cadastre_res, Exception):
+                safe_err = _sanitize_upstream_error(cadastre_res)
+                logger.warning("Cadastre lookup failed: %s", safe_err)
+                errors.append(f"Cadastre lookup failed: {safe_err}")
+                error_sources.append("berlin_alkis")
+            elif isinstance(cadastre_res, dict):
+                data_sources.append(cadastre_res["source"])
+                roof.flat_footprint_m2 = cadastre_res.get("flat_footprint_m2")
+                roof.footprint_polygon = cadastre_res.get("footprint_polygon", [])
+                roof.dominant_azimuth_deg = cadastre_res.get("dominant_azimuth_deg")
+                roof.building_function = cadastre_res.get("building_function")
+                roof.floors_above_ground = cadastre_res.get("floors_above_ground")
+                roof.nearest_neighbour_m = cadastre_res.get("nearest_neighbour_m")
+                roof.cadastre_id = cadastre_res.get("cadastre_id")
 
-        # 3. Process German 3D LoD2 Roof Surfaces (Free official state LoD2 via Lodapi)
-        if isinstance(lod2_res, Exception):
-            logger.warning("German LoD2 3D roof lookup failed: %s", lod2_res)
-            errors.append(f"LoD2 3D roof lookup failed: {lod2_res}")
-        elif isinstance(lod2_res, dict):
-            chosen_lod2 = _select_lod2_building(lod2_res, preferred_gmlid=roof.cadastre_id)
-            if chosen_lod2 is not None:
-                data_sources.append("germany_lod2_3d_roof")
-                lod2_matched_cadastre = bool(
-                    roof.cadastre_id and chosen_lod2.get("gmlid") == roof.cadastre_id
-                )
-                if chosen_lod2.get("segments"):
-                    roof.segments = chosen_lod2["segments"]
-                if chosen_lod2.get("roof_pitch_deg") is not None:
-                    roof.roof_pitch_deg = chosen_lod2["roof_pitch_deg"]
+            # 2. Process Berlin Official Building Heights & Roof Shape WFS (Open Data)
+            heights_matched_cadastre = False
+            if isinstance(heights_res, Exception):
+                safe_err = _sanitize_upstream_error(heights_res)
+                logger.warning("Berlin building heights lookup failed: %s", safe_err)
+                errors.append(f"Berlin building heights lookup failed: {safe_err}")
+                error_sources.append("berlin_gdi_ua_gebaeudehoehen")
+            elif isinstance(heights_res, dict):
+                chosen_h = _select_height_candidate(heights_res, preferred_gmlid=roof.cadastre_id)
+                if chosen_h is not None:
+                    data_sources.append("berlin_gdi_ua_gebaeudehoehen")
+                    heights_matched_cadastre = bool(
+                        roof.cadastre_id and chosen_h.get("gml_id") == roof.cadastre_id
+                    )
+                    if chosen_h.get("roof_shape"):
+                        roof.roof_shape = chosen_h["roof_shape"]
+                    if chosen_h.get("building_height_m") is not None:
+                        roof.building_height_m = chosen_h["building_height_m"]
+                    if roof.cadastre_id is None and chosen_h.get("gml_id"):
+                        roof.cadastre_id = chosen_h["gml_id"]
+                    if roof.flat_footprint_m2 is None and chosen_h.get("flat_footprint_m2"):
+                        roof.flat_footprint_m2 = chosen_h["flat_footprint_m2"]
+                    if roof.floors_above_ground is None and chosen_h.get("floors_above_ground") is not None:
+                        roof.floors_above_ground = chosen_h["floors_above_ground"]
+                    if not roof.building_function and chosen_h.get("building_function"):
+                        roof.building_function = chosen_h["building_function"]
+
+            # 3. Process German 3D LoD2 Roof Surfaces (Free official state LoD2 via Lodapi)
+            if isinstance(lod2_res, Exception):
+                safe_err = _sanitize_upstream_error(lod2_res)
+                logger.warning("German LoD2 3D roof lookup failed: %s", safe_err)
+                errors.append(f"LoD2 3D roof lookup failed: {safe_err}")
+                error_sources.append("germany_lod2_3d_roof")
+            elif isinstance(lod2_res, dict):
+                chosen_lod2 = _select_lod2_building(lod2_res, preferred_gmlid=roof.cadastre_id)
+                if chosen_lod2 is not None:
+                    data_sources.append("germany_lod2_3d_roof")
+                    lod2_matched_cadastre = bool(
+                        roof.cadastre_id and chosen_lod2.get("gmlid") == roof.cadastre_id
+                    )
+                    if chosen_lod2.get("segments"):
+                        roof.segments = chosen_lod2["segments"]
+                    if chosen_lod2.get("roof_pitch_deg") is not None:
+                        roof.roof_pitch_deg = chosen_lod2["roof_pitch_deg"]
+                        roof.pitch_is_assumed = False
+                    if chosen_lod2.get("dominant_azimuth_deg") is not None:
+                        roof.dominant_azimuth_deg = chosen_lod2["dominant_azimuth_deg"]
+                    if roof.flat_footprint_m2 is None and chosen_lod2.get("flat_footprint_m2"):
+                        roof.flat_footprint_m2 = chosen_lod2["flat_footprint_m2"]
+                    if not roof.footprint_polygon and chosen_lod2.get("footprint_polygon"):
+                        roof.footprint_polygon = chosen_lod2["footprint_polygon"]
+                    if roof.cadastre_id is None and chosen_lod2.get("gmlid"):
+                        roof.cadastre_id = chosen_lod2["gmlid"]
+                    if chosen_lod2.get("roof_shape") and (
+                        roof.roof_shape is None
+                        or (lod2_matched_cadastre and not heights_matched_cadastre)
+                    ):
+                        roof.roof_shape = chosen_lod2["roof_shape"]
+                    if chosen_lod2.get("building_height_m") is not None and (
+                        roof.building_height_m is None
+                        or (lod2_matched_cadastre and not heights_matched_cadastre)
+                    ):
+                        roof.building_height_m = chosen_lod2["building_height_m"]
+                    if roof.nearest_neighbour_m is None and chosen_lod2.get("nearest_neighbour_m") is not None:
+                        roof.nearest_neighbour_m = chosen_lod2["nearest_neighbour_m"]
+
+            # 4. Process Google Solar LiDAR insights (optional, when API key configured)
+            if isinstance(google_res, Exception):
+                safe_err = _sanitize_upstream_error(google_res)
+                logger.warning("Google Solar API lookup failed: %s", safe_err)
+                errors.append(f"Google Solar lookup failed: {safe_err}")
+                error_sources.append("google_solar_api")
+            elif isinstance(google_res, dict):
+                data_sources.append("google_solar_api")
+                if google_res.get("flat_footprint_m2"):
+                    roof.flat_footprint_m2 = google_res["flat_footprint_m2"]
+                if google_res.get("roof_pitch_deg") is not None:
+                    roof.roof_pitch_deg = google_res["roof_pitch_deg"]
                     roof.pitch_is_assumed = False
-                if chosen_lod2.get("dominant_azimuth_deg") is not None:
-                    roof.dominant_azimuth_deg = chosen_lod2["dominant_azimuth_deg"]
-                if roof.flat_footprint_m2 is None and chosen_lod2.get("flat_footprint_m2"):
-                    roof.flat_footprint_m2 = chosen_lod2["flat_footprint_m2"]
-                if not roof.footprint_polygon and chosen_lod2.get("footprint_polygon"):
-                    roof.footprint_polygon = chosen_lod2["footprint_polygon"]
-                if roof.cadastre_id is None and chosen_lod2.get("gmlid"):
-                    roof.cadastre_id = chosen_lod2["gmlid"]
-                if chosen_lod2.get("roof_shape") and (
-                    roof.roof_shape is None
-                    or (lod2_matched_cadastre and not heights_matched_cadastre)
-                ):
-                    roof.roof_shape = chosen_lod2["roof_shape"]
-                if chosen_lod2.get("building_height_m") is not None and (
-                    roof.building_height_m is None
-                    or (lod2_matched_cadastre and not heights_matched_cadastre)
-                ):
-                    roof.building_height_m = chosen_lod2["building_height_m"]
-                if roof.nearest_neighbour_m is None and chosen_lod2.get("nearest_neighbour_m") is not None:
-                    roof.nearest_neighbour_m = chosen_lod2["nearest_neighbour_m"]
+                if google_res.get("dominant_azimuth_deg") is not None:
+                    roof.dominant_azimuth_deg = google_res["dominant_azimuth_deg"]
+                if google_res.get("segments"):
+                    roof.segments = google_res["segments"]
+                if google_res.get("max_panel_count") is not None:
+                    roof.max_panel_count = google_res["max_panel_count"]
 
-        # 4. Process Google Solar LiDAR insights (optional, when API key configured)
-        if isinstance(google_res, Exception):
-            logger.warning("Google Solar API lookup failed: %s", google_res)
-            errors.append(f"Google Solar lookup failed: {google_res}")
-        elif isinstance(google_res, dict):
-            data_sources.append("google_solar_api")
-            if google_res.get("flat_footprint_m2"):
-                roof.flat_footprint_m2 = google_res["flat_footprint_m2"]
-            if google_res.get("roof_pitch_deg") is not None:
-                roof.roof_pitch_deg = google_res["roof_pitch_deg"]
+            # 5. Process EU JRC PVGIS solar yield
+            if isinstance(pvgis_res, Exception):
+                safe_err = _sanitize_upstream_error(pvgis_res)
+                logger.warning("PVGIS lookup failed: %s", safe_err)
+                errors.append(f"PVGIS solar lookup failed: {safe_err}")
+                error_sources.append("eu_jrc_pvgis_v5_3")
+            elif isinstance(pvgis_res, dict):
+                data_sources.append("eu_jrc_pvgis_v5_3")
+                solar.annual_yield_kwh_per_kwp = pvgis_res.get("annual_yield_kwh_per_kwp")
+                solar.optimal_tilt_deg = pvgis_res.get("optimal_tilt_deg")
+                solar.optimal_azimuth_deg = pvgis_res.get("optimal_azimuth_deg")
+                solar.radiation_db = pvgis_res.get("radiation_db")
+                if pvgis_res.get("elevation_m") is not None and location.elevation_m is None:
+                    location.elevation_m = pvgis_res["elevation_m"]
+
+            # 6. Process satellite/orthophoto imagery
+            if isinstance(imagery_res, Exception):
+                safe_err = _sanitize_upstream_error(imagery_res)
+                logger.warning("Satellite imagery fetch failed: %s", safe_err)
+                errors.append(f"Satellite imagery failed: {safe_err}")
+                error_sources.append("satellite_imagery")
+            elif isinstance(imagery_res, ImageryFetchResult):
+                imagery_fetch = imagery_res
+                data_sources.append(imagery_res.imagery.provider)
+
+            # Apply explicit caller overrides (e.g. installer-known roof pitch or footprint)
+            manual_override = False
+            if flat_footprint_m2 is not None:
+                roof.flat_footprint_m2 = flat_footprint_m2
+                manual_override = True
+            if roof_pitch_deg is not None:
+                roof.roof_pitch_deg = roof_pitch_deg
                 roof.pitch_is_assumed = False
-            if google_res.get("dominant_azimuth_deg") is not None:
-                roof.dominant_azimuth_deg = google_res["dominant_azimuth_deg"]
-            if google_res.get("segments"):
-                roof.segments = google_res["segments"]
-            if google_res.get("max_panel_count") is not None:
-                roof.max_panel_count = google_res["max_panel_count"]
+                manual_override = True
 
-        # 5. Process EU JRC PVGIS solar yield
-        if isinstance(pvgis_res, Exception):
-            logger.warning("PVGIS lookup failed: %s", pvgis_res)
-            errors.append(f"PVGIS solar lookup failed: {pvgis_res}")
-        elif isinstance(pvgis_res, dict):
-            data_sources.append("eu_jrc_pvgis_v5_3")
-            solar.annual_yield_kwh_per_kwp = pvgis_res.get("annual_yield_kwh_per_kwp")
-            solar.optimal_tilt_deg = pvgis_res.get("optimal_tilt_deg")
-            solar.optimal_azimuth_deg = pvgis_res.get("optimal_azimuth_deg")
-            solar.radiation_db = pvgis_res.get("radiation_db")
-            if pvgis_res.get("elevation_m") is not None and location.elevation_m is None:
-                location.elevation_m = pvgis_res["elevation_m"]
+            status = "ready"
+            if errors and (
+                roof.flat_footprint_m2 is not None
+                or roof.segments
+                or solar.annual_yield_kwh_per_kwp is not None
+                or imagery_fetch is not None
+            ):
+                status = "partial"
+            elif errors and roof.flat_footprint_m2 is None and not roof.segments and imagery_fetch is None:
+                status = "partial" if location is not None else "failed"
 
-        # 6. Process satellite/orthophoto imagery
-        if isinstance(imagery_res, Exception):
-            logger.warning("Satellite imagery fetch failed: %s", imagery_res)
-            errors.append(f"Satellite imagery failed: {imagery_res}")
-        elif isinstance(imagery_res, ImageryFetchResult):
-            imagery_fetch = imagery_res
-            data_sources.append(imagery_res.imagery.provider)
-
-        # Apply explicit caller overrides (e.g. installer-known roof pitch or footprint)
-        manual_override = False
-        if flat_footprint_m2 is not None:
-            roof.flat_footprint_m2 = flat_footprint_m2
-            manual_override = True
-        if roof_pitch_deg is not None:
-            roof.roof_pitch_deg = roof_pitch_deg
-            roof.pitch_is_assumed = False
-            manual_override = True
-
-        status = "ready"
-        if errors and (
-            roof.flat_footprint_m2 is not None
-            or roof.segments
-            or solar.annual_yield_kwh_per_kwp is not None
-            or imagery_fetch is not None
-        ):
-            status = "partial"
-        elif errors and roof.flat_footprint_m2 is None and not roof.segments and imagery_fetch is None:
-            status = "partial" if location is not None else "failed"
-
-        meta = PropertyMetadata(
-            status=status,
-            location=location,
-            roof=roof,
-            solar=solar,
-            imagery=imagery_fetch.imagery if imagery_fetch else None,
-            data_sources=sorted(set(data_sources)),
-            errors=errors,
-            enriched_at=utc_now(),
-        )
-        meta = recompute_roof_and_solar_metrics(meta, prefer_segments=not manual_override)
-        return PropertyEnrichmentResult(metadata=meta, imagery_fetch=imagery_fetch)
+            unique_sources = sorted(set(data_sources))
+            meta = PropertyMetadata(
+                status=status,
+                location=location,
+                roof=roof,
+                solar=solar,
+                imagery=imagery_fetch.imagery if imagery_fetch else None,
+                data_sources=unique_sources,
+                errors=errors,
+                enriched_at=utc_now(),
+            )
+            meta = recompute_roof_and_solar_metrics(meta, prefer_segments=not manual_override)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            span.set_attribute("property.status", status)
+            span.set_attribute("property.sources_count", len(unique_sources))
+            span.set_attribute("property.errors_count", len(error_sources))
+            if meta.roof and meta.roof.estimated_pv_capacity_kwp is not None:
+                span.set_attribute("property.estimated_pv_kwp", float(meta.roof.estimated_pv_capacity_kwp))
+            record_property_intel_metrics(
+                status=status,
+                duration_ms=elapsed_ms,
+                data_sources=unique_sources,
+                error_sources=sorted(set(error_sources)),
+                estimated_pv_kwp=meta.roof.estimated_pv_capacity_kwp if meta.roof else None,
+                pitch_assumed=meta.roof.pitch_is_assumed if meta.roof else None,
+            )
+            return PropertyEnrichmentResult(metadata=meta, imagery_fetch=imagery_fetch)
 
     async def _geocode_nominatim(
         self, client: httpx.AsyncClient, address: str
@@ -1067,8 +1134,8 @@ class LivePropertyIntelService:
                 "location.latitude": lat,
                 "location.longitude": lon,
                 "requiredQuality": "LOW",
-                "key": self._google_solar_api_key,
             },
+            headers={"X-Goog-Api-Key": self._google_solar_api_key},
         )
         resp.raise_for_status()
         data = resp.json()

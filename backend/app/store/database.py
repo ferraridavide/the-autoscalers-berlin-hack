@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import secrets
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 # Monotonic schema version tracked in SQLite PRAGMA user_version.
 # Startup migrations are strictly additive/non-destructive.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 _DEPRECATED_INSTALLATION_COLUMNS: dict[str, str] = {
     "deadline_at": "",
     "mismatch_json": "{}",
@@ -66,6 +67,84 @@ OPEN_STATUSES: frozenset[str] = frozenset(
     {"pending_contact", "in_progress", "submitted", "more_requested", "call_rejected"}
 )
 CLOSED_STATUSES: frozenset[str] = frozenset({"approved", "call", "call_confirmed", "visit"})
+
+
+class ConcurrencyConflictError(RuntimeError):
+    """Raised when an optimistic-locking version check fails on an installation update."""
+
+_INSTALLATION_SORT_CLAUSES: dict[str, str] = {
+    "updated_desc": "i.updated_at DESC, i.id DESC",
+    "updated_asc": "i.updated_at ASC, i.id ASC",
+    "created_desc": "i.created_at DESC, i.id DESC",
+    "created_asc": "i.created_at ASC, i.id ASC",
+    "address_asc": "LOWER(i.address) ASC, i.updated_at DESC",
+    "address_desc": "LOWER(i.address) DESC, i.updated_at DESC",
+    "status_asc": "i.status ASC, i.updated_at DESC",
+}
+
+
+def _escape_like_pattern(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _checklist_summary_from_json(raw_json: str) -> ChecklistSummary:
+    """Compute ChecklistSummary directly from raw checklist JSON without full Pydantic hydration."""
+    data = json.loads(raw_json) if raw_json else {}
+    points = data.get("points") or {}
+    completed = 0
+    needs_more = 0
+    conflict = 0
+    skipped = 0
+    installer_todo = 0
+    pending_retakes = 0
+
+    for point in points.values():
+        verdict = point.get("verdict")
+        if verdict == "complete":
+            completed += 1
+        elif verdict == "needs_more":
+            needs_more += 1
+        elif verdict == "conflict":
+            conflict += 1
+        elif verdict == "skipped":
+            skipped += 1
+        pending_retakes += len(point.get("retake") or ())
+        for item in (point.get("items") or {}).values():
+            if item.get("status") == "installer_todo":
+                installer_todo += 1
+
+    total_override = data.get("total_points") or 0
+    total_points = max(int(total_override), len(points))
+    completed_points = max(completed, int(data.get("completed_points") or 0))
+    return ChecklistSummary(
+        total_points=total_points,
+        completed_points=completed_points,
+        needs_more_points=needs_more,
+        conflict_points=conflict,
+        skipped_points=skipped,
+        installer_todo_items=installer_todo,
+        pending_retakes=pending_retakes,
+    )
+
+
+def _flags_summary_from_json(raw_json: str) -> FlagsSummary:
+    """Compute FlagsSummary directly from raw flags JSON without full Flag model hydration."""
+    raw_flags = json.loads(raw_json) if raw_json else []
+    high = 0
+    medium = 0
+    low = 0
+    needs_site_visit = False
+    for f in raw_flags:
+        sev = f.get("severity")
+        if sev == "high":
+            high += 1
+        elif sev == "medium":
+            medium += 1
+        elif sev == "low":
+            low += 1
+        if f.get("action") == "site_visit":
+            needs_site_visit = True
+    return FlagsSummary(high=high, medium=medium, low=low, needs_site_visit=needs_site_visit)
 
 
 def _to_iso(dt: datetime) -> str:
@@ -126,6 +205,19 @@ class OtpChallengeRecord:
     expires_at: datetime
     created_at: datetime
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ServiceApiKeyRecord:
+    key_id: str
+    service_name: str
+    key_prefix: str
+    token_hash: str
+    created_at: datetime
+    updated_at: datetime
+    last_used_at: datetime | None
+    access_count: int
+    revoked_at: datetime | None
 
 
 def _hash_token(raw_token: str) -> str:
@@ -192,6 +284,27 @@ class MediaRecord:
             transcript=transcript,
             transcription_status=transcription_status,
         )
+
+
+def recompute_point_verdict(point: PointCheck) -> None:
+    """Exhaustively recompute point.verdict from all item statuses (including installer_todo)."""
+    if not point.items:
+        return
+    statuses = [it.status for it in point.items.values()]
+    if any(s == "conflict" for s in statuses):
+        point.verdict = "conflict"
+    elif any(s in ("needs_more", "installer_todo") for s in statuses):
+        point.verdict = "needs_more"
+    elif all(s in ("not_applicable", "hidden") for s in statuses):
+        point.verdict = "skipped"
+        point.missing = []
+        point.retake = []
+        point.conflicts = []
+    else:
+        point.verdict = "complete"
+        point.missing = []
+        point.retake = []
+        point.conflicts = []
 
 
 def compute_checklist_summary(
@@ -439,6 +552,21 @@ CREATE TABLE IF NOT EXISTS auth_otp_challenges (
 
 CREATE INDEX IF NOT EXISTS idx_auth_otp_phone_created
     ON auth_otp_challenges(phone_number, created_at);
+
+CREATE TABLE IF NOT EXISTS service_api_keys (
+    key_id TEXT PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_used_at TEXT,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_api_keys_active
+    ON service_api_keys(revoked_at, created_at);
 """
 
 
@@ -515,6 +643,33 @@ class SQLiteStore:
                 "ALTER TABLE installations ADD COLUMN mode TEXT NOT NULL DEFAULT 'homeowner'"
             )
 
+    def _migrate_v4_audit_export_tokens(self) -> None:
+        # Preserved as no-op migration step for databases that already advanced to v4.
+        return
+
+    def _migrate_v5_service_api_keys(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS service_api_keys (
+                key_id TEXT PRIMARY KEY,
+                service_name TEXT NOT NULL,
+                key_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_used_at TEXT,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                revoked_at TEXT
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_service_api_keys_active
+                ON service_api_keys(revoked_at, created_at)
+            """
+        )
+
     def _ensure_migrations(self) -> None:
         """Apply versioned, non-destructive additive migrations tracked by PRAGMA user_version.
 
@@ -537,6 +692,8 @@ class SQLiteStore:
                 (1, self._migrate_v1_property_metadata),
                 (2, self._migrate_v2_media_duration),
                 (3, self._migrate_v3_installation_mode),
+                (4, self._migrate_v4_audit_export_tokens),
+                (5, self._migrate_v5_service_api_keys),
             )
             for target_version, migration_fn in migrations:
                 if current_version >= target_version:
@@ -645,6 +802,21 @@ class SQLiteStore:
             ).fetchone()
             return self._row_to_homeowner(row) if row is not None else None
 
+    def get_homeowner_by_token(self, session_token: str) -> HomeownerRecord | None:
+        token = (session_token or "").strip()
+        if not token:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM homeowners WHERE session_token = ?", (token,)
+            ).fetchone()
+            if row is None:
+                return None
+            record = self._row_to_homeowner(row)
+            if not hmac.compare_digest(record.session_token, token):
+                return None
+            return record
+
     def touch_homeowner_seen(self, phone_number: str, seen_at: datetime | None = None) -> None:
         normalized = normalize_phone_number(phone_number)
         iso = _to_iso(seen_at or utc_now())
@@ -741,6 +913,69 @@ class SQLiteStore:
                 (challenge_id,),
             ).fetchone()
             return self._row_to_otp_challenge(row) if row is not None else None
+
+    def claim_otp_challenge_for_verify(
+        self,
+        challenge_id: str,
+        phone_number: str,
+        *,
+        max_attempts: int = 5,
+    ) -> tuple[str, OtpChallengeRecord | None]:
+        """Atomically transition a pending OTP challenge to 'verifying' to prevent replay races.
+
+        Returns ``(outcome, record)`` where ``outcome`` is one of:
+        ``'ok'``, ``'not_found'``, ``'already_used'``, ``'expired'``, ``'too_many_attempts'``.
+        """
+        now = utc_now()
+        now_iso = _to_iso(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM auth_otp_challenges WHERE challenge_id = ?",
+                    (challenge_id,),
+                ).fetchone()
+                if row is None or row["phone_number"] != phone_number:
+                    self._conn.execute("COMMIT")
+                    return "not_found", None
+
+                challenge = self._row_to_otp_challenge(row)
+                if challenge.status == "locked":
+                    self._conn.execute("COMMIT")
+                    return "too_many_attempts", challenge
+                if challenge.status != "pending":
+                    self._conn.execute("COMMIT")
+                    return "already_used", challenge
+                if challenge.attempts >= max_attempts:
+                    self._conn.execute(
+                        "UPDATE auth_otp_challenges SET status = 'locked', updated_at = ? WHERE challenge_id = ?",
+                        (now_iso, challenge_id),
+                    )
+                    self._conn.execute("COMMIT")
+                    return "too_many_attempts", challenge
+                if challenge.expires_at <= now:
+                    self._conn.execute(
+                        "UPDATE auth_otp_challenges SET status = 'expired', updated_at = ? WHERE challenge_id = ?",
+                        (now_iso, challenge_id),
+                    )
+                    self._conn.execute("COMMIT")
+                    return "expired", challenge
+
+                cur = self._conn.execute(
+                    """
+                    UPDATE auth_otp_challenges
+                    SET status = 'verifying', updated_at = ?
+                    WHERE challenge_id = ? AND status = 'pending'
+                    """,
+                    (now_iso, challenge_id),
+                )
+                self._conn.execute("COMMIT")
+                if cur.rowcount != 1:
+                    return "already_used", challenge
+                return "ok", challenge
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def update_otp_challenge_status(
         self,
@@ -951,6 +1186,144 @@ class SQLiteStore:
         )
 
     # ------------------------------------------------------------------
+    # Service-Level Export API Keys (one key per consuming service)
+    # ------------------------------------------------------------------
+
+    def list_service_api_keys(self, *, include_revoked: bool = False) -> list[ServiceApiKeyRecord]:
+        """List service API keys (active only by default, newest first)."""
+        with self._lock:
+            if include_revoked:
+                rows = self._conn.execute(
+                    "SELECT * FROM service_api_keys ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM service_api_keys
+                    WHERE revoked_at IS NULL
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            return [self._row_to_service_api_key(row) for row in rows]
+
+    def create_service_api_key(self, service_name: str) -> tuple[str, ServiceApiKeyRecord]:
+        """Create a new API key for an external service; returns `(raw_api_key, record)`."""
+        clean_name = service_name.strip()
+        if not clean_name:
+            raise ValueError("Service name must not be empty.")
+        now_iso = _to_iso(utc_now())
+        key_id = f"skey_{uuid4().hex[:12]}"
+        raw_key = f"rsc_svc_{secrets.token_urlsafe(28)}"
+        key_prefix = raw_key[:16]
+        token_hash = _hash_token(raw_key)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO service_api_keys (
+                    key_id, service_name, key_prefix, token_hash,
+                    created_at, updated_at, last_used_at, access_count, revoked_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL)
+                """,
+                (key_id, clean_name, key_prefix, token_hash, now_iso, now_iso),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM service_api_keys WHERE key_id = ?",
+                (key_id,),
+            ).fetchone()
+            return raw_key, self._row_to_service_api_key(row)
+
+    def rotate_service_api_key(self, key_id: str) -> tuple[str, ServiceApiKeyRecord]:
+        """Rotate an active service API key in place, immediately invalidating the previous secret."""
+        now_iso = _to_iso(utc_now())
+        raw_key = f"rsc_svc_{secrets.token_urlsafe(28)}"
+        key_prefix = raw_key[:16]
+        token_hash = _hash_token(raw_key)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM service_api_keys WHERE key_id = ? AND revoked_at IS NULL",
+                (key_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Service API key not found: {key_id}")
+            self._conn.execute(
+                """
+                UPDATE service_api_keys
+                SET key_prefix = ?,
+                    token_hash = ?,
+                    updated_at = ?,
+                    last_used_at = NULL,
+                    access_count = 0
+                WHERE key_id = ?
+                """,
+                (key_prefix, token_hash, now_iso, key_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM service_api_keys WHERE key_id = ?",
+                (key_id,),
+            ).fetchone()
+            return raw_key, self._row_to_service_api_key(row)
+
+    def revoke_service_api_key(self, key_id: str) -> bool:
+        """Revoke an active service API key."""
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE service_api_keys
+                SET revoked_at = ?, updated_at = ?
+                WHERE key_id = ? AND revoked_at IS NULL
+                """,
+                (now_iso, now_iso, key_id),
+            )
+            return cur.rowcount > 0
+
+    def validate_service_api_key(self, raw_key: str) -> ServiceApiKeyRecord | None:
+        """Validate a service API key (hashed lookup + constant-time check) and record usage."""
+        cleaned = (raw_key or "").strip()
+        if not cleaned:
+            return None
+        token_hash = _hash_token(cleaned)
+        now_iso = _to_iso(utc_now())
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM service_api_keys
+                WHERE token_hash = ? AND revoked_at IS NULL
+                """,
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if not hmac.compare_digest(row["token_hash"], token_hash):
+                return None
+            self._conn.execute(
+                """
+                UPDATE service_api_keys
+                SET last_used_at = ?, access_count = access_count + 1, updated_at = ?
+                WHERE key_id = ?
+                """,
+                (now_iso, now_iso, row["key_id"]),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM service_api_keys WHERE key_id = ?",
+                (row["key_id"],),
+            ).fetchone()
+            return self._row_to_service_api_key(updated)
+
+    def _row_to_service_api_key(self, row: sqlite3.Row) -> ServiceApiKeyRecord:
+        return ServiceApiKeyRecord(
+            key_id=row["key_id"],
+            service_name=row["service_name"],
+            key_prefix=row["key_prefix"],
+            token_hash=row["token_hash"],
+            created_at=_from_iso(row["created_at"]) or utc_now(),
+            updated_at=_from_iso(row["updated_at"]) or utc_now(),
+            last_used_at=_from_iso(row["last_used_at"]),
+            access_count=int(row["access_count"] or 0),
+            revoked_at=_from_iso(row["revoked_at"]),
+        )
+
+    # ------------------------------------------------------------------
     # Installations (Audits)
     # ------------------------------------------------------------------
 
@@ -1051,7 +1424,13 @@ class SQLiteStore:
     ) -> AuditDetail | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM installations WHERE id = ?", (audit_id,)
+                """
+                SELECT i.*, h.last_seen_at AS homeowner_last_seen_at
+                FROM installations i
+                LEFT JOIN homeowners h ON h.phone_number = i.homeowner_phone
+                WHERE i.id = ?
+                """,
+                (audit_id,),
             ).fetchone()
             if row is None:
                 return None
@@ -1062,7 +1441,13 @@ class SQLiteStore:
     ) -> AuditDetail | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM installations WHERE thread_id = ?", (thread_id,)
+                """
+                SELECT i.*, h.last_seen_at AS homeowner_last_seen_at
+                FROM installations i
+                LEFT JOIN homeowners h ON h.phone_number = i.homeowner_phone
+                WHERE i.thread_id = ?
+                """,
+                (thread_id,),
             ).fetchone()
             if row is None:
                 return None
@@ -1075,58 +1460,137 @@ class SQLiteStore:
             ).fetchone()
             return row["installer_name"] if row is not None else None
 
+    def _row_to_audit_summary(
+        self, row: sqlite3.Row, *, online_phones: set[str] | None = None
+    ) -> AuditSummary:
+        now = utc_now()
+        created_at = _from_iso(row["created_at"]) or now
+        updated_at = _from_iso(row["updated_at"]) or now
+        agent_raw = json.loads(row["agent_state_json"]) if row["agent_state_json"] else {}
+        last_turn_at = _from_iso(agent_raw.get("last_turn_at")) or updated_at
+        is_online = row["homeowner_phone"] in (online_phones or set())
+        property_metadata = (
+            PropertyMetadata.model_validate_json(row["property_metadata_json"])
+            if row["property_metadata_json"]
+            else None
+        )
+        raw_mode = row["mode"] if "mode" in row.keys() else "homeowner"
+        mode: CheckMode = raw_mode if raw_mode in ("homeowner", "bulk_upload") else "bulk_upload"
+
+        return AuditSummary(
+            audit_id=row["id"],
+            thread_id=row["thread_id"],
+            address=row["address"],
+            homeowner_name=row["homeowner_name"],
+            homeowner_phone=row["homeowner_phone"],
+            mode=mode,
+            status=row["status"],
+            session_state=AuditSessionBadge(
+                homeowner_online=is_online,
+                agent_state=agent_raw.get("state") or "queued",
+                current_point_id=agent_raw.get("current_point_id"),
+                current_point_title=agent_raw.get("current_point_title"),
+                last_activity_at=last_turn_at,
+            ),
+            checklist_summary=_checklist_summary_from_json(row["checklist_json"]),
+            flags_summary=_flags_summary_from_json(row["flags_json"]),
+            property_metadata=property_metadata,
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+
     def list_installations(
         self,
         *,
         status: str = "open",
         sort: str = "updated_desc",
         search: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
         online_phones: set[str] | None = None,
     ) -> AuditListResponse:
+        where_clauses: list[str] = []
+        params: list[Any] = []
+
+        if status == "all":
+            pass
+        elif status == "open":
+            open_list = sorted(OPEN_STATUSES)
+            placeholders = ", ".join("?" for _ in open_list)
+            where_clauses.append(f"i.status IN ({placeholders})")
+            params.extend(open_list)
+        elif status == "closed":
+            closed_list = sorted(CLOSED_STATUSES)
+            placeholders = ", ".join("?" for _ in closed_list)
+            where_clauses.append(f"i.status IN ({placeholders})")
+            params.extend(closed_list)
+        else:
+            where_clauses.append("i.status = ?")
+            params.append(status)
+
+        if search and search.strip():
+            like_needle = f"%{_escape_like_pattern(search.strip().lower())}%"
+            where_clauses.append(
+                "("
+                "LOWER(i.id) LIKE ? ESCAPE '\\' OR "
+                "LOWER(i.address) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(i.homeowner_name, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(i.homeowner_phone) LIKE ? ESCAPE '\\'"
+                ")"
+            )
+            params.extend([like_needle, like_needle, like_needle, like_needle])
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        order_sql = _INSTALLATION_SORT_CLAUSES.get(sort, _INSTALLATION_SORT_CLAUSES["updated_desc"])
+
+        limit_sql = ""
+        query_params = list(params)
+        if limit is not None:
+            limit_sql = " LIMIT ? OFFSET ?"
+            query_params.extend([max(1, int(limit)), max(0, int(offset))])
+
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM installations").fetchall()
-            all_summaries: list[AuditSummary] = []
-            counts_by_status: dict[str, int] = {}
+            count_rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM installations GROUP BY status"
+            ).fetchall()
+            counts_by_status = {str(r["status"]): int(r["cnt"]) for r in count_rows}
 
-            for row in rows:
-                detail = self._row_to_audit_detail(row, include_messages=False, online_phones=online_phones)
-                summary = to_audit_summary(detail)
-                all_summaries.append(summary)
-                counts_by_status[summary.status] = counts_by_status.get(summary.status, 0) + 1
+            if limit is not None:
+                total = int(
+                    self._conn.execute(
+                        f"SELECT COUNT(*) AS cnt FROM installations i {where_sql}",
+                        tuple(params),
+                    ).fetchone()["cnt"]
+                )
+            else:
+                total = 0
 
-        filtered: list[AuditSummary] = []
-        for item in all_summaries:
-            if status == "all":
-                pass
-            elif status == "open":
-                if item.status not in OPEN_STATUSES:
-                    continue
-            elif status == "closed":
-                if item.status not in CLOSED_STATUSES:
-                    continue
-            elif item.status != status:
-                continue
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    i.id, i.thread_id, i.address, i.homeowner_name, i.homeowner_phone,
+                    i.mode, i.status, i.checklist_json, i.agent_state_json,
+                    i.flags_json, i.property_metadata_json, i.created_at, i.updated_at,
+                    h.last_seen_at AS homeowner_last_seen_at
+                FROM installations i
+                LEFT JOIN homeowners h ON h.phone_number = i.homeowner_phone
+                {where_sql}
+                ORDER BY {order_sql}
+                {limit_sql}
+                """,
+                tuple(query_params),
+            ).fetchall()
 
-            if search and search.strip():
-                needle = search.strip().lower()
-                haystack = " ".join(
-                    [
-                        item.audit_id,
-                        item.address,
-                        item.homeowner_name or "",
-                        item.homeowner_phone,
-                    ]
-                ).lower()
-                if needle not in haystack:
-                    continue
-
-            filtered.append(item)
-
-        filtered.sort(key=lambda a: a.updated_at, reverse=True)
+            items = [
+                self._row_to_audit_summary(row, online_phones=online_phones)
+                for row in rows
+            ]
+            if limit is None:
+                total = len(items)
 
         return AuditListResponse(
-            items=filtered,
-            total=len(filtered),
+            items=items,
+            total=total,
             counts_by_status=counts_by_status,
         )
 
@@ -1136,7 +1600,13 @@ class SQLiteStore:
         normalized = normalize_phone_number(phone_number)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM installations WHERE homeowner_phone = ? ORDER BY updated_at DESC",
+                """
+                SELECT i.*, h.last_seen_at AS homeowner_last_seen_at
+                FROM installations i
+                LEFT JOIN homeowners h ON h.phone_number = i.homeowner_phone
+                WHERE i.homeowner_phone = ?
+                ORDER BY i.updated_at DESC
+                """,
                 (normalized,),
             ).fetchall()
             threads: list[ThreadSummary] = []
@@ -1160,85 +1630,110 @@ class SQLiteStore:
         unread_delta: int = 0,
         unread_reset: bool = False,
         bump_version: bool = True,
+        expected_version: int | None = None,
         online_phones: set[str] | None = None,
     ) -> AuditDetail:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM installations WHERE id = ?", (audit_id,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"Installation not found: {audit_id}")
+            started_tx = not self._conn.in_transaction
+            if started_tx:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM installations WHERE id = ?", (audit_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Installation not found: {audit_id}")
 
-            now_iso = _to_iso(utc_now())
-            next_status = status if status is not None else row["status"]
-            next_note = row["installer_note"] if installer_note is ... else installer_note
-            next_req_points = (
-                json.dumps(requested_point_ids)
-                if requested_point_ids is not None
-                else row["requested_point_ids_json"]
-            )
-            next_checklist = (
-                checklist.model_dump_json() if checklist is not None else row["checklist_json"]
-            )
-            next_agent = (
-                agent_state.model_dump_json() if agent_state is not None else row["agent_state_json"]
-            )
-            next_flags = (
-                json.dumps([f.model_dump(mode="json") for f in flags])
-                if flags is not None
-                else row["flags_json"]
-            )
-            if decision is ...:
-                next_decision = row["decision_json"]
-            elif decision is None:
-                next_decision = None
-            else:
-                next_decision = decision.model_dump_json()
+                current_version = int(row["session_version"])
+                if expected_version is not None and current_version != expected_version:
+                    raise ConcurrencyConflictError(
+                        f"Installation {audit_id} was modified concurrently "
+                        f"(expected version {expected_version}, found {current_version})."
+                    )
 
-            if property_metadata is ...:
-                next_property_meta = row["property_metadata_json"]
-            elif property_metadata is None:
-                next_property_meta = None
-            else:
-                next_property_meta = property_metadata.model_dump_json()
+                now_iso = _to_iso(utc_now())
+                next_status = status if status is not None else row["status"]
+                next_note = row["installer_note"] if installer_note is ... else installer_note
+                next_req_points = (
+                    json.dumps(requested_point_ids)
+                    if requested_point_ids is not None
+                    else row["requested_point_ids_json"]
+                )
+                next_checklist = (
+                    checklist.model_dump_json() if checklist is not None else row["checklist_json"]
+                )
+                next_agent = (
+                    agent_state.model_dump_json()
+                    if agent_state is not None
+                    else row["agent_state_json"]
+                )
+                next_flags = (
+                    json.dumps([f.model_dump(mode="json") for f in flags])
+                    if flags is not None
+                    else row["flags_json"]
+                )
+                if decision is ...:
+                    next_decision = row["decision_json"]
+                elif decision is None:
+                    next_decision = None
+                else:
+                    next_decision = decision.model_dump_json()
 
-            next_version = row["session_version"] + (1 if bump_version else 0)
-            if unread_reset:
-                next_unread = 0
-            else:
-                next_unread = max(0, row["unread_by_homeowner_count"] + unread_delta)
+                if property_metadata is ...:
+                    next_property_meta = row["property_metadata_json"]
+                elif property_metadata is None:
+                    next_property_meta = None
+                else:
+                    next_property_meta = property_metadata.model_dump_json()
 
-            self._conn.execute(
-                """
-                UPDATE installations
-                SET status = ?,
-                    installer_note = ?,
-                    requested_point_ids_json = ?,
-                    checklist_json = ?,
-                    agent_state_json = ?,
-                    flags_json = ?,
-                    decision_json = ?,
-                    property_metadata_json = ?,
-                    session_version = ?,
-                    unread_by_homeowner_count = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    next_status,
-                    next_note,
-                    next_req_points,
-                    next_checklist,
-                    next_agent,
-                    next_flags,
-                    next_decision,
-                    next_property_meta,
-                    next_version,
-                    next_unread,
-                    now_iso,
-                    audit_id,
-                ),
-            )
+                next_version = current_version + (1 if bump_version else 0)
+                if unread_reset:
+                    next_unread = 0
+                else:
+                    next_unread = max(0, row["unread_by_homeowner_count"] + unread_delta)
+
+                cur = self._conn.execute(
+                    """
+                    UPDATE installations
+                    SET status = ?,
+                        installer_note = ?,
+                        requested_point_ids_json = ?,
+                        checklist_json = ?,
+                        agent_state_json = ?,
+                        flags_json = ?,
+                        decision_json = ?,
+                        property_metadata_json = ?,
+                        session_version = ?,
+                        unread_by_homeowner_count = ?,
+                        updated_at = ?
+                    WHERE id = ? AND session_version = ?
+                    """,
+                    (
+                        next_status,
+                        next_note,
+                        next_req_points,
+                        next_checklist,
+                        next_agent,
+                        next_flags,
+                        next_decision,
+                        next_property_meta,
+                        next_version,
+                        next_unread,
+                        now_iso,
+                        audit_id,
+                        current_version,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise ConcurrencyConflictError(
+                        f"Installation {audit_id} was modified concurrently during update."
+                    )
+                if started_tx:
+                    self._conn.execute("COMMIT")
+            except Exception:
+                if started_tx and self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
             updated = self.get_installation(audit_id, online_phones=online_phones)  # type: ignore[return-value]
         self._notify_audit_changed(updated)
         return updated
@@ -1271,15 +1766,21 @@ class SQLiteStore:
                     item.source = "installer"
                     if req.note is not None:
                         item.note = req.note
-                    if point.items and all(
-                        it.status in ("complete", "not_applicable", "hidden")
-                        for it in point.items.values()
-                    ):
-                        point.verdict = "complete"
-                    elif any(it.status == "conflict" for it in point.items.values()):
-                        point.verdict = "conflict"
-                    elif any(it.status == "needs_more" for it in point.items.values()):
-                        point.verdict = "needs_more"
+                    if req.status == "complete":
+                        quote = (
+                            (req.note or "").strip()
+                            or (item.display_value or "").strip()
+                            or (str(req.value).strip() if req.value not in (None, "", []) else "")
+                        )
+                        if quote:
+                            from app.models import Evidence
+
+                            if not any(
+                                ev.type == "installer" and ev.quote == quote
+                                for ev in item.evidence
+                            ):
+                                item.evidence.append(Evidence(type="installer", quote=quote))
+                    recompute_point_verdict(point)
                     updated_point = point
                     break
 
@@ -1329,18 +1830,7 @@ class SQLiteStore:
                             touched = True
                     if not touched:
                         continue
-                    if point.items and all(
-                        it.status in ("complete", "not_applicable", "hidden")
-                        for it in point.items.values()
-                    ):
-                        point.verdict = "complete"
-                        point.retake = []
-                        point.conflicts = []
-                        point.missing = []
-                    elif any(it.status == "conflict" for it in point.items.values()):
-                        point.verdict = "conflict"
-                    elif any(it.status == "needs_more" for it in point.items.values()):
-                        point.verdict = "needs_more"
+                    recompute_point_verdict(point)
                     updated_points.append(point)
 
             summary = compute_checklist_summary(checklist.points, checklist.total_points)
@@ -1382,11 +1872,14 @@ class SQLiteStore:
         checklist.completed_points = max(summary.completed_points, checklist.completed_points)
         summary.completed_points = checklist.completed_points
 
-        ho_row = self._conn.execute(
-            "SELECT last_seen_at FROM homeowners WHERE phone_number = ?",
-            (row["homeowner_phone"],),
-        ).fetchone()
-        last_seen_at = _from_iso(ho_row["last_seen_at"]) if ho_row is not None else None
+        if "homeowner_last_seen_at" in row.keys():
+            last_seen_at = _from_iso(row["homeowner_last_seen_at"])
+        else:
+            ho_row = self._conn.execute(
+                "SELECT last_seen_at FROM homeowners WHERE phone_number = ?",
+                (row["homeowner_phone"],),
+            ).fetchone()
+            last_seen_at = _from_iso(ho_row["last_seen_at"]) if ho_row is not None else None
         is_online = row["homeowner_phone"] in (online_phones or set())
 
         session = AuditSessionState(
@@ -1477,7 +1970,12 @@ class SQLiteStore:
         """Return all installations (without message bodies) for OLAP backfill/analytics."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM installations ORDER BY created_at ASC"
+                """
+                SELECT i.*, h.last_seen_at AS homeowner_last_seen_at
+                FROM installations i
+                LEFT JOIN homeowners h ON h.phone_number = i.homeowner_phone
+                ORDER BY i.created_at ASC
+                """
             ).fetchall()
             return [
                 self._row_to_audit_detail(row, include_messages=False)

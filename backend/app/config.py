@@ -12,6 +12,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_DIR = REPO_ROOT / "state"
 DEFAULT_GRADIUM_BASE_URL = "https://eu.api.gradium.ai/api/"
 DEFAULT_VONAGE_VERIFY_BASE_URL = "https://api.nexmo.com/v2/verify"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_TIMEOUT_MS = 45_000
+DEFAULT_CORS_ALLOW_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5174",
+    "http://localhost:5175",
+    "http://127.0.0.1:5175",
+)
 
 
 @dataclass(frozen=True)
@@ -37,7 +47,15 @@ class Settings:
     auth_session_ttl_hours: int = 168
     auth_otp_cooldown_seconds: int = 30
     auth_otp_max_per_window: int = 5
+    auth_otp_max_attempts: int = 5
+    auth_otp_max_per_ip_window: int = 15
     auth_required: bool = True
+    export_api_key: str | None = None
+    gemini_fast_model: str = DEFAULT_GEMINI_MODEL
+    gemini_judge_model: str = DEFAULT_GEMINI_MODEL
+    gemini_vision_model: str = DEFAULT_GEMINI_MODEL
+    gemini_timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS
+    cors_allow_origins: tuple[str, ...] = DEFAULT_CORS_ALLOW_ORIGINS
 
     @classmethod
     def from_env(cls, data_dir: Path | None = None) -> Settings:
@@ -77,6 +95,37 @@ class Settings:
         auth_session_ttl_hours = max(1, int(os.getenv("RSC_AUTH_SESSION_TTL_HOURS", "168")))
         auth_otp_cooldown_seconds = max(0, int(os.getenv("RSC_AUTH_OTP_COOLDOWN_SECONDS", "30")))
         auth_otp_max_per_window = max(1, int(os.getenv("RSC_AUTH_OTP_MAX_PER_WINDOW", "5")))
+        auth_otp_max_attempts = max(1, int(os.getenv("RSC_AUTH_OTP_MAX_ATTEMPTS", "5")))
+        auth_otp_max_per_ip_window = max(
+            1, int(os.getenv("RSC_AUTH_OTP_MAX_PER_IP_WINDOW", "15"))
+        )
+        raw_export_api_key = os.getenv("RSC_EXPORT_API_KEY", "").strip()
+        gemini_fast_model = (
+            os.getenv("GEMINI_FAST_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        )
+        gemini_judge_model = (
+            os.getenv("GEMINI_JUDGE_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        )
+        gemini_vision_model = (
+            os.getenv("GEMINI_VISION_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+        )
+        gemini_timeout_ms = max(
+            5_000, int(os.getenv("GEMINI_TIMEOUT_MS", str(DEFAULT_GEMINI_TIMEOUT_MS)))
+        )
+        raw_cors_origins = os.getenv("CORS_ALLOW_ORIGINS", "").strip()
+        if raw_cors_origins:
+            parsed_origins = [
+                o.strip().rstrip("/")
+                for o in raw_cors_origins.split(",")
+                if o.strip() and o.strip() != "*"
+            ]
+            cors_allow_origins = tuple(dict.fromkeys(parsed_origins)) or DEFAULT_CORS_ALLOW_ORIGINS
+        else:
+            extra_origin = os.getenv("FRONTEND_ORIGIN", "").strip().rstrip("/")
+            origins_list = list(DEFAULT_CORS_ALLOW_ORIGINS)
+            if extra_origin and extra_origin != "*" and extra_origin not in origins_list:
+                origins_list.append(extra_origin)
+            cors_allow_origins = tuple(origins_list)
         return cls(
             data_dir=base_dir,
             db_path=db_path,
@@ -97,5 +146,13 @@ class Settings:
             auth_session_ttl_hours=auth_session_ttl_hours,
             auth_otp_cooldown_seconds=auth_otp_cooldown_seconds,
             auth_otp_max_per_window=auth_otp_max_per_window,
+            auth_otp_max_attempts=auth_otp_max_attempts,
+            auth_otp_max_per_ip_window=auth_otp_max_per_ip_window,
             auth_required=True,
+            export_api_key=raw_export_api_key or None,
+            gemini_fast_model=gemini_fast_model,
+            gemini_judge_model=gemini_judge_model,
+            gemini_vision_model=gemini_vision_model,
+            gemini_timeout_ms=gemini_timeout_ms,
+            cors_allow_origins=cors_allow_origins,
         )

@@ -1222,6 +1222,462 @@ def test_sqlite_migrations_are_versioned_and_non_destructive(tmp_path: Path) -> 
         store.close()
 
 
+def test_list_installations_honors_sort_pagination_and_avoids_n_plus_one(tmp_path: Path) -> None:
+    """list_installations filters/sorts/paginates in SQL with a constant number of queries."""
+    from app.store.database import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "list_test.db")
+    try:
+        a1 = store.create_installation(
+            homeowner_phone="+4915100000001",
+            address="Zedernweg 9, Berlin",
+            homeowner_name="Fam. Z",
+        )
+        a2 = store.create_installation(
+            homeowner_phone="+4915100000002",
+            address="Ahornstr. 1, Berlin",
+            homeowner_name="Fam. A",
+        )
+        a3 = store.create_installation(
+            homeowner_phone="+4915100000003",
+            address="Birkenweg 5, Berlin",
+            homeowner_name="Fam. B",
+        )
+        # Set deterministic timestamps & one closed status
+        store._conn.execute(
+            "UPDATE installations SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-11-01T10:00:00Z", "2026-11-03T10:00:00Z", a1.audit_id),
+        )
+        store._conn.execute(
+            "UPDATE installations SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-11-02T10:00:00Z", "2026-11-01T10:00:00Z", a2.audit_id),
+        )
+        store._conn.execute(
+            "UPDATE installations SET created_at = ?, updated_at = ?, status = 'approved' WHERE id = ?",
+            ("2026-11-03T10:00:00Z", "2026-11-02T10:00:00Z", a3.audit_id),
+        )
+
+        # Trace SQL queries executed during list_installations to assert zero N+1 queries
+        executed_sql: list[str] = []
+        store._conn.set_trace_callback(executed_sql.append)
+        try:
+            all_updated_desc = store.list_installations(status="all", sort="updated_desc")
+        finally:
+            store._conn.set_trace_callback(None)
+
+        # Exactly 2 queries: 1 status-counts aggregate + 1 LEFT JOIN installations/homeowners
+        assert len(executed_sql) == 2
+        assert [i.audit_id for i in all_updated_desc.items] == [a1.audit_id, a3.audit_id, a2.audit_id]
+        assert all_updated_desc.counts_by_status == {"pending_contact": 2, "approved": 1}
+
+        # Sort orders are honored explicitly
+        updated_asc = store.list_installations(status="all", sort="updated_asc")
+        assert [i.audit_id for i in updated_asc.items] == [a2.audit_id, a3.audit_id, a1.audit_id]
+
+        addr_asc = store.list_installations(status="all", sort="address_asc")
+        assert [i.audit_id for i in addr_asc.items] == [a2.audit_id, a3.audit_id, a1.audit_id]
+
+        created_desc = store.list_installations(status="all", sort="created_desc")
+        assert [i.audit_id for i in created_desc.items] == [a3.audit_id, a2.audit_id, a1.audit_id]
+
+        # Pagination returns total matching count while slicing items
+        page = store.list_installations(status="all", sort="address_asc", limit=1, offset=1)
+        assert page.total == 3
+        assert len(page.items) == 1
+        assert page.items[0].audit_id == a3.audit_id
+
+        # Search escapes SQL LIKE wildcards cleanly and matches case-insensitively
+        found = store.list_installations(status="open", search="ahorn")
+        assert [i.audit_id for i in found.items] == [a2.audit_id]
+        assert store.list_installations(status="all", search="%").total == 0
+    finally:
+        store.close()
+
+
+def test_patch_item_updates_verdict_mirrors_and_recomputes_flags(tmp_path: Path) -> None:
+    """PATCH /items recomputes installer_todo verdicts, mirrors fields, and refreshes flags."""
+    from app.config import Settings
+    from app.models import FilledItem, Observation, PhotoCheck, PhotoQuality, PointCheck
+
+    app = create_app(
+        settings=Settings(
+            data_dir=tmp_path,
+            db_path=tmp_path / "app.db",
+            media_dir=tmp_path / "media",
+            auto_enrich_property=False,
+            auth_required=False,
+        ),
+        property_service=None,
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915199988776",
+                "homeowner_name": "Fam. Patch",
+                "address": "Lindenallee 10, Berlin",
+                "enrich_property": False,
+            },
+        )
+        assert created.status_code == 201, created.text
+        audit_id = created.json()["audit_id"]
+
+        # Seed a completed point (with half-timbered photo) + mirror source without target yet
+        store = app.state.container.store
+        detail = store.get_installation(audit_id)
+        assert detail is not None
+        checklist = detail.checklist.model_copy(deep=True)
+        checklist.points["pv_building_scaffolding"] = PointCheck(
+            point_id="pv_building_scaffolding",
+            title="Building & Scaffolding",
+            verdict="complete",
+            photo_checks=[
+                PhotoCheck(
+                    file="facade.jpg",
+                    sha="a" * 64,
+                    on_target=True,
+                    clear=True,
+                    quality=PhotoQuality(blur=120.0, brightness=130.0, width=800, height=600),
+                    observations=[Observation(key="half_timbered", value=True, confidence=0.95)],
+                )
+            ],
+            items={
+                "pv_building_listed": FilledItem(
+                    item_id="pv_building_listed",
+                    value="no",
+                    display_value="No",
+                    status="complete",
+                    source="ai",
+                ),
+            },
+        )
+        checklist.points["grid_connection_box"] = PointCheck(
+            point_id="grid_connection_box",
+            title="Grid Connection Box",
+            verdict="complete",
+            items={
+                "grid_pv_meter_number": FilledItem(
+                    item_id="grid_pv_meter_number",
+                    value="1ESY123456",
+                    display_value="1ESY123456",
+                    status="complete",
+                    source="ai",
+                ),
+            },
+        )
+        store.save_installation_state(audit_id=audit_id, checklist=checklist)
+
+        # 1. Patching an item on a complete point to `installer_todo` must downgrade point.verdict
+        #    AND trigger flag_possibly_listed_building
+        r1 = client.patch(
+            f"/api/v1/audits/{audit_id}/items/pv_building_listed",
+            json={"value": "not_sure", "display_value": "Not sure", "status": "installer_todo"},
+        )
+        assert r1.status_code == 200, r1.text
+        body1 = r1.json()
+        assert body1["checklist"]["points"]["pv_building_scaffolding"]["verdict"] == "needs_more"
+        assert any(f["flag_id"] == "flag_possibly_listed_building" for f in body1["flags"])
+
+        # 2. Resolving pv_building_listed back to "no" + complete must clear flag & restore verdict
+        r2 = client.patch(
+            f"/api/v1/audits/{audit_id}/items/pv_building_listed",
+            json={"value": "no", "display_value": "No", "status": "complete"},
+        )
+        assert r2.status_code == 200, r2.text
+        body2 = r2.json()
+        assert body2["checklist"]["points"]["pv_building_scaffolding"]["verdict"] == "complete"
+        assert not any(f["flag_id"] == "flag_possibly_listed_building" for f in body2["flags"])
+
+        # 3. Updating a mirrored item populates the mirror target even when target was absent
+        r3 = client.patch(
+            f"/api/v1/audits/{audit_id}/items/grid_pv_meter_number",
+            json={"value": "1EMH998877", "display_value": "1EMH998877", "status": "complete"},
+        )
+        assert r3.status_code == 200, r3.text
+        grid_items = r3.json()["checklist"]["points"]["grid_connection_box"]["items"]
+        assert "grid_hp_meter_number" in grid_items
+        assert grid_items["grid_hp_meter_number"]["value"] == "1EMH998877"
+
+
+def test_optimistic_version_check_and_agent_merge_preserve_installer_edits(tmp_path: Path) -> None:
+    """save_installation_state enforces expected_version and _apply_agent_result preserves installer locks."""
+    from app.agent.interface import AgentResult
+    from app.models import FilledItem, PointCheck
+    from app.services.orchestrator import AgentOrchestrator
+    from app.store import LocalObjectStore, SQLiteStore
+    from app.store.database import ConcurrencyConflictError
+    from app.ws import WsHub
+
+    store = SQLiteStore(tmp_path / "conc.db")
+    obj_store = LocalObjectStore(tmp_path / "media")
+    try:
+        created = store.create_installation(
+            homeowner_phone="+4915133334444",
+            address="Eichenweg 3, Berlin",
+            homeowner_name="Fam. Lock",
+        )
+        v1 = created.session.version
+
+        # Matching expected_version succeeds and increments version
+        updated = store.save_installation_state(
+            audit_id=created.audit_id,
+            installer_note="First edit",
+            expected_version=v1,
+        )
+        assert updated.session.version == v1 + 1
+
+        # Stale expected_version fails with ConcurrencyConflictError
+        with pytest.raises(ConcurrencyConflictError):
+            store.save_installation_state(
+                audit_id=created.audit_id,
+                installer_note="Stale overwrite",
+                expected_version=v1,
+            )
+
+        # _apply_agent_result merges against latest DB state, preserving installer-locked items & pause state
+        stale_snapshot = updated.model_copy(deep=True)
+        checklist_locked = updated.checklist.model_copy(deep=True)
+        checklist_locked.points["pv_building_scaffolding"] = PointCheck(
+            point_id="pv_building_scaffolding",
+            title="Building & Scaffolding",
+            verdict="complete",
+            items={
+                "pv_building_listed": FilledItem(
+                    item_id="pv_building_listed",
+                    value="yes",
+                    display_value="Yes (verified by installer)",
+                    status="complete",
+                    source="installer",
+                )
+            },
+        )
+        paused_agent = updated.session.agent.model_copy(update={"state": "paused"})
+        store.save_installation_state(
+            audit_id=created.audit_id,
+            checklist=checklist_locked,
+            agent_state=paused_agent,
+        )
+
+        orch = AgentOrchestrator(
+            store=store,
+            object_store=obj_store,
+            hub=WsHub(),
+            agent=None,  # type: ignore[arg-type]
+        )
+        agent_res = AgentResult(
+            outbound_messages=[],
+            updated_points={
+                "pv_building_scaffolding": PointCheck(
+                    point_id="pv_building_scaffolding",
+                    title="Building & Scaffolding",
+                    verdict="complete",
+                    items={
+                        "pv_building_listed": FilledItem(
+                            item_id="pv_building_listed",
+                            value="no",
+                            display_value="No (stale AI)",
+                            status="complete",
+                            source="ai",
+                        )
+                    },
+                )
+            },
+            agent_state="awaiting_homeowner",
+            status_detail="AI turn done",
+        )
+        merged, _ = orch._apply_agent_result(stale_snapshot, agent_res)
+        # Installer-locked item and paused state must survive
+        assert merged.checklist.points["pv_building_scaffolding"].items["pv_building_listed"].value == "yes"
+        assert merged.checklist.points["pv_building_scaffolding"].items["pv_building_listed"].source == "installer"
+        assert merged.session.agent.state == "paused"
+    finally:
+        store.close()
+
+
+def test_messaging_ownership_and_cross_audit_media_isolation(tmp_path: Path) -> None:
+    """WS message.read enforces thread ownership and media cannot be attached cross-audit."""
+    settings = _build_settings(tmp_path)
+    app = create_app(settings=settings, agent=RecordingAgent())
+
+    with TestClient(app) as client:
+        reg_a = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+4915100001111", "display_name": "Homeowner A"},
+        ).json()
+        reg_b = client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+4915100002222", "display_name": "Homeowner B"},
+        ).json()
+        audit_a = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915100001111",
+                "homeowner_name": "Homeowner A",
+                "address": "Allee 1, Berlin",
+            },
+        ).json()
+        audit_b = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915100002222",
+                "homeowner_name": "Homeowner B",
+                "address": "Allee 2, Berlin",
+            },
+        ).json()
+
+        # Upload a photo scoped to audit A
+        up_a = client.post(
+            "/api/v1/media/upload",
+            data={"audit_id": audit_a["audit_id"], "thread_id": audit_a["thread_id"]},
+            files={"file": ("meter.png", _make_png_bytes(), "image/png")},
+        )
+        assert up_a.status_code == 200, up_a.text
+        media_a_id = up_a.json()["media_id"]
+
+        # Homeowner B tries to mark A's thread read & attach A's media via WS
+        with client.websocket_connect(reg_b["ws_url"]) as ws_b:
+            assert ws_b.receive_json()["type"] == "session.connected"
+
+            ws_b.send_json(
+                {
+                    "id": "evt_idor_read",
+                    "type": "message.read",
+                    "ts": "2026-11-29T09:00:00Z",
+                    "payload": {
+                        "thread_id": audit_a["thread_id"],
+                        "last_read_message_id": audit_a["messages"][-1]["message_id"],
+                    },
+                }
+            )
+            err_read = ws_b.receive_json()
+            assert err_read["type"] == "error"
+            assert err_read["payload"]["code"] == "FORBIDDEN"
+
+            ws_b.send_json(
+                {
+                    "id": "evt_idor_media",
+                    "type": "message.send",
+                    "ts": "2026-11-29T09:00:01Z",
+                    "payload": {
+                        "client_msg_id": "cli_idor_1",
+                        "thread_id": audit_b["thread_id"],
+                        "text": "Stealing A's photo",
+                        "attachments": [{"media_id": media_a_id}],
+                    },
+                }
+            )
+            err_media = ws_b.receive_json()
+            assert err_media["type"] == "error"
+            assert err_media["payload"]["code"] == "FORBIDDEN"
+
+        # Installer message on audit B cannot attach audit A's media
+        inst_res = client.post(
+            f"/api/v1/audits/{audit_b['audit_id']}/messages",
+            json={
+                "by": "Installer",
+                "text": "Cross-audit attach",
+                "attachments": [{"media_id": media_a_id}],
+            },
+        )
+        assert inst_res.status_code == 403
+
+        # Bulk upload audit cannot steal audit A's already-attached media
+        bulk_res = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915100003333",
+                "address": "Allee 3, Berlin",
+                "mode": "bulk_upload",
+                "bulk_photo_media_ids": [media_a_id],
+            },
+        )
+        assert bulk_res.status_code == 403
+
+
+def test_media_upload_blocks_xss_and_serves_safe_headers(tmp_path: Path) -> None:
+    """F-01: Reject HTML/SVG/JS & spoofed markup uploads; serve strict CSP/nosniff/attachment headers."""
+    settings = _build_settings(tmp_path)
+    app = create_app(settings=settings, agent=RecordingAgent())
+
+    with TestClient(app) as client:
+        # 1. Active web content uploads are rejected with 415
+        for fname, payload, ctype in [
+            ("poc.html", b"<html><script>alert(1)</script></html>", "text/html"),
+            ("icon.svg", b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>", "image/svg+xml"),
+            ("evil.js", b"alert(document.cookie)", "application/javascript"),
+            ("spoof.png", b"<!doctype html><script>alert(1)</script>", "image/png"),
+            ("spoof_svg.jpg", b"<svg onload=alert(1)>", "image/jpeg"),
+            ("evil.html", _make_png_bytes(), "image/png"),
+        ]:
+            res = client.post(
+                "/api/v1/media/upload",
+                files={"file": (fname, payload, ctype)},
+            )
+            assert res.status_code == 415, f"Expected 415 for {fname} ({ctype}), got {res.status_code}"
+
+        # 2. Safe raster image serves inline with nosniff + sandbox CSP + private cache
+        up_img = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("roof.png", _make_png_bytes(64, 64), "image/png")},
+        )
+        assert up_img.status_code == 200, up_img.text
+        img_id = up_img.json()["media_id"]
+        raw_img = client.get(f"/api/v1/media/{img_id}")
+        assert raw_img.status_code == 200
+        assert raw_img.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in raw_img.headers["content-security-policy"]
+        assert "private" in raw_img.headers["cache-control"]
+        assert "content-disposition" not in raw_img.headers
+
+        thumb_img = client.get(f"/api/v1/media/{img_id}/thumbnail")
+        assert thumb_img.status_code == 200
+        assert thumb_img.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in thumb_img.headers["content-security-policy"]
+
+        # 3. PDF document serves as attachment with nosniff + sandbox CSP
+        up_pdf = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("plan.pdf", b"%PDF-1.4\n%safe\n", "application/pdf")},
+        )
+        assert up_pdf.status_code == 200, up_pdf.text
+        pdf_res = client.get(f"/api/v1/media/{up_pdf.json()['media_id']}")
+        assert pdf_res.status_code == 200
+        assert pdf_res.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in pdf_res.headers["content-security-policy"]
+        assert pdf_res.headers.get("content-disposition", "").startswith("attachment;")
+
+        # 4. Legacy pre-existing HTML record in SQLite is downgraded to octet-stream + attachment
+        legacy_obj = app.state.container.object_store.put_bytes(
+            b"<html><script>alert(1)</script></html>",
+            mime_type="text/html",
+            original_filename="legacy.html",
+        )
+        app.state.container.store.save_media_record(
+            media_id=legacy_obj.media_id,
+            installation_id=None,
+            thread_id=None,
+            uploaded_by="homeowner",
+            kind="document",
+            role=None,
+            original_filename=legacy_obj.original_filename,
+            mime_type="text/html",
+            storage_key=legacy_obj.storage_key,
+            thumbnail_key=None,
+            size_bytes=legacy_obj.size_bytes,
+            width=None,
+            height=None,
+            duration_seconds=None,
+            sha256=legacy_obj.sha256,
+        )
+        legacy_res = client.get(f"/api/v1/media/{legacy_obj.media_id}")
+        assert legacy_res.status_code == 200
+        assert legacy_res.headers["content-type"].startswith("application/octet-stream")
+        assert legacy_res.headers["x-content-type-options"] == "nosniff"
+        assert "sandbox" in legacy_res.headers["content-security-policy"]
+        assert legacy_res.headers.get("content-disposition", "").startswith("attachment;")
+
+
+
 
 
 

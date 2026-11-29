@@ -20,7 +20,13 @@ from app.services import (
     VonageVerifyService,
 )
 from app.services.clickhouse_olap import ClickHouseOLAPSync
-from app.store import LocalObjectStore, SQLiteStore, UserRecord, UserSessionRecord
+from app.store import (
+    HomeownerRecord,
+    LocalObjectStore,
+    SQLiteStore,
+    UserRecord,
+    UserSessionRecord,
+)
 from app.ws import WsHub
 
 
@@ -133,6 +139,69 @@ def get_ws_container(websocket: WebSocket) -> AppContainer:
 
 
 AUTH_COOKIE_NAME = "rsc_session"
+HOMEOWNER_COOKIE_NAME = "rsc_homeowner_session"
+
+
+@dataclass(frozen=True)
+class ActorContext:
+    """Resolved caller identity for endpoints shared by backoffice and homeowners."""
+
+    is_backoffice: bool
+    user: UserRecord | None = None
+    homeowner: HomeownerRecord | None = None
+
+
+def extract_homeowner_token(request: Request) -> str | None:
+    header_token = (request.headers.get("x-homeowner-token") or "").strip()
+    if header_token:
+        return header_token
+    cookie_token = (request.cookies.get(HOMEOWNER_COOKIE_NAME) or "").strip()
+    if cookie_token:
+        return cookie_token
+    return None
+
+
+def require_backoffice_or_homeowner(
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> ActorContext | None:
+    """Require either a valid backoffice session or a valid homeowner session when auth is enabled."""
+    if not container.settings.auth_required:
+        return None
+    raw_token = extract_bearer_token(request, allow_query=False)
+    if raw_token:
+        validated = container.store.validate_user_session(raw_token)
+        if validated is not None:
+            return ActorContext(is_backoffice=True, user=validated[0])
+    ho_token = extract_homeowner_token(request)
+    if ho_token:
+        homeowner = container.store.get_homeowner_by_token(ho_token)
+        if homeowner is not None:
+            return ActorContext(is_backoffice=False, homeowner=homeowner)
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def assert_actor_can_access_installation(
+    actor: ActorContext | None,
+    *,
+    homeowner_phone: str | None,
+) -> None:
+    """Ensure a homeowner actor only accesses their own installation/thread."""
+    if actor is None or actor.is_backoffice:
+        return
+    if (
+        actor.homeowner is None
+        or not homeowner_phone
+        or homeowner_phone != actor.homeowner.phone_number
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied for this installation or thread.",
+        )
 
 
 def extract_bearer_token(request: Request, *, allow_query: bool = False) -> str | None:

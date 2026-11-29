@@ -10,10 +10,16 @@ from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Requ
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.deps import require_backoffice_user, require_backoffice_user_or_query_token
+from app.routes.upload_limits import (
+    stream_request_body_to_tempfile,
+    stream_upload_file_to_tempfile,
+)
 from app.store import UserRecord
 from app.services.scene3d import (
+    MAX_VIDEO_UPLOAD_BYTES,
     Scene3DAuthError,
     Scene3DConfigResponse,
+    Scene3DConflictError,
     Scene3DJob,
     Scene3DListResponse,
     Scene3DNotFoundError,
@@ -42,6 +48,8 @@ def get_scene3d_service(request: Request) -> Scene3DService:
 def _raise_http(exc: Exception) -> None:
     if isinstance(exc, Scene3DNotFoundError):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, Scene3DConflictError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if isinstance(exc, Scene3DValidationError):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, Scene3DAuthError):
@@ -104,17 +112,26 @@ async def upload_scene3d_video_raw(
     _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
-    """Accept raw video bytes via HTTP PUT (matches GCS V4 Signed URL PUT upload semantics)."""
-    data = await request.body()
+    """Accept raw video bytes via HTTP PUT streamed to disk with bounded RAM."""
+    tmp_path, size_bytes = await stream_request_body_to_tempfile(
+        request,
+        MAX_VIDEO_UPLOAD_BYTES,
+        suffix=".video",
+        label="Uploaded video",
+    )
     try:
-        return service.save_uploaded_video(
+        return await asyncio.to_thread(
+            service.save_uploaded_video_file,
             job_id,
-            data,
+            tmp_path,
+            size_bytes,
             content_type=request.headers.get("content-type"),
         )
     except Exception as exc:
         _raise_http(exc)
         raise  # pragma: no cover
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 @router.post("/api/v1/scenes3d/jobs/{job_id}/upload", response_model=Scene3DJob)
@@ -124,18 +141,27 @@ async def upload_scene3d_video_multipart(
     _user: UserRecord | None = Depends(require_backoffice_user),
     service: Scene3DService = Depends(get_scene3d_service),
 ) -> Scene3DJob:
-    """Multipart/form-data fallback for uploading a walkthrough video in local_demo mode."""
-    data = await file.read()
+    """Multipart/form-data fallback streamed to disk with bounded RAM."""
+    tmp_path, size_bytes = await stream_upload_file_to_tempfile(
+        file,
+        MAX_VIDEO_UPLOAD_BYTES,
+        suffix=".video",
+        label="Uploaded video",
+    )
     try:
-        return service.save_uploaded_video(
+        return await asyncio.to_thread(
+            service.save_uploaded_video_file,
             job_id,
-            data,
+            tmp_path,
+            size_bytes,
             filename=file.filename,
             content_type=file.content_type,
         )
     except Exception as exc:
         _raise_http(exc)
         raise  # pragma: no cover
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 @router.post("/api/v1/scenes3d/jobs/{job_id}/start", response_model=Scene3DJob)

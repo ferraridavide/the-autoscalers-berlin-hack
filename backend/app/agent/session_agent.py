@@ -20,7 +20,7 @@ from app.agent.reply import (
 from app.agent.voice import is_audio_file, transcribe_audio
 from app.checklist.crosscheck import run_cross_checks
 from app.checklist.derive import derive_photo_quality_checkbox
-from app.checklist.flags import evaluate_flags
+from app.checklist.flags import evaluate_flags, evaluate_flags_async
 from app.checklist.points import (
     get_installer_points,
     get_interactive_points,
@@ -305,11 +305,10 @@ class SiteCheckSessionAgent:
             updated["grid_technical_installer"].items["grid_pv_photo_quality"] = pq_item
             flat_items["grid_pv_photo_quality"] = pq_item
 
+        from app.checklist.schema import apply_mirrored_items_to_points
+
         mirrored = mirror_filled_items(flat_items, self._items_by_id, self._mirror_map)
-        for pc in updated.values():
-            for iid in list(pc.items.keys()):
-                if iid in mirrored:
-                    pc.items[iid] = mirrored[iid]
+        apply_mirrored_items_to_points(updated, mirrored, self._points_by_id, self._mirror_map)
         return updated
 
     def _find_next_point(
@@ -593,8 +592,14 @@ class SiteCheckSessionAgent:
                     existing_na is None
                     or (existing_na.verdict == "needs_more" and existing_na.attempts == 0)
                 ):
-                    na_items = {
-                        iid: FilledItem(
+                    prev_na_items = existing_na.items if existing_na else {}
+                    na_items: dict[str, FilledItem] = {}
+                    for iid in pt.item_ids:
+                        prev_item = prev_na_items.get(iid)
+                        if prev_item and prev_item.source == "installer":
+                            na_items[iid] = prev_item.model_copy(deep=True)
+                            continue
+                        na_items[iid] = FilledItem(
                             item_id=iid,
                             title=self._items_by_id[iid].title if iid in self._items_by_id else iid,
                             value=None,
@@ -604,8 +609,6 @@ class SiteCheckSessionAgent:
                             source="ai",
                             note=f"Block '{pt.block}' marked not applicable by homeowner.",
                         )
-                        for iid in pt.item_ids
-                    }
                     na_pc = PointCheck(
                         point_id=pt.point_id,
                         title=pt.title,
@@ -618,8 +621,15 @@ class SiteCheckSessionAgent:
 
         # If current point itself became not applicable, mark it skipped and advance immediately
         if point.block.lower() in na_blocks:
-            na_items = {
-                iid: FilledItem(
+            existing_curr = all_points.get(current_pid)
+            prev_curr_items = existing_curr.items if existing_curr else {}
+            na_items = {}
+            for iid in point.item_ids:
+                prev_item = prev_curr_items.get(iid)
+                if prev_item and prev_item.source == "installer":
+                    na_items[iid] = prev_item.model_copy(deep=True)
+                    continue
+                na_items[iid] = FilledItem(
                     item_id=iid,
                     title=self._items_by_id[iid].title if iid in self._items_by_id else iid,
                     value=None,
@@ -629,8 +639,6 @@ class SiteCheckSessionAgent:
                     source="ai",
                     note=f"Block '{point.block}' marked not applicable by homeowner.",
                 )
-                for iid in point.item_ids
-            }
             point_check = PointCheck(
                 point_id=point.point_id,
                 title=point.title,
@@ -749,7 +757,7 @@ class SiteCheckSessionAgent:
                 all_points, property_metadata=audit.property_metadata
             )
             checked_points = self._apply_mirroring_and_photo_quality(checked_points)
-            flags = evaluate_flags(
+            flags = await evaluate_flags_async(
                 checked_points,
                 allow_live_tavily=self.allow_live_tavily,
                 property_metadata=audit.property_metadata,
@@ -846,7 +854,7 @@ class SiteCheckSessionAgent:
             audit.checklist.points, property_metadata=audit.property_metadata
         )
         checked = self._apply_mirroring_and_photo_quality(checked)
-        flags = evaluate_flags(
+        flags = await evaluate_flags_async(
             checked,
             allow_live_tavily=self.allow_live_tavily,
             property_metadata=audit.property_metadata,
@@ -914,7 +922,7 @@ class SiteCheckSessionAgent:
 
         checked = run_cross_checks(all_points, property_metadata=audit.property_metadata)
         checked = self._apply_mirroring_and_photo_quality(checked)
-        flags = evaluate_flags(
+        flags = await evaluate_flags_async(
             checked,
             allow_live_tavily=self.allow_live_tavily,
             property_metadata=audit.property_metadata,

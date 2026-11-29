@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -12,15 +14,21 @@ import yaml
 
 from app.checklist.crosscheck import _stated_neighbour_min_m, parse_desired_kwp
 from app.models import Evidence, FilledItem, Flag, PhotoCheck, PointCheck, PropertyMetadata
+from app.telemetry import get_tracer, record_span_exception, record_tavily_metrics
 
 RULES_YAML_PATH = Path(__file__).resolve().parent / "rules.yaml"
 TAVILY_CACHE_PATH = Path(__file__).resolve().parents[2] / "cache" / "tavily_guidance.json"
 
 
-@lru_cache(maxsize=2)
-def load_flag_rules(path: Path = RULES_YAML_PATH) -> dict[str, dict[str, Any]]:
+@lru_cache(maxsize=4)
+def _load_flag_rules_cached(path: Path, mtime_ns: int) -> dict[str, dict[str, Any]]:
+    del mtime_ns
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return {r["flag_id"]: r for r in (raw.get("rules") or [])}
+
+
+def load_flag_rules(path: Path = RULES_YAML_PATH) -> dict[str, dict[str, Any]]:
+    return _load_flag_rules_cached(path, path.stat().st_mtime_ns)
 
 
 def _load_tavily_cache() -> dict[str, str]:
@@ -49,6 +57,7 @@ def resolve_guidance_url(rule: dict[str, Any], *, allow_live_tavily: bool = True
     flag_id = rule["flag_id"]
     cache = _load_tavily_cache()
     if flag_id in cache:
+        record_tavily_metrics(flag_id=flag_id, duration_ms=0.2, status="ok", cached=True)
         return cache[flag_id]
 
     api_key = os.environ.get("TAVILY_API_KEY", "").strip()
@@ -56,19 +65,33 @@ def resolve_guidance_url(rule: dict[str, Any], *, allow_live_tavily: bool = True
     if not api_key or not query:
         return fallback
 
-    try:
-        from tavily import TavilyClient  # type: ignore
+    tracer = get_tracer("app.checklist.flags")
+    t0 = time.perf_counter()
+    with tracer.start_as_current_span("guidance.tavily_search") as span:
+        span.set_attribute("flag.id", flag_id)
+        try:
+            from tavily import TavilyClient  # type: ignore
 
-        client = TavilyClient(api_key=api_key)
-        res = client.search(query=query, max_results=2)
-        results = res.get("results") or []
-        if results and results[0].get("url"):
-            url = str(results[0]["url"])
-            cache[flag_id] = url
-            _save_tavily_cache(cache)
-            return url
-    except Exception:
-        pass
+            client = TavilyClient(api_key=api_key)
+            res = client.search(query=query, max_results=2)
+            results = res.get("results") or []
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            span.set_attribute("tavily.results_count", len(results))
+            if results and results[0].get("url"):
+                url = str(results[0]["url"])
+                cache[flag_id] = url
+                _save_tavily_cache(cache)
+                record_tavily_metrics(flag_id=flag_id, duration_ms=elapsed_ms, status="ok", cached=False)
+                return url
+            record_tavily_metrics(flag_id=flag_id, duration_ms=elapsed_ms, status="empty", cached=False)
+        except Exception as exc:
+            record_span_exception(span, exc)
+            record_tavily_metrics(
+                flag_id=flag_id,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                status="error",
+                cached=False,
+            )
 
     return fallback
 
@@ -385,3 +408,18 @@ def evaluate_flags(
                 )
 
     return flags
+
+
+async def evaluate_flags_async(
+    points: dict[str, PointCheck],
+    *,
+    allow_live_tavily: bool = True,
+    property_metadata: PropertyMetadata | None = None,
+) -> list[Flag]:
+    """Run `evaluate_flags` off the asyncio event loop (prevents blocking on Tavily HTTP search)."""
+    return await asyncio.to_thread(
+        evaluate_flags,
+        points,
+        allow_live_tavily=allow_live_tavily,
+        property_metadata=property_metadata,
+    )

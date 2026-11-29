@@ -343,3 +343,46 @@ def test_coordinate_validation_rejects_out_of_range_and_nan() -> None:
         ):
             with pytest.raises(ValidationError):
                 model_cls(**base, **bad_kwargs)
+
+
+def test_google_solar_uses_header_key_and_sanitizes_upstream_errors() -> None:
+    import asyncio
+    import httpx
+
+    from app.services.property_intel import LivePropertyIntelService, _sanitize_upstream_error
+
+    secret_key = "AIzaSyFAKEKEY1234567890ABCDEFGHIJK"
+    captured_requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(404, json={"error": {"message": "Not found"}}, request=request)
+
+    svc = LivePropertyIntelService(google_solar_api_key=secret_key)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await svc._fetch_google_solar(client, 52.52, 13.405)
+            sanitized = _sanitize_upstream_error(exc_info.value)
+            assert secret_key not in sanitized
+            assert "key=" not in sanitized
+            assert "404" in sanitized
+            assert "solar.googleapis.com" in sanitized
+
+    asyncio.run(_run())
+
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req.headers.get("x-goog-api-key") == secret_key
+    assert "key=" not in str(req.url)
+    assert secret_key not in str(req.url)
+
+    # Generic exceptions containing leaked URL query params or AIza keys are also redacted
+    leaked = RuntimeError(
+        f"Failed GET https://solar.googleapis.com/v1/x?key={secret_key}&token=supersecret"
+    )
+    cleaned = _sanitize_upstream_error(leaked)
+    assert secret_key not in cleaned
+    assert "supersecret" not in cleaned
+    assert "[REDACTED]" in cleaned

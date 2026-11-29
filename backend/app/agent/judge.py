@@ -132,6 +132,8 @@ def judge_point(
     # image items exist on the same point (and record rejected photos in superseded).
     image_items = [m for m in items_meta if m.type == "Image"]
     for img_meta in image_items:
+        if img_meta.id in items and items[img_meta.id].source == "installer":
+            continue
         slot_ids = {p.id for p in img_meta.parts}
         if len(image_items) > 1 and slot_ids:
             matched_accepted = [pc for pc in accepted_photos if pc.slot_part_id in slot_ids]

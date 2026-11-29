@@ -12,6 +12,10 @@ from fastapi import WebSocket
 from pydantic import BaseModel
 
 from app.models import OnlinePhone, WsFrame, normalize_phone_number, utc_now
+from app.telemetry import record_ws_presence_metrics
+from app.telemetry import record_ws_presence_metrics
+from app.telemetry import record_ws_presence_metrics
+from app.telemetry import record_ws_presence_metrics
 
 
 def make_ws_frame(event_type: str, payload: dict[str, Any] | BaseModel) -> dict[str, Any]:
@@ -64,6 +68,8 @@ class WsHub:
                     display_name=display_name,
                     connected_at=self._online_meta[normalized].connected_at,
                 )
+            active_count = len(self._online_meta)
+        record_ws_presence_metrics(connected=True, active_count=active_count)
         return was_offline, now
 
     async def disconnect_homeowner(
@@ -80,6 +86,8 @@ class WsHub:
             if went_offline:
                 self._homeowner_sockets.pop(normalized, None)
                 self._online_meta.pop(normalized, None)
+            active_count = len(self._online_meta)
+        record_ws_presence_metrics(connected=False, active_count=active_count)
         return went_offline, now
 
     def online_phones(self) -> set[str]:

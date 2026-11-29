@@ -900,6 +900,33 @@ class AuditExportPayload(BaseModel):
     scenes3d: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class CreateServiceApiKeyRequest(BaseModel):
+    service_name: str = Field(min_length=1, max_length=120)
+
+
+class ServiceApiKeyInfo(BaseModel):
+    key_id: str
+    service_name: str
+    key_prefix: str
+    created_at: datetime
+    last_used_at: datetime | None = None
+    access_count: int = 0
+    revoked_at: datetime | None = None
+
+
+class CreateServiceApiKeyResponse(BaseModel):
+    key: ServiceApiKeyInfo
+    api_key: str
+    header_name: str = "X-API-Key"
+    endpoint_template: str = "/api/v1/public/audits/{audit_id}/export"
+
+
+class ServiceApiKeyListResponse(BaseModel):
+    keys: list[ServiceApiKeyInfo] = Field(default_factory=list)
+    endpoint_template: str = "/api/v1/public/audits/{audit_id}/export"
+    header_name: str = "X-API-Key"
+
+
 # -- Backoffice Phone-Only User Accounts & Vonage 2FA Auth ------------------
 
 _E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")

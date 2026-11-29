@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+import time
+from collections import OrderedDict, deque
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -37,6 +40,85 @@ from app.telemetry import emit_security_event, get_tracer
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
+_MAX_TRACKED_OTP_LOCKS = 1024
+_MAX_TRACKED_IP_BUCKETS = 2048
+_OTP_IP_WINDOW_SECONDS = 900.0
+
+
+def _get_phone_lock(request: Request, phone_e164: str) -> asyncio.Lock:
+    """Return a bounded per-phone asyncio.Lock scoped to the FastAPI app instance."""
+    locks: OrderedDict[str, asyncio.Lock] | None = getattr(
+        request.app.state, "_otp_phone_locks", None
+    )
+    if locks is None:
+        locks = OrderedDict()
+        request.app.state._otp_phone_locks = locks
+    lock = locks.get(phone_e164)
+    if lock is not None:
+        locks.move_to_end(phone_e164)
+        return lock
+    lock = asyncio.Lock()
+    locks[phone_e164] = lock
+    if len(locks) > _MAX_TRACKED_OTP_LOCKS:
+        for key in list(locks.keys()):
+            if len(locks) <= _MAX_TRACKED_OTP_LOCKS:
+                break
+            if key != phone_e164 and not locks[key].locked():
+                locks.pop(key, None)
+    return lock
+
+
+def _resolve_client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _enforce_ip_rate_limit(
+    request: Request,
+    *,
+    client_ip: str,
+    max_requests: int,
+    window_seconds: float = _OTP_IP_WINDOW_SECONDS,
+) -> None:
+    """Enforce a bounded sliding-window per-IP rate limit on OTP start requests."""
+    buckets: OrderedDict[str, deque[float]] | None = getattr(
+        request.app.state, "_otp_ip_buckets", None
+    )
+    if buckets is None:
+        buckets = OrderedDict()
+        request.app.state._otp_ip_buckets = buckets
+
+    now_mono = time.monotonic()
+    cutoff = now_mono - window_seconds
+    dq = buckets.get(client_ip)
+    if dq is None:
+        dq = deque()
+        buckets[client_ip] = dq
+        while len(buckets) > _MAX_TRACKED_IP_BUCKETS:
+            buckets.popitem(last=False)
+    else:
+        buckets.move_to_end(client_ip)
+
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
+
+    if len(dq) >= max_requests:
+        retry_after = max(1, math.ceil((dq[0] + window_seconds) - now_mono))
+        emit_security_event(
+            "auth.otp_ip_rate_limited",
+            outcome="rate_limited",
+            actor=client_ip,
+            detail="Exceeded per-IP 15-minute OTP request window",
+            metadata={"recent_count": len(dq), "max_requests": max_requests},
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many verification code requests from this network. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    dq.append(now_mono)
+
 
 def _to_auth_user(record: UserRecord) -> AuthUser:
     return AuthUser(
@@ -50,6 +132,7 @@ def _to_auth_user(record: UserRecord) -> AuthUser:
 @router.post("/otp/start", response_model=AuthOtpStartResponse)
 async def start_otp_login(
     req: AuthOtpStartRequest,
+    request: Request,
     container: AppContainer = Depends(get_container),
 ) -> AuthOtpStartResponse:
     """Start a Vonage Verify API v2 SMS 2FA challenge for a phone-only user account."""
@@ -64,90 +147,102 @@ async def start_otp_login(
             detail="Vonage Verify 2FA service is not available on this server.",
         )
 
-    now = utc_now()
-    cooldown_s = container.settings.auth_otp_cooldown_seconds
-    if cooldown_s > 0:
-        latest = container.store.get_latest_otp_challenge_for_phone(phone_e164)
-        if latest is not None and latest.status == "pending":
-            elapsed = (now - latest.created_at).total_seconds()
-            if elapsed < cooldown_s:
-                retry_after = max(1, math.ceil(cooldown_s - elapsed))
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Please wait {retry_after}s before requesting another code.",
-                    headers={"Retry-After": str(retry_after)},
-                )
+    client_ip = _resolve_client_ip(request)
+    phone_lock = _get_phone_lock(request, phone_e164)
+    async with phone_lock:
+        now = utc_now()
+        cooldown_s = container.settings.auth_otp_cooldown_seconds
+        if cooldown_s > 0:
+            latest = container.store.get_latest_otp_challenge_for_phone(phone_e164)
+            # Enforce cooldown regardless of whether prior challenge is pending, expired, cancelled, or locked.
+            if latest is not None and latest.status != "verified":
+                elapsed = (now - latest.created_at).total_seconds()
+                if elapsed < cooldown_s:
+                    retry_after = max(1, math.ceil(cooldown_s - elapsed))
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"Please wait {retry_after}s before requesting another code.",
+                        headers={"Retry-After": str(retry_after)},
+                    )
 
-    window_start = now - timedelta(minutes=15)
-    recent_count = container.store.count_recent_otp_challenges(phone_e164, window_start)
-    if recent_count >= container.settings.auth_otp_max_per_window:
-        emit_security_event(
-            "auth.otp_rate_limited",
-            outcome="rate_limited",
-            actor=phone_e164,
-            detail="Exceeded 15-minute OTP request window",
-            metadata={"recent_count": recent_count},
-        )
-        raise HTTPException(
-            status_code=429,
-            detail="Too many verification code requests for this number. Please try again in 15 minutes.",
-            headers={"Retry-After": "900"},
-        )
-
-    # Best-effort cancel any superseded pending challenge so Vonage allows resend cleanly.
-    prev_pending = container.store.get_latest_pending_otp_challenge(phone_e164)
-    if prev_pending is not None:
-        await container.verify_service.cancel_verification(prev_pending.vonage_request_id)
-        container.store.update_otp_challenge_status(prev_pending.challenge_id, status="cancelled")
-
-    tracer = get_tracer("app.routes.auth")
-    with tracer.start_as_current_span("auth.vonage_otp_start") as span:
-        span.set_attribute("auth.provider", "vonage_verify_v2")
-        span.set_attribute("auth.channel", "sms")
-        try:
-            vonage_request_id = await container.verify_service.start_verification(phone_e164)
-        except VerifyConfigError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except VerifyInvalidPhoneError as exc:
-            emit_security_event(
-                "auth.otp_start_invalid_phone",
-                outcome="denied",
-                actor=phone_e164,
-                detail=str(exc),
-            )
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except VerifyRateLimitError as exc:
+        window_start = now - timedelta(minutes=15)
+        recent_count = container.store.count_recent_otp_challenges(phone_e164, window_start)
+        if recent_count >= container.settings.auth_otp_max_per_window:
             emit_security_event(
                 "auth.otp_rate_limited",
                 outcome="rate_limited",
                 actor=phone_e164,
-                detail=str(exc),
+                detail="Exceeded 15-minute OTP request window",
+                metadata={"recent_count": recent_count},
             )
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-        except VerifyUpstreamError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=429,
+                detail="Too many verification code requests for this number. Please try again in 15 minutes.",
+                headers={"Retry-After": "900"},
+            )
 
-    ttl_seconds = container.settings.vonage_channel_timeout
-    challenge = container.store.create_otp_challenge(
-        phone_number=phone_e164,
-        vonage_request_id=vonage_request_id,
-        expires_at=now + timedelta(seconds=ttl_seconds),
-    )
-    emit_security_event(
-        "auth.otp_started",
-        outcome="ok",
-        actor=phone_e164,
-        metadata={"challenge_id": challenge.challenge_id, "channel": "sms"},
-    )
+        _enforce_ip_rate_limit(
+            request,
+            client_ip=client_ip,
+            max_requests=container.settings.auth_otp_max_per_ip_window,
+        )
 
-    return AuthOtpStartResponse(
-        challenge_id=challenge.challenge_id,
-        phone_number=phone_e164,
-        channel="sms",
-        code_length=container.settings.vonage_code_length,
-        expires_in_seconds=ttl_seconds,
-        resend_after_seconds=cooldown_s,
-    )
+        # Best-effort cancel any superseded pending challenge so Vonage allows resend cleanly.
+        prev_pending = container.store.get_latest_pending_otp_challenge(phone_e164)
+        if prev_pending is not None:
+            await container.verify_service.cancel_verification(prev_pending.vonage_request_id)
+            container.store.update_otp_challenge_status(
+                prev_pending.challenge_id, status="cancelled"
+            )
+
+        tracer = get_tracer("app.routes.auth")
+        with tracer.start_as_current_span("auth.vonage_otp_start") as span:
+            span.set_attribute("auth.provider", "vonage_verify_v2")
+            span.set_attribute("auth.channel", "sms")
+            try:
+                vonage_request_id = await container.verify_service.start_verification(phone_e164)
+            except VerifyConfigError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except VerifyInvalidPhoneError as exc:
+                emit_security_event(
+                    "auth.otp_start_invalid_phone",
+                    outcome="denied",
+                    actor=phone_e164,
+                    detail=str(exc),
+                )
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except VerifyRateLimitError as exc:
+                emit_security_event(
+                    "auth.otp_rate_limited",
+                    outcome="rate_limited",
+                    actor=phone_e164,
+                    detail=str(exc),
+                )
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
+            except VerifyUpstreamError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        ttl_seconds = container.settings.vonage_channel_timeout
+        challenge = container.store.create_otp_challenge(
+            phone_number=phone_e164,
+            vonage_request_id=vonage_request_id,
+            expires_at=now + timedelta(seconds=ttl_seconds),
+        )
+        emit_security_event(
+            "auth.otp_started",
+            outcome="ok",
+            actor=phone_e164,
+            metadata={"challenge_id": challenge.challenge_id, "channel": "sms"},
+        )
+
+        return AuthOtpStartResponse(
+            challenge_id=challenge.challenge_id,
+            phone_number=phone_e164,
+            channel="sms",
+            code_length=container.settings.vonage_code_length,
+            expires_in_seconds=ttl_seconds,
+            resend_after_seconds=cooldown_s,
+        )
 
 
 def _set_session_cookie(
@@ -197,25 +292,46 @@ async def verify_otp_login(
             detail="Vonage Verify 2FA service is not available on this server.",
         )
 
-    challenge = container.store.get_otp_challenge(req.challenge_id)
-    if challenge is None or challenge.phone_number != phone_e164:
+    max_attempts = container.settings.auth_otp_max_attempts
+    outcome, challenge = container.store.claim_otp_challenge_for_verify(
+        req.challenge_id,
+        phone_e164,
+        max_attempts=max_attempts,
+    )
+    if outcome == "not_found" or challenge is None:
         raise HTTPException(
             status_code=404,
             detail="Verification challenge not found. Please request a new code.",
         )
-
-    if challenge.status != "pending":
+    if outcome == "too_many_attempts":
+        emit_security_event(
+            "auth.otp_locked",
+            outcome="rate_limited",
+            actor=phone_e164,
+            detail="Exceeded maximum OTP verification attempts",
+            metadata={"challenge_id": challenge.challenge_id, "attempts": challenge.attempts},
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many incorrect verification attempts. Please request a new code.",
+        )
+    if outcome == "already_used":
         raise HTTPException(
             status_code=409,
             detail="This verification code has already been used or cancelled. Please request a new code.",
         )
-
-    if challenge.expires_at <= utc_now():
-        container.store.update_otp_challenge_status(challenge.challenge_id, status="expired")
+    if outcome == "expired":
         raise HTTPException(
             status_code=410,
             detail="Verification code expired. Please request a new code.",
         )
+
+    def _record_failed_attempt() -> str:
+        next_status = "locked" if (challenge.attempts + 1) >= max_attempts else "pending"
+        container.store.update_otp_challenge_status(
+            challenge.challenge_id, status=next_status, increment_attempts=True
+        )
+        return next_status
 
     tracer = get_tracer("app.routes.auth")
     with tracer.start_as_current_span("auth.vonage_otp_verify") as span:
@@ -225,16 +341,19 @@ async def verify_otp_login(
                 challenge.vonage_request_id, code
             )
         except VerifyInvalidCodeError as exc:
-            container.store.update_otp_challenge_status(
-                challenge.challenge_id, increment_attempts=True
-            )
+            next_status = _record_failed_attempt()
             emit_security_event(
                 "auth.otp_verify_failed",
                 outcome="denied",
                 actor=phone_e164,
                 detail="Incorrect OTP code",
-                metadata={"challenge_id": challenge.challenge_id},
+                metadata={"challenge_id": challenge.challenge_id, "status": next_status},
             )
+            if next_status == "locked":
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many incorrect verification attempts. Please request a new code.",
+                ) from exc
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         except VerifyExpiredError as exc:
             container.store.update_otp_challenge_status(
@@ -249,8 +368,10 @@ async def verify_otp_login(
             )
             raise HTTPException(status_code=410, detail=str(exc)) from exc
         except VerifyConfigError as exc:
+            container.store.update_otp_challenge_status(challenge.challenge_id, status="pending")
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except VerifyRateLimitError as exc:
+            container.store.update_otp_challenge_status(challenge.challenge_id, status="pending")
             emit_security_event(
                 "auth.otp_rate_limited",
                 outcome="rate_limited",
@@ -259,19 +380,26 @@ async def verify_otp_login(
             )
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except VerifyUpstreamError as exc:
+            container.store.update_otp_challenge_status(challenge.challenge_id, status="pending")
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except Exception:
+            container.store.update_otp_challenge_status(challenge.challenge_id, status="pending")
+            raise
 
     if not verified:
-        container.store.update_otp_challenge_status(
-            challenge.challenge_id, increment_attempts=True
-        )
+        next_status = _record_failed_attempt()
         emit_security_event(
             "auth.otp_verify_failed",
             outcome="denied",
             actor=phone_e164,
             detail="Verification returned false",
-            metadata={"challenge_id": challenge.challenge_id},
+            metadata={"challenge_id": challenge.challenge_id, "status": next_status},
         )
+        if next_status == "locked":
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect verification attempts. Please request a new code.",
+            )
         raise HTTPException(status_code=401, detail="Incorrect verification code.")
 
     container.store.update_otp_challenge_status(

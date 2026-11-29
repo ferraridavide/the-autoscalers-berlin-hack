@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import mimetypes
 import os
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+from app.agent.llm import get_gemini_client
+from app.config import DEFAULT_GEMINI_MODEL
 from app.models import ChecklistPart, Observation, PhotoCheck, PhotoQuality, Point
 from app.telemetry import (
     get_tracer,
@@ -27,13 +32,19 @@ from app.vision.quality import (
 )
 from app.vision.vocab import vocab_prompt_block
 
+logger = logging.getLogger(__name__)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 load_dotenv(REPO_ROOT / ".env")
 
-DEFAULT_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "gemini-3.8-flash")
+DEFAULT_VISION_MODEL = (
+    os.environ.get("GEMINI_VISION_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+)
 VISION_CACHE_DIR = Path(__file__).resolve().parents[2] / "cache" / "vision"
 
-_MEM_CACHE: dict[tuple[str, str], PhotoCheck] = {}
+_MEM_CACHE_MAX_ENTRIES = 512
+_MEM_CACHE_LOCK = threading.Lock()
+_MEM_CACHE: OrderedDict[tuple[str, str, str], PhotoCheck] = OrderedDict()
 
 
 class _VisionObservationOut(BaseModel):
@@ -55,35 +66,60 @@ class _VisionInspectionOut(BaseModel):
     observations: list[_VisionObservationOut] = Field(default_factory=list)
 
 
-def _cache_file(sha: str, point_id: str) -> Path:
-    safe_pid = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in point_id)
-    return VISION_CACHE_DIR / f"{sha[:24]}_{safe_pid}.json"
+def _safe_cache_part(value: str) -> str:
+    return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in value)
 
 
-def _load_cached(sha: str, point_id: str, filename: str) -> PhotoCheck | None:
-    key = (sha, point_id)
-    if key in _MEM_CACHE:
-        cached = _MEM_CACHE[key].model_copy(deep=True)
-        cached.file = filename
-        return cached
+def _cache_file(sha: str, point_id: str, model_name: str = DEFAULT_VISION_MODEL) -> Path:
+    safe_pid = _safe_cache_part(point_id)
+    safe_model = _safe_cache_part(model_name or DEFAULT_VISION_MODEL)
+    return VISION_CACHE_DIR / f"{sha[:24]}_{safe_pid}_{safe_model}.json"
 
-    path = _cache_file(sha, point_id)
+
+def _mem_cache_put(key: tuple[str, str, str], pc: PhotoCheck) -> None:
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE[key] = pc.model_copy(deep=True)
+        _MEM_CACHE.move_to_end(key)
+        while len(_MEM_CACHE) > _MEM_CACHE_MAX_ENTRIES:
+            _MEM_CACHE.popitem(last=False)
+
+
+def _load_cached(
+    sha: str,
+    point_id: str,
+    filename: str,
+    model_name: str = DEFAULT_VISION_MODEL,
+) -> PhotoCheck | None:
+    key = (sha, point_id, model_name)
+    with _MEM_CACHE_LOCK:
+        if key in _MEM_CACHE:
+            _MEM_CACHE.move_to_end(key)
+            cached = _MEM_CACHE[key].model_copy(deep=True)
+            cached.file = filename
+            return cached
+
+    path = _cache_file(sha, point_id, model_name)
     if path.exists():
         try:
             pc = PhotoCheck.model_validate(json.loads(path.read_text(encoding="utf-8")))
             pc.file = filename
-            _MEM_CACHE[key] = pc
+            _mem_cache_put(key, pc)
             return pc.model_copy(deep=True)
         except Exception:
             return None
     return None
 
 
-def _save_cached(sha: str, point_id: str, pc: PhotoCheck) -> None:
-    _MEM_CACHE[(sha, point_id)] = pc.model_copy(deep=True)
+def _save_cached(
+    sha: str,
+    point_id: str,
+    pc: PhotoCheck,
+    model_name: str = DEFAULT_VISION_MODEL,
+) -> None:
+    _mem_cache_put((sha, point_id, model_name), pc)
     try:
         VISION_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        _cache_file(sha, point_id).write_text(
+        _cache_file(sha, point_id, model_name).write_text(
             pc.model_dump_json(indent=2),
             encoding="utf-8",
         )
@@ -145,7 +181,6 @@ def _call_gemini_vision_sync(
     prompt: str,
     model_name: str,
 ) -> _VisionInspectionOut:
-    from google import genai
     from google.genai import types
 
     tracer = get_tracer("app.vision.inspector")
@@ -155,11 +190,7 @@ def _call_gemini_vision_sync(
         span.set_attribute("gen_ai.request.model", model_name)
         span.set_attribute("vision.file", image_path.name)
         try:
-            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("GEMINI_API_KEY is not configured")
-
-            client = genai.Client(api_key=api_key)
+            client = get_gemini_client()
             mime_type, _ = mimetypes.guess_type(str(image_path))
             mime_type = mime_type or "image/jpeg"
             img_bytes = image_path.read_bytes()
@@ -238,7 +269,7 @@ def _merge_quality_and_vision(
         spoken_reasons=merged_reasons,
     )
 
-    blocking_issues = {"too_dark", "blurry", "too_small", "finger_in_frame", "glare", "glare_or_overexposed", "door_closed", "wrong_subject"}
+    blocking_issues = {"too_dark", "blurry", "too_small", "finger_in_frame", "glare", "glare_or_overexposed", "door_closed", "wrong_subject", "corrupted_image"}
     has_blocking = any(i in blocking_issues for i in merged_issues)
     is_clear = bool(vision.clear) and not has_blocking
     on_target = bool(vision.on_target) and ("wrong_subject" not in merged_issues) and ("door_closed" not in merged_issues)
@@ -289,18 +320,30 @@ async def inspect_photo(
         code_quality, sha = await asyncio.to_thread(check_photo_quality, image_path)
         span.set_attribute("vision.code_issues", ",".join(code_quality.issues))
 
-        def _finish(result: PhotoCheck, *, cached: bool, short_circuit: bool = False) -> PhotoCheck:
+        def _finish(
+            result: PhotoCheck,
+            *,
+            cached: bool,
+            short_circuit: bool = False,
+            fallback: bool = False,
+        ) -> PhotoCheck:
             span.set_attribute("vision.cached", cached)
             span.set_attribute("vision.code_short_circuit", short_circuit)
+            span.set_attribute("vision.fallback", fallback)
             span.set_attribute("vision.clear", result.clear)
             span.set_attribute("vision.on_target", result.on_target)
             span.set_attribute("vision.observations_count", len(result.observations))
+            span.set_attribute("vision.issues", ",".join(result.quality.issues))
             record_vision_metrics(
                 point_id=point.point_id,
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 cached=cached,
                 clear=result.clear,
                 on_target=result.on_target,
+                short_circuit=short_circuit,
+                fallback=fallback,
+                issues=result.quality.issues,
+                model=model_name,
             )
             return result
 
@@ -329,7 +372,7 @@ async def inspect_photo(
             )
 
         if use_cache:
-            cached_res = _load_cached(sha, point.point_id, filename)
+            cached_res = _load_cached(sha, point.point_id, filename, model_name=model_name)
             if cached_res is not None:
                 return _finish(cached_res, cached=True)
 
@@ -358,10 +401,17 @@ async def inspect_photo(
             )
             result = _merge_quality_and_vision(filename, sha, code_quality, vision_out)
             if use_cache:
-                _save_cached(sha, point.point_id, result)
+                _save_cached(sha, point.point_id, result, model_name=model_name)
             return _finish(result, cached=False)
         except Exception as exc:
             record_span_exception(span, exc)
+            logger.warning(
+                "Gemini vision inspection failed for %s (point=%s, model=%s); falling back to code quality check: %s",
+                filename,
+                point.point_id,
+                model_name,
+                exc,
+            )
             # Graceful degradation: return code-quality verdict rather than failing the turn
             default_slot = candidate_slots[0].id if candidate_slots else None
             is_clear = len(code_quality.issues) == 0
@@ -378,6 +428,7 @@ async def inspect_photo(
                     observations=[],
                 ),
                 cached=False,
+                fallback=True,
             )
 
 

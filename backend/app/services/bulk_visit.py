@@ -30,9 +30,14 @@ from app.agent.judge import judge_point
 from app.agent.voice import transcribe_audio
 from app.checklist.crosscheck import run_cross_checks
 from app.checklist.derive import apply_point_derive_rules, derive_photo_quality_checkbox
-from app.checklist.flags import evaluate_flags
+from app.checklist.flags import evaluate_flags, evaluate_flags_async
 from app.checklist.points import load_points
-from app.checklist.schema import build_mirror_map, default_checklist_items, mirror_filled_items
+from app.checklist.schema import (
+    apply_mirrored_items_to_points,
+    build_mirror_map,
+    default_checklist_items,
+    mirror_filled_items,
+)
 from app.models import (
     AuditAgentState,
     AuditDetail,
@@ -333,8 +338,9 @@ def _call_gemini_bulk_vision_sync(
     prompt: str,
     model_name: str,
 ) -> _BulkPhotoInspectionOut:
-    from google import genai
     from google.genai import types
+
+    from app.agent.llm import get_gemini_client
 
     tracer = get_tracer("app.services.bulk_visit")
     t0 = time.perf_counter()
@@ -343,11 +349,7 @@ def _call_gemini_bulk_vision_sync(
         span.set_attribute("gen_ai.request.model", model_name)
         span.set_attribute("vision.file", image_path.name)
         try:
-            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("GEMINI_API_KEY is not configured")
-
-            client = genai.Client(api_key=api_key)
+            client = get_gemini_client()
             mime_type, _ = mimetypes.guess_type(str(image_path))
             mime_type = mime_type or "image/jpeg"
             img_bytes = image_path.read_bytes()
@@ -805,24 +807,57 @@ async def process_bulk_after_visit(
         store.add_message(audio_msg)
         created_messages.append(audio_msg)
 
-    # 2. Classify and inspect all uploaded site visit photos in parallel
+    # 2. Classify and inspect all uploaded site visit photos with bounded concurrency & error isolation
     photos_by_point: dict[str, list[PhotoCheck]] = {p.point_id: [] for p in points}
     photo_attachments: list[ChatAttachment] = []
+    default_photo_pid = points[0].point_id if points else "pv_meter_cabinet"
 
     if photo_items:
-        inspect_tasks = [
-            _classify_and_inspect_photo(
-                rec,
-                path,
-                points,
-                slots_by_point,
-                use_llm=use_llm,
-            )
-            for rec, path in photo_items
-        ]
-        classified = await asyncio.gather(*inspect_tasks)
+        vision_sem = asyncio.Semaphore(6)
 
-        for (rec, _path), (pid, photo_check) in zip(photo_items, classified):
+        async def _safe_classify_and_inspect(
+            rec: MediaRecord, path: Path
+        ) -> tuple[str, PhotoCheck]:
+            async with vision_sem:
+                return await _classify_and_inspect_photo(
+                    rec,
+                    path,
+                    points,
+                    slots_by_point,
+                    use_llm=use_llm,
+                )
+
+        raw_classified = await asyncio.gather(
+            *[_safe_classify_and_inspect(rec, path) for rec, path in photo_items],
+            return_exceptions=True,
+        )
+
+        for (rec, _path), item_res in zip(photo_items, raw_classified):
+            if isinstance(item_res, BaseException):
+                logger.warning(
+                    "Bulk photo inspection failed for %s (%s): %s",
+                    rec.media_id,
+                    rec.original_filename,
+                    item_res,
+                )
+                pid = default_photo_pid
+                photo_check = PhotoCheck(
+                    file=rec.original_filename or rec.media_id,
+                    sha=rec.sha256,
+                    on_target=False,
+                    clear=False,
+                    what_is_wrong="Automatic photo inspection failed — please review manually.",
+                    quality=PhotoQuality(
+                        blur=0.0,
+                        brightness=0.0,
+                        width=rec.width or 0,
+                        height=rec.height or 0,
+                        issues=["inspection_error"],
+                        spoken_reasons=["Automatic photo inspection failed — please review manually."],
+                    ),
+                )
+            else:
+                pid, photo_check = item_res
             photos_by_point.setdefault(pid, []).append(photo_check)
             photo_attachments.append(
                 rec.to_chat_attachment(
@@ -935,10 +970,27 @@ async def process_bulk_after_visit(
             )
         return pt.point_id, judged, list(extraction.not_applicable_blocks)
 
-    evaluated_triples = await asyncio.gather(*[_evaluate_point(pt) for pt in points])
+    extract_sem = asyncio.Semaphore(6)
+
+    async def _safe_evaluate_point(pt: Point) -> tuple[str, PointCheck, list[str]]:
+        async with extract_sem:
+            return await _evaluate_point(pt)
+
+    raw_evaluated = await asyncio.gather(
+        *[_safe_evaluate_point(pt) for pt in points],
+        return_exceptions=True,
+    )
     all_points: dict[str, PointCheck] = {}
     declined_blocks: set[str] = set()
-    for pid, pcheck, na_blocks in evaluated_triples:
+    for pt, res in zip(points, raw_evaluated):
+        if isinstance(res, BaseException):
+            logger.warning("Bulk point evaluation failed for %s: %s", pt.point_id, res)
+            pt_items = [items_by_id[iid] for iid in pt.item_ids if iid in items_by_id]
+            all_points[pt.point_id] = _build_missing_point_check(
+                pt, pt_items, items_by_id, audit.property_metadata
+            )
+            continue
+        pid, pcheck, na_blocks = res
         all_points[pid] = pcheck
         for blk in na_blocks:
             norm = blk.strip().lower()
@@ -959,6 +1011,9 @@ async def process_bulk_after_visit(
                 continue
             updated_items = {}
             for iid, it in pcheck.items.items():
+                if it.source == "installer":
+                    updated_items[iid] = it.model_copy(deep=True)
+                    continue
                 meta = items_by_id.get(iid)
                 empty_val: Any = [] if (meta and meta.type == "Image") else None
                 updated_items[iid] = it.model_copy(
@@ -992,12 +1047,10 @@ async def process_bulk_after_visit(
         flat_items["grid_pv_photo_quality"] = pq_item
 
     mirrored = mirror_filled_items(flat_items, items_by_id, mirror_map)
-    for pc in checked_points.values():
-        for iid in list(pc.items.keys()):
-            if iid in mirrored:
-                pc.items[iid] = mirrored[iid]
+    points_by_id_map = {pt.point_id: pt for pt in points}
+    apply_mirrored_items_to_points(checked_points, mirrored, points_by_id_map, mirror_map)
 
-    flags = evaluate_flags(
+    flags = await evaluate_flags_async(
         checked_points,
         allow_live_tavily=allow_live_tavily,
         property_metadata=audit.property_metadata,
@@ -1351,12 +1404,10 @@ async def apply_item_photo_correction(
         flat_items["grid_pv_photo_quality"] = pq_item
 
     mirrored = mirror_filled_items(flat_items, items_by_id, mirror_map)
-    for pc in checked_points.values():
-        for iid in list(pc.items.keys()):
-            if iid in mirrored:
-                pc.items[iid] = mirrored[iid]
+    points_by_id_map = {pt.point_id: pt for pt in points}
+    apply_mirrored_items_to_points(checked_points, mirrored, points_by_id_map, mirror_map)
 
-    flags = evaluate_flags(
+    flags = await evaluate_flags_async(
         checked_points,
         allow_live_tavily=allow_live_tavily,
         property_metadata=audit.property_metadata,

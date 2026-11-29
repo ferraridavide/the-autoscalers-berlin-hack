@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import mimetypes
+import re
 import shutil
 import subprocess
 import wave
@@ -17,12 +18,90 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.models import AttachmentKind
 
+SAFE_INLINE_IMAGE_MIMES: frozenset[str] = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/heic",
+        "image/heif",
+    }
+)
+
+SAFE_INLINE_AUDIO_MIMES: frozenset[str] = frozenset(
+    {
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/ogg",
+        "audio/opus",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/vnd.wave",
+        "audio/webm",
+        "audio/aac",
+        "audio/flac",
+    }
+)
+
+SAFE_INLINE_MEDIA_MIMES: frozenset[str] = SAFE_INLINE_IMAGE_MIMES | SAFE_INLINE_AUDIO_MIMES
+
+SAFE_DOCUMENT_MIMES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "text/plain",
+    }
+)
+
+ALLOWED_UPLOAD_MIMES: frozenset[str] = SAFE_INLINE_MEDIA_MIMES | SAFE_DOCUMENT_MIMES
+
+DISALLOWED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".svg",
+        ".svgz",
+        ".xml",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".swf",
+        ".php",
+        ".jsp",
+        ".asp",
+        ".aspx",
+        ".sh",
+        ".bat",
+        ".exe",
+    }
+)
+
+_ACTIVE_WEB_PREFIXES: tuple[bytes, ...] = (
+    b"<!doctype html",
+    b"<html",
+    b"<script",
+    b"<svg",
+    b"<?xml",
+    b"<iframe",
+    b"<object",
+    b"<embed",
+    b"<body",
+    b"<head",
+)
+
+_ACTIVE_WEB_MARKERS_RE = re.compile(
+    rb"(?:<\s*(?:script|svg|html|iframe|object|embed)\b|<!doctype\s+html\b)",
+    re.IGNORECASE,
+)
+
 MIME_EXTENSION_OVERRIDES: dict[str, str] = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
     "image/webp": ".webp",
     "image/gif": ".gif",
-    "image/svg+xml": ".svg",
     "image/heic": ".heic",
     "image/heif": ".heif",
     "audio/mpeg": ".mp3",
@@ -37,9 +116,59 @@ MIME_EXTENSION_OVERRIDES: dict[str, str] = {
     "audio/aac": ".aac",
     "audio/flac": ".flac",
     "application/pdf": ".pdf",
+    "text/plain": ".txt",
 }
 
 THUMBNAIL_MAX_SIZE = (480, 480)
+
+
+def _has_known_binary_magic(data: bytes) -> bool:
+    """Return True if bytes start with a recognized binary image/audio/PDF signature."""
+    if len(data) < 4:
+        return False
+    return (
+        data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"GIF87a")
+        or data.startswith(b"GIF89a")
+        or (data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] in (b"WEBP", b"WAVE"))
+        or data.startswith(b"%PDF-")
+        or data.startswith(b"OggS")
+        or data.startswith(b"fLaC")
+        or data.startswith(b"ID3")
+        or data.startswith(b"\x1a\x45\xdf\xa3")  # WebM / Matroska
+        or (len(data) >= 12 and data[4:8] == b"ftyp")  # MP4 / M4A / HEIC / HEIF
+        or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)  # MP3 / AAC ADTS frame sync
+    )
+
+
+def validate_upload_content(
+    data: bytes,
+    *,
+    mime_type: str | None,
+    original_filename: str | None,
+) -> str:
+    """Validate uploaded MIME type, filename extension, and payload against XSS/active content.
+
+    Returns the resolved safe MIME type or raises ValueError if rejected.
+    """
+    if original_filename:
+        suffix = Path(original_filename).suffix.lower()
+        if suffix in DISALLOWED_UPLOAD_EXTENSIONS:
+            raise ValueError(f"File extension '{suffix}' is not allowed for media uploads.")
+
+    resolved_mime = infer_mime_type(mime_type, original_filename)
+    if resolved_mime not in ALLOWED_UPLOAD_MIMES:
+        raise ValueError(f"Unsupported or unsafe media type: '{resolved_mime}'.")
+
+    head = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
+    head_lower = head.lower()
+    if any(head_lower.startswith(prefix) for prefix in _ACTIVE_WEB_PREFIXES):
+        raise ValueError("Uploaded file appears to contain active HTML/SVG/XML content.")
+    if not _has_known_binary_magic(data) and _ACTIVE_WEB_MARKERS_RE.search(head):
+        raise ValueError("Uploaded file contains disallowed HTML/SVG/script markup.")
+
+    return resolved_mime
 
 
 @dataclass(frozen=True)

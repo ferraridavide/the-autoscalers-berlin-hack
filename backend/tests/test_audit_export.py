@@ -88,7 +88,29 @@ class _StubAgent:
                             status="needs_more",
                         )
                     },
-                )
+                ),
+                "hp_wall_penetrations_installer": PointCheck(
+                    point_id="hp_wall_penetrations_installer",
+                    title="Wall penetrations (installer)",
+                    verdict="skipped",
+                    missing=["Installer technical verification needed"],
+                    items={
+                        "hp_wall_penetration_inside": FilledItem(
+                            item_id="hp_wall_penetration_inside",
+                            title="Inside wall penetration photo",
+                            value=[],
+                            status="installer_todo",
+                            note="Installer-only field — never asked of homeowner for safety.",
+                        ),
+                        "hp_wall_penetration_outside": FilledItem(
+                            item_id="hp_wall_penetration_outside",
+                            title="Outside wall penetration photo",
+                            value=[],
+                            status="installer_todo",
+                            note="Installer-only field — never asked of homeowner for safety.",
+                        ),
+                    },
+                ),
             },
             agent_state="awaiting_homeowner",
             status_detail="Waiting for meter cabinet photo.",
@@ -96,7 +118,7 @@ class _StubAgent:
             current_point_id="pv_meter_cabinet",
             current_point_title="Meter cabinet",
             step_index=1,
-            total_steps=1,
+            total_steps=2,
             attempts_on_current_point=0,
         )
 
@@ -135,12 +157,18 @@ class _StubAgent:
     async def handle_request_more(
         self, audit: AuditDetail, point_ids: list[str], note: str | None = None
     ) -> AgentResult:
+        pid = point_ids[0]
+        existing = audit.checklist.points.get(pid)
+        reopened = existing.model_copy(deep=True) if existing else PointCheck(point_id=pid, title=pid, verdict="needs_more")
+        reopened.verdict = "needs_more"
+        reopened.missing = [note or "Need closer angle"]
         return AgentResult(
-            outbound_messages=[self._msg(audit, f"Please resend {point_ids[0]}", point_ids[0])],
+            outbound_messages=[self._msg(audit, f"Please resend {pid}", pid)],
+            updated_points={pid: reopened},
             agent_state="awaiting_followup",
             status_detail="Waiting follow-up",
             audit_status="more_requested",
-            current_point_id=point_ids[0],
+            current_point_id=pid,
         )
 
     async def finalize(self, audit: AuditDetail) -> FinalizeResult:
@@ -157,7 +185,12 @@ class _StubAgent:
         )
 
 
-def _build_app(tmp_path: Path, *, auth_required: bool = True):
+def _build_app(
+    tmp_path: Path,
+    *,
+    auth_required: bool = True,
+    export_api_key: str | None = None,
+):
     settings = Settings(
         data_dir=tmp_path,
         db_path=tmp_path / "app.db",
@@ -165,6 +198,7 @@ def _build_app(tmp_path: Path, *, auth_required: bool = True):
         auto_enrich_property=False,
         auth_required=auth_required,
         auth_otp_cooldown_seconds=0,
+        export_api_key=export_api_key,
     )
     return create_app(
         settings=settings,
@@ -258,7 +292,48 @@ def test_export_audit_self_guided_lifecycle_and_download(tmp_path: Path) -> None
                 if frame["type"] == "thread.updated":
                     break
 
-        # Now all self-guided steps are complete -> all_steps_complete=True
+        # Homeowner steps finished, but installer-only wall penetrations are still `installer_todo`
+        # -> all_steps_complete MUST remain False until installer fills them too!
+        partial_after_ho = client.get(f"/api/v1/audits/{audit_id}/export", headers=headers)
+        assert partial_after_ho.status_code == 200
+        partial_body = partial_after_ho.json()
+        assert partial_body["status"] == "submitted"
+        assert partial_body["all_steps_complete"] is False
+
+        # Installer uploads a photo directly for an installer-only item in self-guided mode
+        inst_up = client.post(
+            "/api/v1/media/upload",
+            data={"role": "homeowner_photo", "uploaded_by": "installer"},
+            files={"file": ("wall_inside.png", _make_png_bytes(), "image/png")},
+        )
+        assert inst_up.status_code == 200
+        inst_media_id = inst_up.json()["media_id"]
+
+        attach_res = client.post(
+            f"/api/v1/audits/{audit_id}/items/hp_wall_penetration_inside/photo",
+            headers=headers,
+            json={"media_id": inst_media_id, "note": "Core drill 60mm through basement masonry wall"},
+        )
+        assert attach_res.status_code == 200, attach_res.text
+
+        # Still 1 installer item remaining -> still False
+        still_partial = client.get(f"/api/v1/audits/{audit_id}/export", headers=headers).json()
+        assert still_partial["all_steps_complete"] is False
+
+        # Installer fills the final installer-only item with a note
+        patch_outside = client.patch(
+            f"/api/v1/audits/{audit_id}/items/hp_wall_penetration_outside",
+            headers=headers,
+            json={
+                "value": "Exterior exit sealed above grade",
+                "display_value": "Exterior exit sealed above grade",
+                "status": "complete",
+                "note": "Exterior exit sealed above grade",
+            },
+        )
+        assert patch_outside.status_code == 200, patch_outside.text
+
+        # Now EVERY question (homeowner + installer-only) is answered -> all_steps_complete=True
         done_export = client.get(f"/api/v1/audits/{audit_id}/export", headers=headers)
         assert done_export.status_code == 200
         done_body = done_export.json()
@@ -267,11 +342,14 @@ def test_export_audit_self_guided_lifecycle_and_download(tmp_path: Path) -> None
         assert done_body["summary"]["address"] == "Kastanienallee 14, 10435 Berlin"
         assert done_body["summary"]["flags_count"] == 1
         assert done_body["summary"]["high_flags_count"] == 1
-        assert done_body["summary"]["media_count"] >= 1
+        assert done_body["summary"]["media_count"] >= 2
         assert "pv_meter_cabinet_photo" in done_body["checklist_output"]["items"]
         assert done_body["checklist_output"]["items"]["pv_meter_cabinet_photo"]["status"] == "filled"
+        assert done_body["checklist_output"]["items"]["hp_wall_penetration_inside"]["status"] == "filled"
+        assert done_body["checklist_output"]["items"]["hp_wall_penetration_outside"]["status"] == "filled"
         assert len(done_body["checklist_output"]["flags"]) == 1
         assert any(m["media_id"] == media_id for m in done_body["media"])
+        assert any(m["media_id"] == inst_media_id for m in done_body["media"])
         assert isinstance(done_body["voice_transcriptions"], list)
         assert isinstance(done_body["scenes3d"], list)
 
@@ -354,3 +432,239 @@ def test_export_audit_bulk_upload_tracks_remaining_items(tmp_path: Path) -> None
         assert complete["summary"]["conflict_points"] == 0
         assert complete["audit"]["audit_id"] == audit_id
         assert len(complete["checklist_output"]["items"]) > 0
+
+
+def test_service_api_key_retrieves_multiple_audits_and_supports_rotation_revocation(
+    tmp_path: Path,
+) -> None:
+    app = _build_app(tmp_path, auth_required=True)
+    with TestClient(app) as client, TestClient(app) as external:
+        headers = _login_headers(client)
+
+        # Create two distinct audits to verify one service API key works across all audits
+        a1 = client.post(
+            "/api/v1/audits",
+            headers=headers,
+            json={
+                "homeowner_phone": "+491701112233",
+                "homeowner_name": "Fam. Weber",
+                "address": "Kastanienallee 14, 10435 Berlin",
+                "mode": "homeowner",
+                "enrich_property": False,
+            },
+        )
+        assert a1.status_code == 201, a1.text
+        audit_1 = a1.json()["audit_id"]
+
+        a2 = client.post(
+            "/api/v1/audits",
+            headers=headers,
+            json={
+                "homeowner_phone": "+491704445566",
+                "homeowner_name": "Fam. Brandt",
+                "address": "Birkenweg 9, 14195 Berlin",
+                "mode": "homeowner",
+                "enrich_property": False,
+            },
+        )
+        assert a2.status_code == 201, a2.text
+        audit_2 = a2.json()["audit_id"]
+
+        # Management routes require backoffice auth; public route requires a service API key
+        assert external.get("/api/v1/export-api/keys").status_code == 401
+        assert external.post("/api/v1/export-api/keys", json={"service_name": "CRM"}).status_code == 401
+        assert external.post("/api/v1/export-api/keys/skey_missing/rotate").status_code == 401
+        assert external.delete("/api/v1/export-api/keys/skey_missing").status_code == 401
+        assert external.get(f"/api/v1/public/audits/{audit_1}/export").status_code == 401
+
+        # Initially no service API keys
+        listed_empty = client.get("/api/v1/export-api/keys", headers=headers)
+        assert listed_empty.status_code == 200
+        assert listed_empty.json()["keys"] == []
+
+        # Issue one API key for a consuming service ("Reonic CRM")
+        created = client.post(
+            "/api/v1/export-api/keys",
+            headers=headers,
+            json={"service_name": "Reonic CRM"},
+        )
+        assert created.status_code == 201, created.text
+        created_body = created.json()
+        key_id = created_body["key"]["key_id"]
+        service_key = created_body["api_key"]
+        assert service_key.startswith("rsc_svc_")
+        assert created_body["key"]["service_name"] == "Reonic CRM"
+        assert created_body["key"]["key_prefix"] == service_key[:16]
+
+        # Listing keys never returns the raw secret
+        listed = client.get("/api/v1/export-api/keys", headers=headers).json()
+        assert len(listed["keys"]) == 1
+        assert listed["keys"][0]["key_id"] == key_id
+        assert "api_key" not in listed["keys"][0]
+
+        # Retrieve audit_1 automatically via X-API-Key header (cookie-free external client)
+        pub_1 = external.get(
+            f"/api/v1/public/audits/{audit_1}/export",
+            headers={"X-API-Key": service_key},
+        )
+        assert pub_1.status_code == 200, pub_1.text
+        assert pub_1.headers.get("x-audit-id") == audit_1
+        assert pub_1.headers.get("x-audit-all-steps-complete") == "false"
+        assert pub_1.headers.get("cache-control") == "no-store"
+        pub_payload = pub_1.json()
+
+        # Verify exact structural parity with the backoffice Export JSON endpoint
+        bo_payload = client.get(f"/api/v1/audits/{audit_1}/export", headers=headers).json()
+        assert pub_payload["audit_id"] == bo_payload["audit_id"]
+        assert pub_payload["summary"] == bo_payload["summary"]
+        assert pub_payload["checklist_output"] == bo_payload["checklist_output"]
+        assert pub_payload["audit"] == bo_payload["audit"]
+
+        # Same service key also retrieves audit_2 (one key per service, per-audit retrieval by ID)
+        pub_2 = external.get(
+            f"/api/v1/public/audits/{audit_2}/export",
+            headers={"X-API-Key": service_key},
+        )
+        assert pub_2.status_code == 200, pub_2.text
+        assert pub_2.json()["audit_id"] == audit_2
+        assert pub_2.json()["summary"]["address"] == "Birkenweg 9, 14195 Berlin"
+
+        # Unknown audit returns 404 with valid service key
+        assert (
+            external.get(
+                "/api/v1/public/audits/aud_missing/export",
+                headers={"X-API-Key": service_key},
+            ).status_code
+            == 404
+        )
+
+        # Also works via Authorization: Bearer, ?api_key=, and on /api/v1/audits/{id}/export
+        assert (
+            external.get(
+                f"/api/v1/public/audits/{audit_1}/export",
+                headers={"Authorization": f"Bearer {service_key}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            external.get(
+                f"/api/v1/public/audits/{audit_1}/export",
+                params={"api_key": service_key},
+            ).status_code
+            == 200
+        )
+        assert (
+            external.get(
+                f"/api/v1/audits/{audit_1}/export",
+                headers={"X-API-Key": service_key},
+            ).status_code
+            == 200
+        )
+
+        # format=checklist & download=true options work
+        checklist_only = external.get(
+            f"/api/v1/public/audits/{audit_1}/export",
+            headers={"X-API-Key": service_key},
+            params={"format": "checklist", "download": "true"},
+        )
+        assert checklist_only.status_code == 200
+        assert "items" in checklist_only.json()
+        assert "flags" in checklist_only.json()
+        assert "_checklist.json" in checklist_only.headers.get("content-disposition", "")
+
+        # require_complete=true returns 409 while questions remain unanswered
+        not_ready = external.get(
+            f"/api/v1/public/audits/{audit_1}/export",
+            headers={"X-API-Key": service_key},
+            params={"require_complete": "true"},
+        )
+        assert not_ready.status_code == 409
+
+        # Usage metadata tracks access_count and last_used_at
+        listed_after = client.get("/api/v1/export-api/keys", headers=headers).json()
+        assert listed_after["keys"][0]["access_count"] >= 6
+        assert listed_after["keys"][0]["last_used_at"] is not None
+
+        # Rotating the service key immediately invalidates the old key and activates the new one
+        rotated = client.post(
+            f"/api/v1/export-api/keys/{key_id}/rotate",
+            headers=headers,
+        )
+        assert rotated.status_code == 200, rotated.text
+        rotated_key = rotated.json()["api_key"]
+        assert rotated_key != service_key
+        assert (
+            external.get(
+                f"/api/v1/public/audits/{audit_1}/export",
+                headers={"X-API-Key": service_key},
+            ).status_code
+            == 401
+        )
+        assert (
+            external.get(
+                f"/api/v1/public/audits/{audit_1}/export",
+                headers={"X-API-Key": rotated_key},
+            ).status_code
+            == 200
+        )
+
+        # Revoking disables access immediately and removes it from active list
+        revoked = client.delete(f"/api/v1/export-api/keys/{key_id}", headers=headers)
+        assert revoked.status_code == 200
+        assert revoked.json() == {"ok": True, "key_id": key_id}
+        assert client.get("/api/v1/export-api/keys", headers=headers).json()["keys"] == []
+        assert (
+            external.get(
+                f"/api/v1/public/audits/{audit_1}/export",
+                headers={"X-API-Key": rotated_key},
+            ).status_code
+            == 401
+        )
+
+
+def test_public_export_api_enforces_key_even_when_backoffice_auth_disabled_and_supports_global_key(
+    tmp_path: Path,
+) -> None:
+    app = _build_app(
+        tmp_path,
+        auth_required=False,
+        export_api_key="global_server_export_secret_123",
+    )
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+491708887766",
+                "homeowner_name": "Fam. Keller",
+                "address": "Lindenstr. 22, 10969 Berlin",
+                "mode": "homeowner",
+                "enrich_property": False,
+            },
+        )
+        assert created.status_code == 201
+        audit_id = created.json()["audit_id"]
+
+        # Public endpoint ALWAYS requires a valid key even when auth_required=False
+        assert client.get(f"/api/v1/public/audits/{audit_id}/export").status_code == 401
+        assert (
+            client.get(
+                f"/api/v1/public/audits/{audit_id}/export",
+                headers={"X-API-Key": "wrong_key"},
+            ).status_code
+            == 401
+        )
+
+        # Global server export API key can retrieve any audit by ID
+        ok = client.get(
+            f"/api/v1/public/audits/{audit_id}/export",
+            headers={"X-API-Key": "global_server_export_secret_123"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["audit_id"] == audit_id
+
+        # Missing audit with valid global key returns 404
+        missing = client.get(
+            "/api/v1/public/audits/aud_does_not_exist/export",
+            headers={"X-API-Key": "global_server_export_secret_123"},
+        )
+        assert missing.status_code == 404

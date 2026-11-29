@@ -62,6 +62,7 @@ def audit_to_olap_row(audit: AuditDetail) -> list[Any]:
     flags_sum = compute_flags_summary(audit.flags)
     roof = audit.property_metadata.roof if audit.property_metadata else None
     solar = audit.property_metadata.solar if audit.property_metadata else None
+    property_status = str(audit.property_metadata.status) if audit.property_metadata else "none"
     decision_choice = audit.decision.choice if audit.decision else ""
     return [
         audit.audit_id,
@@ -83,6 +84,7 @@ def audit_to_olap_row(audit: AuditDetail) -> list[Any]:
         float(solar.estimated_annual_generation_kwh or 0.0) if solar else 0.0,
         float(roof.true_roof_area_m2 or 0.0) if roof else 0.0,
         float(roof.roof_pitch_deg or 0.0) if roof else 0.0,
+        property_status,
         str(decision_choice),
         int(audit.session.version),
         _dt_utc(audit.created_at),
@@ -104,10 +106,33 @@ def audit_to_flag_rows(audit: AuditDetail) -> list[list[Any]]:
                 1 if fl.needs_site_visit else 0,
                 mask_pii(fl.text)[:300],
                 city,
+                1,
                 updated_at,
             ]
         )
     return rows
+
+
+def dismissed_flag_to_olap_row(
+    *,
+    audit_id: str,
+    flag_id: str,
+    level: str = "low",
+    address: str | None = None,
+    updated_at: datetime | None = None,
+) -> list[Any]:
+    """Build a ReplacingMergeTree tombstone row (`is_active = 0`) for a dismissed flag."""
+    _postal, city = _extract_postal_and_city(address)
+    return [
+        audit_id,
+        str(flag_id),
+        str(level),
+        0,
+        "[dismissed]",
+        city,
+        0,
+        _dt_utc(updated_at),
+    ]
 
 
 def message_to_olap_row(msg: ChatMessage) -> list[Any]:
@@ -146,6 +171,7 @@ _AUDITS_COLUMNS = [
     "estimated_annual_kwh",
     "true_roof_area_m2",
     "roof_pitch_deg",
+    "property_status",
     "decision_choice",
     "session_version",
     "created_at",
@@ -159,6 +185,7 @@ _FLAGS_COLUMNS = [
     "needs_site_visit",
     "text",
     "city",
+    "is_active",
     "updated_at",
 ]
 
@@ -195,6 +222,7 @@ _DDL_STATEMENTS = (
         estimated_annual_kwh Float32,
         true_roof_area_m2 Float32,
         roof_pitch_deg Float32,
+        property_status LowCardinality(String) DEFAULT 'none',
         decision_choice LowCardinality(String),
         session_version UInt32,
         created_at DateTime64(3, 'UTC'),
@@ -210,6 +238,7 @@ _DDL_STATEMENTS = (
         needs_site_visit UInt8,
         text String,
         city LowCardinality(String),
+        is_active UInt8 DEFAULT 1,
         updated_at DateTime64(3, 'UTC')
     ) ENGINE = ReplacingMergeTree(updated_at)
     ORDER BY (audit_id, flag_id)
@@ -228,6 +257,11 @@ _DDL_STATEMENTS = (
     PARTITION BY toYYYYMM(created_at)
     ORDER BY (audit_id, created_at, message_id)
     """,
+)
+
+_SCHEMA_MIGRATIONS = (
+    "ALTER TABLE rsc_audits ADD COLUMN IF NOT EXISTS property_status LowCardinality(String) DEFAULT 'none'",
+    "ALTER TABLE rsc_flags ADD COLUMN IF NOT EXISTS is_active UInt8 DEFAULT 1",
 )
 
 
@@ -291,6 +325,11 @@ class ClickHouseOLAPSync:
             return
         for ddl in _DDL_STATEMENTS:
             client.command(ddl)
+        for migration in _SCHEMA_MIGRATIONS:
+            try:
+                client.command(migration)
+            except Exception:
+                pass
         self._tables_ready = True
 
     def sync_audit(self, audit: AuditDetail) -> None:
@@ -301,6 +340,32 @@ class ClickHouseOLAPSync:
             self._queue.put_nowait(("rsc_audits", audit_to_olap_row(audit)))
             for frow in audit_to_flag_rows(audit):
                 self._queue.put_nowait(("rsc_flags", frow))
+        except queue.Full:
+            pass
+
+    def sync_flag_dismissed(
+        self,
+        *,
+        audit_id: str,
+        flag_id: str,
+        level: str = "low",
+        address: str | None = None,
+    ) -> None:
+        """Enqueue a ReplacingMergeTree tombstone (`is_active = 0`) when a flag is dismissed."""
+        if not self.is_sql_active or self._stop_event.is_set():
+            return
+        try:
+            self._queue.put_nowait(
+                (
+                    "rsc_flags",
+                    dismissed_flag_to_olap_row(
+                        audit_id=audit_id,
+                        flag_id=flag_id,
+                        level=level,
+                        address=address,
+                    ),
+                )
+            )
         except queue.Full:
             pass
 
@@ -429,7 +494,7 @@ class ClickHouseOLAPSync:
             "sql_configured": self.is_sql_active,
             "sql_host": self._cfg.sql_host,
             "sql_database": self._cfg.sql_database if self.is_sql_active else None,
-            "tables": ["rsc_audits", "rsc_flags", "rsc_messages", "rsc_events"],
+            "tables": ["rsc_audits", "rsc_flags", "rsc_messages", "rsc_events", "rsc_ai_metrics"],
             "queued_rows": self._queue.qsize(),
             "audits_synced": self.audits_synced,
             "flags_synced": self.flags_synced,
@@ -522,6 +587,7 @@ class ClickHouseOLAPSync:
                     """
                     SELECT flag_id, level, count() AS cnt, countIf(needs_site_visit = 1) AS visit_cnt
                     FROM rsc_flags FINAL
+                    WHERE is_active = 1
                     GROUP BY flag_id, level
                     ORDER BY cnt DESC
                     LIMIT 10
@@ -530,9 +596,9 @@ class ClickHouseOLAPSync:
                 msg_rows = client.query(
                     """
                     SELECT
-                        count() AS total_messages,
-                        sum(has_image) AS photo_messages,
-                        sum(has_audio) AS voice_messages
+                        uniqExact(message_id) AS total_messages,
+                        uniqExactIf(message_id, has_image = 1) AS photo_messages,
+                        uniqExactIf(message_id, has_audio = 1) AS voice_messages
                     FROM rsc_messages
                     """
                 ).result_rows

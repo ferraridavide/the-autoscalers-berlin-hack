@@ -520,3 +520,53 @@ def test_gradium_service_missing_key_raises_structured_error(tmp_path: Path) -> 
         import asyncio
 
         asyncio.run(svc.transcribe_file(wav_path))
+
+
+def test_agent_voice_delegates_to_gradium_voice_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """agent/voice.py delegates to GradiumVoiceService (voice_id, EU base_url, 24kHz, WAV header fix)."""
+    import asyncio
+
+    from app.agent import voice as agent_voice
+    from app.services.voice_memo import TranscriptionResult
+
+    monkeypatch.setattr(agent_voice, "TTS_CACHE_DIR", tmp_path / "tts_cache")
+
+    calls: dict[str, object] = {}
+
+    class _StubService:
+        is_configured = True
+
+        async def transcribe_file(self, audio_path: Path, *, language: str | None = None) -> TranscriptionResult:
+            calls["stt"] = (audio_path, language)
+            return TranscriptionResult(text="  Hello solar roof  ", language=language)
+
+        async def synthesize_speech(
+            self, text: str, *, voice_id: str | None = None, output_format: str = "wav"
+        ) -> bytes:
+            calls["tts"] = (text, voice_id, output_format)
+            return _make_wav_bytes(0.2, sample_rate=24_000)
+
+    monkeypatch.setattr(agent_voice, "_build_gradium_service", lambda: _StubService())
+
+    wav_path = tmp_path / "memo.wav"
+    wav_path.write_bytes(_make_wav_bytes(0.2, sample_rate=24_000))
+
+    transcript = asyncio.run(agent_voice.transcribe_audio(wav_path, language="de"))
+    assert transcript == "Hello solar roof"
+    assert calls["stt"] == (wav_path, "de")
+
+    out_path = asyncio.run(
+        agent_voice.synthesize_speech("Please photograph the meter.", voice="custom_voice_123")
+    )
+    assert out_path is not None and out_path.exists()
+    assert calls["tts"] == ("Please photograph the meter.", "custom_voice_123", "wav")
+    assert out_path.stat().st_size > 44
+
+    # Default service builder uses EU base_url and GradiumVoiceService
+    monkeypatch.setenv("GRADIUM_API_KEY", "test_key")
+    monkeypatch.delenv("GRADIUM_BASE_URL", raising=False)
+    monkeypatch.undo()  # restore _build_gradium_service
+    monkeypatch.setenv("GRADIUM_API_KEY", "test_key")
+    built = agent_voice._build_gradium_service()
+    assert built.base_url.startswith("https://eu.api.gradium.ai")
+    assert built.is_configured is True

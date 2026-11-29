@@ -308,6 +308,135 @@ def test_telemetry_and_eval_routes_require_auth_and_return_data(tmp_path: Any) -
     assert "status" in backfill_resp.json()
 
 
+def test_clickhouse_batch_writer_closes_client_on_error_and_bounds_caches(tmp_path: Any) -> None:
+    import asyncio
+    from pathlib import Path
+
+    from app.models import PhotoCheck, PhotoQuality
+    from app.services.orchestrator import AgentOrchestrator
+    from app.services.voice_memo import VoiceMemoProcessor
+    from app.store import LocalObjectStore, SQLiteStore
+    from app.vision import inspector
+    from app.ws import WsHub
+
+    # 1. ClickHouse batch writer closes its client on transport failure before clearing it
+    closed_count = 0
+
+    class _FailingClient:
+        def command(self, _sql: str) -> None:
+            raise RuntimeError("transient connection drop")
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    cfg = telemetry.TelemetryConfig(
+        enabled=True,
+        disabled_reason=None,
+        service_name="test-svc",
+        service_version="0.2.0",
+        environment="test",
+        otlp_endpoint=None,
+        otlp_headers={},
+        sql_host="example.clickhouse.cloud",
+        sql_port=8443,
+        sql_secure=True,
+        sql_user="default",
+        sql_password="secret",
+        sql_database="default",
+    )
+    writer = telemetry._ClickHouseBatchWriter(
+        cfg,
+        batch_size=1,
+        flush_interval_s=5.0,
+        client_factory=lambda _c: _FailingClient(),
+    )
+    try:
+        writer.enqueue(
+            event_type="turn_advanced",
+            category="analytics",
+            audit_id="aud_err",
+            point_id="p1",
+            latency_ms=10.0,
+            safe_payload="{}",
+        )
+        writer.flush(timeout_s=2.0)
+        assert closed_count >= 1
+        assert writer.last_error is not None
+    finally:
+        writer.close()
+
+    # 2. VoiceMemoProcessor TTS cache enforces both entry count and byte budget via LRU
+    store = SQLiteStore(Path(tmp_path) / "cache.db")
+    obj_store = LocalObjectStore(Path(tmp_path) / "media")
+    try:
+        proc = VoiceMemoProcessor(
+            store=store,
+            object_store=obj_store,
+            tts_cache_max_entries=2,
+            tts_cache_max_bytes=2048,
+        )
+        proc._put_cached_tts("k1", b"a" * 600)
+        proc._put_cached_tts("k2", b"b" * 600)
+        assert proc._get_cached_tts("k1") is not None  # k1 becomes MRU
+        proc._put_cached_tts("k3", b"c" * 600)  # evicts k2 (LRU)
+        assert proc._get_cached_tts("k2") is None
+        assert proc._get_cached_tts("k1") is not None
+        assert proc._get_cached_tts("k3") is not None
+        # Oversized single blob is skipped
+        proc._put_cached_tts("huge", b"x" * 4096)
+        assert proc._get_cached_tts("huge") is None
+
+        # 3. Vision inspector cache includes model_name in key & evicts LRU entries
+        old_max = inspector._MEM_CACHE_MAX_ENTRIES
+        inspector._MEM_CACHE.clear()
+        try:
+            inspector._MEM_CACHE_MAX_ENTRIES = 2
+            sample_pc = PhotoCheck(
+                file="a.jpg",
+                sha="deadbeef" * 8,
+                on_target=True,
+                quality=PhotoQuality(blur=100.0, brightness=120.0, width=800, height=600),
+                clear=True,
+            )
+            inspector._mem_cache_put(("sha1", "pt1", "model-a"), sample_pc)
+            inspector._mem_cache_put(("sha1", "pt1", "model-b"), sample_pc)
+            assert ("sha1", "pt1", "model-a") in inspector._MEM_CACHE
+            assert ("sha1", "pt1", "model-b") in inspector._MEM_CACHE
+            assert inspector._cache_file("sha1", "pt1", "model-a") != inspector._cache_file(
+                "sha1", "pt1", "model-b"
+            )
+            inspector._mem_cache_put(("sha2", "pt1", "model-a"), sample_pc)
+            assert len(inspector._MEM_CACHE) == 2
+            assert ("sha1", "pt1", "model-a") not in inspector._MEM_CACHE
+        finally:
+            inspector._MEM_CACHE_MAX_ENTRIES = old_max
+            inspector._MEM_CACHE.clear()
+
+        # 4. Orchestrator audit lock map is bounded and never evicts held locks
+        orch = AgentOrchestrator(
+            store=store,
+            object_store=obj_store,
+            hub=WsHub(),
+            agent=None,  # type: ignore[arg-type]
+        )
+        orch._max_audit_locks = 2
+
+        async def _check_locks() -> None:
+            l1 = orch._lock_for("aud_1")
+            async with l1:
+                _l2 = orch._lock_for("aud_2")
+                _l3 = orch._lock_for("aud_3")
+                # l1 is held, so aud_2 (idle) was evicted instead of aud_1
+                assert "aud_1" in orch._audit_locks
+                assert "aud_2" not in orch._audit_locks
+                assert "aud_3" in orch._audit_locks
+
+        asyncio.run(_check_locks())
+    finally:
+        store.close()
+
+
 def test_clickhouse_olap_sync_strips_pii_backfills_and_replicates_writes(tmp_path: Any) -> None:
     from app.models import ChatMessage, Flag, MessageSender, PropertyMetadata, RoofAnalysis, SolarPotential
     from app.services.clickhouse_olap import ClickHouseOLAPSync, audit_to_olap_row
@@ -443,3 +572,420 @@ def test_clickhouse_olap_sync_strips_pii_backfills_and_replicates_writes(tmp_pat
     assert any("CREATE TABLE IF NOT EXISTS rsc_audits" in d for d in ddl_calls)
     assert any("CREATE TABLE IF NOT EXISTS rsc_flags" in d for d in ddl_calls)
     assert any("CREATE TABLE IF NOT EXISTS rsc_messages" in d for d in ddl_calls)
+
+
+def test_pytest_collection_guard_and_extended_observability_metrics() -> None:
+    """Verify pytest module detection blocks live ClickHouse export even without PYTEST_CURRENT_TEST,
+    and verify cost, vision defects, property intel, 3DGS, verify, media, and audit lifecycle metrics.
+    """
+    import os
+
+    old_current = os.environ.pop("PYTEST_CURRENT_TEST", None)
+    old_allow = os.environ.pop("RSC_TELEMETRY_ALLOW_IN_TESTS", None)
+    try:
+        cfg = telemetry.resolve_telemetry_config()
+        assert cfg.enabled is False
+        assert cfg.disabled_reason == "disabled_in_pytest"
+    finally:
+        if old_current is not None:
+            os.environ["PYTEST_CURRENT_TEST"] = old_current
+        if old_allow is not None:
+            os.environ["RSC_TELEMETRY_ALLOW_IN_TESTS"] = old_allow
+
+    telemetry.reset_analytics_mirror()
+
+    telemetry.record_llm_metrics(
+        model="gemini-3.8-flash",
+        operation="PointExtractionOut",
+        duration_ms=410.0,
+        status="ok",
+        input_tokens=10_000,
+        output_tokens=2_000,
+    )
+    telemetry.record_vision_metrics(
+        point_id="pv_meter_cabinet",
+        duration_ms=22.0,
+        cached=False,
+        clear=False,
+        on_target=False,
+        short_circuit=True,
+        issues=["too_dark", "blurry"],
+    )
+    telemetry.record_voice_metrics(
+        operation="stt",
+        provider="gradium",
+        duration_ms=340.0,
+        status="ok",
+        audio_duration_s=12.5,
+    )
+    telemetry.record_property_intel_metrics(
+        status="ready",
+        duration_ms=890.0,
+        data_sources=["osm_nominatim", "berlin_alkis", "germany_lod2_3d_roof", "eu_jrc_pvgis_v5_3"],
+        error_sources=[],
+        audit_id="aud_obs_1",
+        estimated_pv_kwp=14.2,
+        pitch_assumed=False,
+    )
+    telemetry.record_scene3d_metrics(
+        event="completed",
+        execution_mode="local_demo",
+        audit_id="aud_obs_1",
+        job_id="s3d_1",
+        preset="fast",
+        duration_ms=2450.0,
+        gaussian_count=42_000,
+        file_size_bytes=512_000,
+    )
+    telemetry.record_verify_metrics(
+        operation="start",
+        duration_ms=215.0,
+        status="ok",
+        http_status=202,
+    )
+    telemetry.record_media_upload_metrics(
+        kind="image",
+        size_bytes=204_800,
+        audit_id="aud_obs_1",
+        uploaded_by="homeowner",
+    )
+    telemetry.record_audit_lifecycle_event(
+        "flag_dismissed",
+        audit_id="aud_obs_1",
+        flag_id="flag_roof_obstacles",
+    )
+    telemetry.record_audit_lifecycle_event(
+        "audit_decision_submitted",
+        audit_id="aud_obs_1",
+        choice="approve",
+        decision_age_s=185.0,
+    )
+    telemetry.record_ws_presence_metrics(connected=True, active_count=3)
+
+    snap = telemetry.get_telemetry_overview()["metrics"]
+    assert snap["llm"]["estimated_cost_eur"] > 0
+    assert snap["vision"]["short_circuits"] == 1
+    assert snap["vision"]["issues_by_type"]["too_dark"] == 1
+    assert snap["vision"]["issues_by_type"]["blurry"] == 1
+    assert snap["voice"]["stt_audio_seconds_total"] == 12.5
+    assert snap["voice"]["estimated_cost_eur"] > 0
+    assert snap["property_intel"]["enrich_total"] == 1
+    assert snap["property_intel"]["sources_hit"]["germany_lod2_3d_roof"] == 1
+    assert snap["scene3d"]["events"]["completed"] == 1
+    assert snap["verify"]["calls_total"] == 1
+    assert snap["operations"]["flags_dismissed"] == 1
+    assert snap["operations"]["decisions_by_choice"]["approve"] == 1
+    assert snap["operations"]["decision_age_p50_s"] == 185.0
+    assert snap["operations"]["media_bytes_total"] == 204_800
+    assert snap["operations"]["ws_active_homeowners"] == 3
+
+
+def test_clickhouse_batch_writer_writes_ai_metrics_and_flag_dismissal_tombstone() -> None:
+    from app.services.clickhouse_olap import ClickHouseOLAPSync
+
+    commands: list[str] = []
+    inserts: list[tuple[str, list[list[Any]], list[str]]] = []
+
+    class _FakeClient:
+        def command(self, sql: str) -> None:
+            commands.append(sql)
+
+        def insert(self, table: str, rows: list[list[Any]], column_names: list[str]) -> None:
+            inserts.append((table, list(rows), list(column_names)))
+
+        def close(self) -> None:
+            pass
+
+    cfg = telemetry.TelemetryConfig(
+        enabled=True,
+        disabled_reason=None,
+        service_name="test-svc",
+        service_version="0.2.0",
+        environment="test",
+        otlp_endpoint=None,
+        otlp_headers={},
+        sql_host="example.clickhouse.cloud",
+        sql_port=8443,
+        sql_secure=True,
+        sql_user="default",
+        sql_password="secret",
+        sql_database="default",
+    )
+
+    writer = telemetry._ClickHouseBatchWriter(
+        cfg,
+        batch_size=2,
+        flush_interval_s=5.0,
+        client_factory=lambda _c: _FakeClient(),
+    )
+    try:
+        assert writer.enqueue_ai_metric(
+            subsystem="llm",
+            provider="gemini",
+            operation="PointExtractionOut",
+            model="gemini-3.8-flash",
+            status="ok",
+            duration_ms=420.0,
+            input_tokens=1500,
+            output_tokens=200,
+            estimated_cost_eur=0.00023,
+            audit_id="aud_m1",
+        )
+        assert writer.flush(timeout_s=2.0) is True
+        assert writer.stats()["ai_metrics_written"] == 1
+    finally:
+        writer.close()
+
+    assert any("CREATE TABLE IF NOT EXISTS rsc_ai_metrics" in c for c in commands)
+    assert any(tbl == "rsc_ai_metrics" for tbl, _, _ in inserts)
+
+    # Also test dismissed flag tombstone in ClickHouseOLAPSync
+    olap_inserts: list[tuple[str, list[list[Any]], list[str]]] = []
+
+    class _FakeOlap:
+        def command(self, _sql: str) -> None:
+            pass
+
+        def insert(self, table: str, rows: list[list[Any]], column_names: list[str]) -> None:
+            olap_inserts.append((table, list(rows), list(column_names)))
+
+        def close(self) -> None:
+            pass
+
+    olap = ClickHouseOLAPSync(
+        config=cfg,
+        batch_size=1,
+        flush_interval_s=5.0,
+        client_factory=lambda _c: _FakeOlap(),
+    )
+    try:
+        olap.sync_flag_dismissed(
+            audit_id="aud_d1",
+            flag_id="flag_old_meter_cabinet",
+            level="high",
+            address="Musterstr. 1, 10115 Berlin",
+        )
+        assert olap.flush(timeout_s=2.0) is True
+    finally:
+        olap.close()
+
+    flag_batches = [(rows, cols) for tbl, rows, cols in olap_inserts if tbl == "rsc_flags"]
+    assert flag_batches
+    rows, cols = flag_batches[0]
+    assert "is_active" in cols
+    assert rows[0][cols.index("is_active")] == 0
+    assert rows[0][cols.index("flag_id")] == "flag_old_meter_cabinet"
+
+
+def test_resolve_telemetry_config_blocks_pytest_even_without_current_test_env(
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setenv(
+        "CLICKHOUSE_HOST",
+        "https://saok5r92aj.otel.us-east-2.aws.clickhouse.cloud:4318/",
+    )
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("RSC_TELEMETRY_ALLOW_IN_TESTS", raising=False)
+
+    # `pytest` is in sys.modules during collection and execution, preventing import-time leaks
+    cfg = telemetry.resolve_telemetry_config()
+    assert cfg.enabled is False
+    assert cfg.disabled_reason == "disabled_in_pytest"
+
+
+def test_expanded_observability_recorders_and_ai_metrics_batch_writer() -> None:
+    telemetry.reset_analytics_mirror()
+
+    telemetry.record_llm_metrics(
+        model="gemini-3.8-flash",
+        operation="PointExtractionOut",
+        duration_ms=420.0,
+        status="ok",
+        input_tokens=10_000,
+        output_tokens=1_000,
+    )
+    telemetry.record_vision_metrics(
+        point_id="pv_meter_cabinet",
+        duration_ms=28.0,
+        cached=False,
+        clear=False,
+        on_target=False,
+        short_circuit=True,
+        issues=["too_dark", "blurry"],
+    )
+    telemetry.record_voice_metrics(
+        operation="stt",
+        provider="gradium",
+        duration_ms=480.0,
+        status="ok",
+        audio_duration_s=12.5,
+    )
+    telemetry.record_property_intel_metrics(
+        status="ready",
+        duration_ms=1320.0,
+        data_sources=["osm_nominatim", "berlin_alkis", "eu_jrc_pvgis_v5_3"],
+        error_sources=[],
+        audit_id="aud_obs_1",
+        estimated_pv_kwp=12.4,
+        pitch_assumed=False,
+    )
+    telemetry.record_scene3d_metrics(
+        event="completed",
+        execution_mode="local_demo",
+        audit_id="aud_obs_1",
+        job_id="s3d_1",
+        preset="fast",
+        duration_ms=2450.0,
+        gaussian_count=125000,
+        file_size_bytes=2_500_000,
+    )
+    telemetry.record_verify_metrics(
+        operation="start",
+        duration_ms=215.0,
+        status="ok",
+        http_status=202,
+    )
+    telemetry.record_media_upload_metrics(
+        kind="image",
+        size_bytes=524288,
+        audit_id="aud_obs_1",
+        uploaded_by="homeowner",
+    )
+    telemetry.record_audit_lifecycle_event(
+        "flag_dismissed",
+        audit_id="aud_obs_1",
+        flag_id="flag_roof_obstacles",
+    )
+    telemetry.record_audit_lifecycle_event(
+        "audit_decision_submitted",
+        audit_id="aud_obs_1",
+        choice="approve",
+        decision_age_s=185.0,
+    )
+    telemetry.record_ws_presence_metrics(connected=True, active_count=3)
+
+    m = telemetry.get_telemetry_overview()["metrics"]
+    assert m["llm"]["estimated_cost_eur"] > 0
+    assert m["vision"]["short_circuits"] == 1
+    assert m["vision"]["issues_by_type"]["too_dark"] == 1
+    assert m["voice"]["stt_audio_seconds_total"] == 12.5
+    assert m["voice"]["estimated_cost_eur"] > 0
+    assert m["property_intel"]["enrich_total"] == 1
+    assert m["property_intel"]["sources_hit"]["berlin_alkis"] == 1
+    assert m["scene3d"]["events"]["completed"] == 1
+    assert m["verify"]["calls_total"] == 1
+    assert m["operations"]["flags_dismissed"] == 1
+    assert m["operations"]["decisions_by_choice"]["approve"] == 1
+    assert m["operations"]["decision_age_p50_s"] == 185.0
+    assert m["operations"]["media_bytes_total"] == 524288
+    assert m["operations"]["ws_active_homeowners"] == 3
+
+    # Verify _ClickHouseBatchWriter persists `rsc_ai_metrics` rows cleanly
+    inserts: list[tuple[str, list[list[Any]], list[str]]] = []
+
+    class _FakeMetricsClient:
+        def command(self, _sql: str) -> None:
+            pass
+
+        def insert(self, table: str, rows: list[list[Any]], column_names: list[str]) -> None:
+            inserts.append((table, list(rows), list(column_names)))
+
+        def close(self) -> None:
+            pass
+
+    cfg = telemetry.TelemetryConfig(
+        enabled=True,
+        disabled_reason=None,
+        service_name="test-svc",
+        service_version="0.2.0",
+        environment="test",
+        otlp_endpoint=None,
+        otlp_headers={},
+        sql_host="example.clickhouse.cloud",
+        sql_port=8443,
+        sql_secure=True,
+        sql_user="default",
+        sql_password="secret",
+        sql_database="default",
+    )
+    writer = telemetry._ClickHouseBatchWriter(
+        cfg,
+        batch_size=2,
+        flush_interval_s=5.0,
+        client_factory=lambda _c: _FakeMetricsClient(),
+    )
+    try:
+        assert writer.enqueue_ai_metric(
+            subsystem="llm",
+            provider="gemini",
+            operation="PointExtractionOut",
+            model="gemini-3.8-flash",
+            status="ok",
+            duration_ms=410.0,
+            input_tokens=5000,
+            output_tokens=500,
+            estimated_cost_eur=0.0007,
+            audit_id="aud_obs_1",
+        )
+        assert writer.flush(timeout_s=2.0) is True
+        assert writer.stats()["ai_metrics_written"] == 1
+    finally:
+        writer.close()
+
+    assert any(tbl == "rsc_ai_metrics" for tbl, _, _ in inserts)
+
+
+def test_olap_sync_flag_dismissed_writes_inactive_tombstone() -> None:
+    from app.services.clickhouse_olap import ClickHouseOLAPSync
+
+    inserts: list[tuple[str, list[list[Any]], list[str]]] = []
+
+    class _FakeClient:
+        def command(self, _sql: str) -> None:
+            pass
+
+        def insert(self, table: str, rows: list[list[Any]], column_names: list[str]) -> None:
+            inserts.append((table, list(rows), list(column_names)))
+
+        def close(self) -> None:
+            pass
+
+    cfg = telemetry.TelemetryConfig(
+        enabled=True,
+        disabled_reason=None,
+        service_name="test-olap",
+        service_version="0.2.0",
+        environment="test",
+        otlp_endpoint=None,
+        otlp_headers={},
+        sql_host="example.clickhouse.cloud",
+        sql_port=8443,
+        sql_secure=True,
+        sql_user="default",
+        sql_password="secret",
+        sql_database="default",
+    )
+    olap = ClickHouseOLAPSync(
+        config=cfg,
+        batch_size=1,
+        flush_interval_s=5.0,
+        client_factory=lambda _c: _FakeClient(),
+    )
+    try:
+        olap.sync_flag_dismissed(
+            audit_id="aud_tomb_1",
+            flag_id="flag_roof_obstacles",
+            level="low",
+            address="Musterstraße 1, 10115 Berlin",
+        )
+        assert olap.flush(timeout_s=2.0) is True
+    finally:
+        olap.close()
+
+    flag_batches = [(rows, cols) for tbl, rows, cols in inserts if tbl == "rsc_flags"]
+    assert flag_batches
+    rows, cols = flag_batches[0]
+    assert "is_active" in cols
+    active_idx = cols.index("is_active")
+    assert rows[0][active_idx] == 0
+    assert "Musterstraße" not in " ".join(str(x) for x in rows[0])

@@ -338,3 +338,199 @@ def test_otp_cooldown_rate_limit_and_homeowner_audit_creation(tmp_path: Path) ->
             headers={"X-Homeowner-Token": reg["session_token"]},
         )
         assert created.status_code == 201, created.text
+
+
+def test_otp_attempt_lockout_cooldown_non_pending_ip_limit_and_atomic_verify(tmp_path: Path) -> None:
+    stub = StubVerifyProvider(expected_code="246810")
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "app.db",
+        media_dir=tmp_path / "media",
+        auto_enrich_property=False,
+        auth_required=True,
+        auth_otp_cooldown_seconds=30,
+        auth_otp_max_per_window=5,
+        auth_otp_max_attempts=2,
+        auth_otp_max_per_ip_window=2,
+    )
+    app = create_app(settings=settings, property_service=None, verify_service=stub)
+
+    with TestClient(app) as client:
+        # 1. Start OTP and exhaust max_attempts=2 -> challenge becomes locked (429)
+        s1 = client.post("/api/v1/auth/otp/start", json={"phone_number": "+4915111110001"})
+        assert s1.status_code == 200
+        chl1 = s1.json()["challenge_id"]
+
+        bad1 = client.post(
+            "/api/v1/auth/otp/verify",
+            json={"challenge_id": chl1, "phone_number": "+4915111110001", "code": "000000"},
+        )
+        assert bad1.status_code == 401
+
+        bad2 = client.post(
+            "/api/v1/auth/otp/verify",
+            json={"challenge_id": chl1, "phone_number": "+4915111110001", "code": "000000"},
+        )
+        assert bad2.status_code == 429
+
+        # Even the right code is now rejected because the challenge is locked
+        after_lock = client.post(
+            "/api/v1/auth/otp/verify",
+            json={"challenge_id": chl1, "phone_number": "+4915111110001", "code": "246810"},
+        )
+        assert after_lock.status_code == 429
+
+        # 2. Cooldown still applies even though latest challenge is now 'locked' (not 'pending')
+        resend_locked = client.post(
+            "/api/v1/auth/otp/start", json={"phone_number": "+4915111110001"}
+        )
+        assert resend_locked.status_code == 429
+
+        # 3. Per-IP rate limit blocks SMS pumping across distinct phone numbers (limit=2)
+        s2 = client.post("/api/v1/auth/otp/start", json={"phone_number": "+4915111110002"})
+        assert s2.status_code == 200
+        s3 = client.post("/api/v1/auth/otp/start", json={"phone_number": "+4915111110003"})
+        assert s3.status_code == 429
+        assert "retry-after" in s3.headers
+
+        # 4. Atomic claim prevents concurrent verify races on a single challenge
+        chl2 = s2.json()["challenge_id"]
+        outcome1, rec1 = app.state.container.store.claim_otp_challenge_for_verify(
+            chl2, "+4915111110002", max_attempts=2
+        )
+        outcome2, _rec2 = app.state.container.store.claim_otp_challenge_for_verify(
+            chl2, "+4915111110002", max_attempts=2
+        )
+        assert outcome1 == "ok" and rec1 is not None
+        assert outcome2 == "already_used"
+
+
+def test_voice_media_and_thread_routes_require_auth_and_scope(tmp_path: Path) -> None:
+    """F-03: Voice, media, and thread endpoints reject unauthenticated & cross-homeowner callers."""
+    stub = StubVerifyProvider(expected_code="135790")
+    app = create_app(
+        settings=_auth_settings(tmp_path, cooldown_s=0),
+        property_service=None,
+        verify_service=stub,
+    )
+
+    # Login backoffice user on one client, register two homeowners on separate cookie jars
+    with TestClient(app) as bo_client, TestClient(app) as ho_a_client, TestClient(app) as ho_b_client, TestClient(app) as anon_client:
+        s = bo_client.post("/api/v1/auth/otp/start", json={"phone_number": "+4915100099900"}).json()
+        v = bo_client.post(
+            "/api/v1/auth/otp/verify",
+            json={"challenge_id": s["challenge_id"], "phone_number": "+4915100099900", "code": "135790"},
+        ).json()
+        bo_headers = {"Authorization": f"Bearer {v['access_token']}"}
+
+        reg_a = ho_a_client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+4915100011111", "display_name": "Homeowner A"},
+        )
+        assert reg_a.status_code == 200
+        assert "rsc_homeowner_session" in reg_a.cookies
+        tok_a = reg_a.json()["session_token"]
+
+        reg_b = ho_b_client.post(
+            "/api/v1/messaging/register",
+            json={"phone_number": "+4915100022222", "display_name": "Homeowner B"},
+        )
+        assert reg_b.status_code == 200
+        tok_b = reg_b.json()["session_token"]
+
+        audit_a = bo_client.post(
+            "/api/v1/audits",
+            headers=bo_headers,
+            json={"homeowner_phone": "+4915100011111", "address": "Allee 1, Berlin"},
+        ).json()
+        audit_b = bo_client.post(
+            "/api/v1/audits",
+            headers=bo_headers,
+            json={"homeowner_phone": "+4915100022222", "address": "Allee 2, Berlin"},
+        ).json()
+
+        # Homeowner A uploads an image & voice memo to own thread
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+            b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        up_a = ho_a_client.post(
+            "/api/v1/media/upload",
+            data={"thread_id": audit_a["thread_id"]},
+            files={"file": ("photo.png", tiny_png, "image/png")},
+        )
+        assert up_a.status_code == 200, up_a.text
+        media_a_id = up_a.json()["media_id"]
+
+        # Own media returns private Cache-Control
+        get_a = ho_a_client.get(f"/api/v1/media/{media_a_id}")
+        assert get_a.status_code == 200
+        assert "private" in get_a.headers.get("cache-control", "").lower()
+
+        # Unauthenticated caller is blocked (401) everywhere
+        assert anon_client.get("/api/v1/voice/transcriptions").status_code == 401
+        assert anon_client.get(f"/api/v1/audits/{audit_a['audit_id']}/transcriptions").status_code == 401
+        assert anon_client.get(f"/api/v1/messaging/threads/{audit_a['thread_id']}/messages").status_code == 401
+        assert anon_client.get(f"/api/v1/messaging/threads/{audit_a['thread_id']}/transcriptions").status_code == 401
+        assert anon_client.get(f"/api/v1/media/{media_a_id}").status_code == 401
+        assert anon_client.get(f"/api/v1/media/{media_a_id}/thumbnail").status_code == 401
+        assert (
+            anon_client.post(
+                "/api/v1/media/upload",
+                files={"file": ("x.png", tiny_png, "image/png")},
+            ).status_code
+            == 401
+        )
+        assert (
+            anon_client.post(
+                "/api/v1/voice/memos",
+                data={"thread_id": audit_a["thread_id"], "send_message": "true"},
+                files={"file": ("v.wav", b"RIFF....WAVE", "audio/wav")},
+            ).status_code
+            == 401
+        )
+        assert anon_client.post(f"/api/v1/voice/memos/{media_a_id}/transcribe").status_code == 401
+
+        # Homeowner B cannot access backoffice-only transcript dumps (401) or Homeowner A's resources (403)
+        assert ho_b_client.get("/api/v1/voice/transcriptions").status_code == 401
+        assert ho_b_client.get(f"/api/v1/audits/{audit_a['audit_id']}/transcriptions").status_code == 401
+        assert ho_b_client.get(f"/api/v1/messaging/threads/{audit_a['thread_id']}/messages").status_code == 403
+        assert ho_b_client.get(f"/api/v1/messaging/threads/{audit_a['thread_id']}/transcriptions").status_code == 403
+        assert ho_b_client.get(f"/api/v1/media/{media_a_id}").status_code == 403
+        assert (
+            ho_b_client.post(
+                "/api/v1/media/upload",
+                data={"thread_id": audit_a["thread_id"]},
+                files={"file": ("spoof.png", tiny_png, "image/png")},
+            ).status_code
+            == 403
+        )
+        assert (
+            ho_b_client.post(
+                "/api/v1/voice/memos",
+                data={"thread_id": audit_a["thread_id"], "send_message": "true", "auto_transcribe": "false"},
+                files={"file": ("spoof.wav", b"RIFF....WAVE", "audio/wav")},
+            ).status_code
+            == 403
+        )
+
+        # Homeowner A can access own messages via X-Homeowner-Token header (even without cookie)
+        hdr_res = anon_client.get(
+            f"/api/v1/messaging/threads/{audit_a['thread_id']}/messages",
+            headers={"X-Homeowner-Token": tok_a},
+        )
+        assert hdr_res.status_code == 200
+        assert (
+            anon_client.get(
+                f"/api/v1/messaging/threads/{audit_a['thread_id']}/messages",
+                headers={"X-Homeowner-Token": tok_b},
+            ).status_code
+            == 403
+        )
+
+        # Backoffice user can access all of them cleanly
+        assert bo_client.get("/api/v1/voice/transcriptions", headers=bo_headers).status_code == 200
+        assert bo_client.get(f"/api/v1/audits/{audit_a['audit_id']}/transcriptions", headers=bo_headers).status_code == 200
+        assert bo_client.get(f"/api/v1/media/{media_a_id}", headers=bo_headers).status_code == 200
+        assert bo_client.get(f"/api/v1/messaging/threads/{audit_b['thread_id']}/messages", headers=bo_headers).status_code == 200

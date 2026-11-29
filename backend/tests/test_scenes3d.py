@@ -277,8 +277,8 @@ def test_webhook_updates_and_secret_protection(
         assert create_resp.status_code == 200
         job_id = create_resp.json()["job_id"]
 
-        # Without secret configured, webhook updates succeed
-        wh_ok = client.post(
+        # Without secret configured, webhook must FAIL CLOSED (503)
+        wh_disabled = client.post(
             f"/api/v1/scenes3d/jobs/{job_id}/webhook",
             json={
                 "status": "reconstructing_3dgs",
@@ -286,12 +286,11 @@ def test_webhook_updates_and_secret_protection(
                 "stage_message": "Training 3DGS on NVIDIA L4...",
             },
         )
-        assert wh_ok.status_code == 200
-        assert wh_ok.json()["status"] == "reconstructing_3dgs"
-        assert wh_ok.json()["progress_pct"] == 55
+        assert wh_disabled.status_code == 503
 
         # Configure webhook secret -> missing or wrong secret rejected with 401
         monkeypatch.setenv("GCP_3DGS_WEBHOOK_SECRET", "top-secret-l4-token")
+        monkeypatch.setenv("GCP_3DGS_SCENES_BUCKET", "sitecheck-scenes-prod")
 
         wh_missing = client.post(
             f"/api/v1/scenes3d/jobs/{job_id}/webhook",
@@ -306,7 +305,45 @@ def test_webhook_updates_and_secret_protection(
         )
         assert wh_wrong.status_code == 401
 
-        # Correct secret succeeds and updates metrics
+        # Arbitrary GCS bucket / cross-audit prefix / unsafe scheme must be rejected (400)
+        wh_evil_bucket = client.post(
+            f"/api/v1/scenes3d/jobs/{job_id}/webhook",
+            headers={"X-Webhook-Secret": "top-secret-l4-token"},
+            json={
+                "status": "reconstructing_3dgs",
+                "gcs_scene_uri": f"gs://other-secret-bucket/scenes/audit-webhook-01/{job_id}/scene.spz",
+            },
+        )
+        assert wh_evil_bucket.status_code == 400
+
+        wh_evil_prefix = client.post(
+            f"/api/v1/scenes3d/jobs/{job_id}/webhook",
+            headers={"X-Webhook-Secret": "top-secret-l4-token"},
+            json={
+                "status": "reconstructing_3dgs",
+                "gcs_scene_uri": f"gs://sitecheck-scenes-prod/scenes/other-audit/{job_id}/scene.spz",
+            },
+        )
+        assert wh_evil_prefix.status_code == 400
+
+        wh_evil_url = client.post(
+            f"/api/v1/scenes3d/jobs/{job_id}/webhook",
+            headers={"X-Webhook-Secret": "top-secret-l4-token"},
+            json={
+                "status": "reconstructing_3dgs",
+                "scene_url": "file:///etc/passwd",
+            },
+        )
+        assert wh_evil_url.status_code == 400
+
+        # Invalid/traversal audit_id on upload-url must be rejected (400)
+        bad_audit = client.post(
+            "/api/v1/audits/..bad-audit/scenes3d/upload-url",
+            json={"zone_name": "Plant Room", "filename": "plant.mp4"},
+        )
+        assert bad_audit.status_code == 400
+
+        # Correct secret + valid bucket/prefix succeeds and updates metrics
         wh_valid = client.post(
             f"/api/v1/scenes3d/jobs/{job_id}/webhook",
             headers={"X-Webhook-Secret": "top-secret-l4-token"},
@@ -314,6 +351,7 @@ def test_webhook_updates_and_secret_protection(
                 "status": "ready",
                 "progress_pct": 100,
                 "stage_message": "Uploaded compressed SPZ to GCS.",
+                "gcs_scene_uri": f"gs://sitecheck-scenes-prod/scenes/audit-webhook-01/{job_id}/scene.spz",
                 "scene_url": "https://storage.googleapis.com/example/scene.spz",
                 "gaussian_count": 245000,
                 "file_size_bytes": 3840120,
@@ -672,3 +710,68 @@ def test_save_uploaded_video_preserves_content_type_for_gcs(
         content_type="application/octet-stream",
     )
     assert uploaded_calls[-1][1] == "video/webm"
+
+
+def test_bounded_chunked_uploads_enforce_413_on_media_voice_and_scenes3d(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.config import Settings
+    from app.main import create_app
+    from app.routes import scenes3d as scenes3d_route
+
+    _clear_gcp_env(monkeypatch)
+    monkeypatch.setattr(scenes3d_route, "MAX_VIDEO_UPLOAD_BYTES", 256)
+
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "app.db",
+        media_dir=tmp_path / "media",
+        max_upload_bytes=128,
+        auto_enrich_property=False,
+        auth_required=False,
+    )
+    app = create_app(settings=settings, property_service=None, voice_service=None)
+    with TestClient(app) as client:
+        # 1. /api/v1/media/upload rejects >128 bytes with 413
+        big_media = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("big.bin", b"x" * 300, "application/octet-stream")},
+        )
+        assert big_media.status_code == 413
+
+        # 2. /api/v1/voice/memos rejects >128 bytes with 413
+        big_voice = client.post(
+            "/api/v1/voice/memos",
+            files={"file": ("big.wav", b"x" * 300, "audio/wav")},
+        )
+        assert big_voice.status_code == 413
+
+        # 3. /api/v1/scenes3d PUT & POST reject >256 bytes with 413
+        created = client.post(
+            "/api/v1/audits/audit-limit-01/scenes3d/upload-url",
+            json={"zone_name": "Basement", "filename": "walk.mp4"},
+        )
+        assert created.status_code == 200
+        job_id = created.json()["job_id"]
+
+        big_put = client.put(
+            f"/api/v1/scenes3d/jobs/{job_id}/upload",
+            content=b"v" * 512,
+            headers={"Content-Type": "video/mp4"},
+        )
+        assert big_put.status_code == 413
+
+        big_post = client.post(
+            f"/api/v1/scenes3d/jobs/{job_id}/upload",
+            files={"file": ("walk.mp4", b"v" * 512, "video/mp4")},
+        )
+        assert big_post.status_code == 413
+
+        # Within-limit streamed PUT still succeeds
+        ok_put = client.put(
+            f"/api/v1/scenes3d/jobs/{job_id}/upload",
+            content=b"v" * 100,
+            headers={"Content-Type": "video/mp4"},
+        )
+        assert ok_put.status_code == 200
+        assert ok_put.json()["video_filename"] == "walk.mp4"

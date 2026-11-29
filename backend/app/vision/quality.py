@@ -29,6 +29,7 @@ SPOKEN_REASON_MAP: dict[str, str] = {
     "door_closed": "The cabinet door looks closed — please open the outer door only (don't touch anything inside) and retake.",
     "cut_off": "Part of the subject is cut off — take a step back so the whole area fits in the frame.",
     "wrong_subject": "That doesn't look like the right subject — please check the instructions and try again.",
+    "corrupted_image": "The image file appears corrupted or unreadable — please take another photo and try again.",
 }
 
 
@@ -59,7 +60,29 @@ def _load_gray_and_dims(image_path: Path) -> tuple[np.ndarray, int, int]:
 def check_photo_quality(image_path: Path) -> tuple[PhotoQuality, str]:
     """Run fast OpenCV quality metrics (blur, brightness, highlights, resolution) + SHA-256."""
     sha = compute_sha256(image_path)
-    gray, width, height = _load_gray_and_dims(image_path)
+    try:
+        gray, width, height = _load_gray_and_dims(image_path)
+    except Exception:
+        quality = PhotoQuality(
+            blur=0.0,
+            brightness=0.0,
+            width=0,
+            height=0,
+            issues=["corrupted_image"],
+            spoken_reasons=[SPOKEN_REASON_MAP["corrupted_image"]],
+        )
+        return quality, sha
+
+    if gray.size == 0 or width <= 0 or height <= 0:
+        quality = PhotoQuality(
+            blur=0.0,
+            brightness=0.0,
+            width=max(0, width),
+            height=max(0, height),
+            issues=["corrupted_image"],
+            spoken_reasons=[SPOKEN_REASON_MAP["corrupted_image"]],
+        )
+        return quality, sha
 
     # Normalize size to max 800px on longest edge so Laplacian variance is consistent across resolutions
     max_edge = max(width, height)
@@ -109,6 +132,8 @@ def check_photo_quality(image_path: Path) -> tuple[PhotoQuality, str]:
 
 def is_severely_unreadable(quality: PhotoQuality) -> bool:
     """True when code-only checks alone decisively warrant an instant retake without spending a vision call."""
+    if "corrupted_image" in quality.issues:
+        return True
     if quality.brightness < SEVERE_DARK_THRESHOLD:
         return True
     if "too_small" in quality.issues:

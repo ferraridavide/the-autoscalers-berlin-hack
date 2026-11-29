@@ -1,17 +1,23 @@
-"""Gradium voice integration: ffmpeg audio normalization, STT, cached TTS, and script pre-generation."""
+"""Gradium voice helpers delegating to the canonical `GradiumVoiceService` in `app.services.voice_memo`."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
-import subprocess
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
 
-from app.telemetry import get_tracer, record_span_exception
+from app.config import DEFAULT_GRADIUM_BASE_URL
+
+if TYPE_CHECKING:
+    from app.services.voice_memo import GradiumVoiceService
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 load_dotenv(REPO_ROOT / ".env")
@@ -24,72 +30,51 @@ def is_audio_file(path: Path) -> bool:
     return path.suffix.lower() in AUDIO_EXTENSIONS
 
 
+def _build_gradium_service() -> GradiumVoiceService:
+    from app.services.voice_memo import DEFAULT_GRADIUM_TTS_VOICE_ID, GradiumVoiceService
+
+    return GradiumVoiceService(
+        api_key=os.environ.get("GRADIUM_API_KEY", "").strip() or None,
+        base_url=os.environ.get("GRADIUM_BASE_URL", DEFAULT_GRADIUM_BASE_URL),
+        model_name=os.environ.get("GRADIUM_STT_MODEL", "default"),
+        default_language=os.environ.get("GRADIUM_LANGUAGE", "en,de"),
+        tts_voice_id=os.environ.get("GRADIUM_TTS_VOICE_ID", DEFAULT_GRADIUM_TTS_VOICE_ID),
+    )
+
+
 def normalize_audio_to_wav(input_path: Path, output_path: Path | None = None) -> Path:
-    """Convert any browser/phone recording (webm/opus, mp4/aac, m4a, etc.) to 16 kHz mono PCM WAV."""
+    """Convert any browser/phone recording to 24 kHz mono PCM WAV via the shared normalizer."""
+    from app.services.voice_memo import normalize_audio_to_wav_bytes
+
+    wav_bytes, _duration = normalize_audio_to_wav_bytes(input_path)
+    created_temp = output_path is None
     if output_path is None:
         fd, tmp_name = tempfile.mkstemp(suffix=".wav", prefix="rsc_stt_")
         os.close(fd)
         output_path = Path(tmp_name)
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(input_path),
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-        str(output_path),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg conversion failed: {proc.stderr.strip()[:300]}")
-    return output_path
+    try:
+        output_path.write_bytes(wav_bytes)
+        return output_path
+    except Exception:
+        if created_temp and output_path.exists():
+            try:
+                output_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 async def transcribe_audio(audio_path: Path, *, language: str = "en") -> str:
-    """Transcribe a homeowner voice recording via ffmpeg -> Gradium STT."""
-    tracer = get_tracer("app.agent.voice")
-    with tracer.start_as_current_span("voice.gradium_stt") as span:
-        span.set_attribute("voice.language", language)
-        span.set_attribute("voice.file", audio_path.name)
-        api_key = os.environ.get("GRADIUM_API_KEY", "").strip()
-        if not api_key:
-            span.set_attribute("voice.skipped", "missing_api_key")
-            return ""
-
-        tmp_wav: Path | None = None
-        try:
-            tmp_wav = await asyncio.to_thread(normalize_audio_to_wav, audio_path)
-            wav_bytes = tmp_wav.read_bytes()
-            span.set_attribute("voice.wav_bytes", len(wav_bytes))
-
-            import gradium
-
-            client = gradium.GradiumClient(api_key=api_key)
-            setup: gradium.STTSetup = {
-                "model_name": "default",
-                "input_format": "wav",
-                "json_config": {"language": language},
-            }
-            result = await client.stt(setup=setup, audio=wav_bytes)
-            transcript = (result.text or "").strip()
-            span.set_attribute("voice.transcript_chars", len(transcript))
-            span.set_attribute("voice.ok", True)
-            return transcript
-        except Exception as exc:
-            record_span_exception(span, exc)
-            span.set_attribute("voice.ok", False)
-            return ""
-        finally:
-            if tmp_wav and tmp_wav.exists():
-                try:
-                    tmp_wav.unlink()
-                except Exception:
-                    pass
+    """Transcribe a homeowner voice recording via the canonical GradiumVoiceService."""
+    service = _build_gradium_service()
+    if not service.is_configured:
+        return ""
+    try:
+        result = await service.transcribe_file(audio_path, language=language)
+        return (result.text or "").strip()
+    except Exception as exc:
+        logger.warning("Gradium agent STT transcription failed for %s: %s", audio_path.name, exc)
+        return ""
 
 
 def _tts_cache_path(text: str, voice: str) -> Path:
@@ -103,49 +88,38 @@ async def synthesize_speech(
     voice: str = "default",
     use_cache: bool = True,
 ) -> Path | None:
-    """Synthesize spoken bot reply via Gradium TTS (WAV), cached on disk by text hash."""
+    """Synthesize spoken bot reply via GradiumVoiceService (WAV), cached on disk by text hash."""
     clean_text = text.strip()
     if not clean_text:
         return None
 
-    tracer = get_tracer("app.agent.voice")
-    with tracer.start_as_current_span("voice.gradium_tts") as span:
-        span.set_attribute("voice.name", voice)
-        span.set_attribute("voice.text_chars", len(clean_text))
+    from app.services.voice_memo import DEFAULT_GRADIUM_TTS_VOICE_ID, _fix_streaming_wav_header
 
-        cache_path = _tts_cache_path(clean_text, voice)
-        if use_cache and cache_path.exists() and cache_path.stat().st_size > 44:
-            span.set_attribute("voice.cached", True)
-            span.set_attribute("voice.ok", True)
-            return cache_path
+    resolved_voice_id = None if (not voice or voice == "default") else voice
+    cache_key_voice = resolved_voice_id or DEFAULT_GRADIUM_TTS_VOICE_ID
+    cache_path = _tts_cache_path(clean_text, cache_key_voice)
+    if use_cache and cache_path.exists() and cache_path.stat().st_size > 44:
+        return cache_path
 
-        span.set_attribute("voice.cached", False)
-        api_key = os.environ.get("GRADIUM_API_KEY", "").strip()
-        if not api_key:
-            span.set_attribute("voice.skipped", "missing_api_key")
+    service = _build_gradium_service()
+    if not service.is_configured:
+        return None
+
+    try:
+        raw_wav = await service.synthesize_speech(clean_text, voice_id=resolved_voice_id)
+        if not raw_wav or len(raw_wav) <= 44:
             return None
+        fixed_wav = _fix_streaming_wav_header(raw_wav)
 
-        try:
-            import gradium
-
-            client = gradium.GradiumClient(api_key=api_key)
-            setup: gradium.TTSSetup = {
-                "model_name": "default",
-                "output_format": "wav",
-            }
-            if voice and voice != "default":
-                setup["voice"] = voice
-            # Gradium free tier caps at 1500 chars per session
-            result = await client.tts(setup=setup, text=clean_text[:1400])
+        def _write_cache() -> None:
             TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(result.raw_data)
-            span.set_attribute("voice.audio_bytes", len(result.raw_data))
-            span.set_attribute("voice.ok", True)
-            return cache_path
-        except Exception as exc:
-            record_span_exception(span, exc)
-            span.set_attribute("voice.ok", False)
-            return None
+            cache_path.write_bytes(fixed_wav)
+
+        await asyncio.to_thread(_write_cache)
+        return cache_path
+    except Exception as exc:
+        logger.warning("Gradium agent TTS synthesis failed: %s", exc)
+        return None
 
 
 async def pregenerate_point_scripts(voice: str = "default") -> dict[str, Path | None]:

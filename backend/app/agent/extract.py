@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -9,6 +10,8 @@ from pydantic import BaseModel, Field
 
 from app.agent.llm import DEFAULT_FAST_MODEL, generate_structured, has_gemini_key
 from app.models import ChecklistItem, Evidence, FilledItem, PhotoCheck, Point
+
+logger = logging.getLogger(__name__)
 
 
 class ExtractedItemOut(BaseModel):
@@ -43,16 +46,29 @@ class PointExtractionResult(BaseModel):
 _WORD_TO_DIGIT = {
     "zero": "0",
     "oh": "0",
+    "null": "0",
     "one": "1",
+    "eins": "1",
     "two": "2",
+    "zwei": "2",
     "three": "3",
+    "drei": "3",
     "four": "4",
+    "vier": "4",
     "five": "5",
+    "fünf": "5",
+    "fuenf": "5",
     "six": "6",
+    "sechs": "6",
     "seven": "7",
+    "sieben": "7",
     "eight": "8",
+    "acht": "8",
     "nine": "9",
+    "neun": "9",
 }
+
+_METER_SEPARATOR_WORDS = frozenset({"dash", "hyphen", "slash", "bindestrich"})
 
 
 def normalize_spoken_meter_number(text: str) -> str | None:
@@ -61,17 +77,19 @@ def normalize_spoken_meter_number(text: str) -> str | None:
     if direct:
         return direct.group(1)
 
-    tokens = re.findall(r"[A-Za-z0-9]+", text)
+    tokens = re.findall(r"[A-Za-zÄÖÜäöüß0-9]+", text)
     mapped: list[str] = []
     for tok in tokens:
         low = tok.lower()
+        if low in _METER_SEPARATOR_WORDS:
+            continue
         if low in _WORD_TO_DIGIT:
             mapped.append(_WORD_TO_DIGIT[low])
-        elif len(tok) == 1 and tok.isalnum():
+        elif len(tok) == 1 and tok.isascii() and tok.isalnum():
             mapped.append(tok.upper())
         elif tok.isdigit():
             mapped.append(tok)
-        elif re.match(r"^[A-Z]{2,4}\d*$", tok.upper()) and len(tok) <= 4:
+        elif tok.isascii() and re.match(r"^[A-Z]{2,4}\d*$", tok.upper()) and len(tok) <= 4:
             mapped.append(tok.upper())
         else:
             mapped.append(" ")
@@ -97,6 +115,38 @@ def _verify_quote(quote: str | None, combined_text: str) -> str | None:
     return combined_text.strip()[:220]
 
 
+def _match_option_part(
+    raw_token: str,
+    by_id: dict[str, ChecklistPart],
+    by_text: dict[str, ChecklistPart],
+) -> ChecklistPart | None:
+    """Match a single Radio/Checkbox token safely without empty-string or loose-substring false positives."""
+    s = raw_token.strip().lower()
+    if not s:
+        return None
+    if s in by_id:
+        return by_id[s]
+    norm_id = re.sub(r"[\s\-]+", "_", s)
+    if norm_id in by_id:
+        return by_id[norm_id]
+    if s in by_text:
+        return by_text[s]
+
+    # Only allow word-boundary fuzzy matching for tokens of >= 3 chars, and require a unique hit.
+    if len(s) >= 3:
+        s_pat = re.compile(rf"\b{re.escape(s)}\b")
+        matches: list[ChecklistPart] = []
+        for txt, part in by_text.items():
+            if not txt:
+                continue
+            if s_pat.search(txt) or (len(txt) >= 3 and re.search(rf"\b{re.escape(txt)}\b", s)):
+                if part not in matches:
+                    matches.append(part)
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
 def _validate_option_value(
     item: ChecklistItem, raw_val: Any
 ) -> tuple[Any, str | None]:
@@ -105,33 +155,28 @@ def _validate_option_value(
         return None, None
     if item.type == "Radio" and item.parts:
         by_id = {p.id.lower(): p for p in item.parts}
-        by_text = {(p.text or "").lower(): p for p in item.parts}
-        val_str = str(raw_val[0] if isinstance(raw_val, list) and raw_val else raw_val).strip().lower()
-        if val_str in by_id:
-            p = by_id[val_str]
+        by_text = {(p.text or "").strip().lower(): p for p in item.parts}
+        if isinstance(raw_val, list):
+            if not raw_val:
+                return None, None
+            val_str = str(raw_val[0])
+        else:
+            val_str = str(raw_val)
+        p = _match_option_part(val_str, by_id, by_text)
+        if p is not None:
             return p.id, p.text or p.id
-        if val_str in by_text:
-            p = by_text[val_str]
-            return p.id, p.text or p.id
-        for txt, p in by_text.items():
-            if txt and (val_str in txt or txt in val_str):
-                return p.id, p.text or p.id
         return None, None
 
     if item.type == "Checkbox" and item.parts:
         by_id = {p.id.lower(): p for p in item.parts}
-        by_text = {(p.text or "").lower(): p for p in item.parts}
+        by_text = {(p.text or "").strip().lower(): p for p in item.parts}
         raw_list = raw_val if isinstance(raw_val, list) else [raw_val]
         matched_ids: list[str] = []
         matched_labels: list[str] = []
         for rv in raw_list:
-            s = str(rv).strip().lower()
-            p = by_id.get(s) or by_text.get(s)
-            if not p:
-                for txt, cand in by_text.items():
-                    if txt and (s in txt or txt in s):
-                        p = cand
-                        break
+            if rv is None:
+                continue
+            p = _match_option_part(str(rv), by_id, by_text)
             if p and p.id not in matched_ids:
                 matched_ids.append(p.id)
                 matched_labels.append(p.text or p.id)
@@ -140,7 +185,7 @@ def _validate_option_value(
         return matched_ids, ", ".join(matched_labels)
 
     if isinstance(raw_val, list):
-        val_s = ", ".join(str(x) for x in raw_val)
+        val_s = ", ".join(str(x) for x in raw_val if str(x).strip())
     else:
         val_s = str(raw_val).strip()
     return (val_s or None), (val_s or None)
@@ -201,8 +246,30 @@ def _detect_modern_cabinet_claim(text: str) -> bool:
     return any(p in low for p in patterns)
 
 
+def _normalize_metre_dimensions_to_cm(text: str) -> str:
+    """Convert doorway-scale metre dimensions (e.g. '0.75 m', '1,95 meters') to cm."""
+    def _repl(match: re.Match[str]) -> str:
+        raw_num = match.group(1).replace(",", ".")
+        try:
+            val_m = float(raw_num)
+        except ValueError:
+            return match.group(0)
+        # Only convert realistic indoor doorway/passage lengths (0.30 m .. 4.00 m)
+        if 0.3 <= val_m <= 4.0:
+            return f"{int(round(val_m * 100))} cm"
+        return match.group(0)
+
+    return re.sub(
+        r"(?<![a-zA-Z0-9])(\d+(?:[.,]\d+)?)\s*(?:metres?|meters?|m)(?![a-zA-Z])",
+        _repl,
+        text,
+        flags=re.I,
+    )
+
+
 def _extract_passage_dimensions(text: str) -> tuple[int | None, int | None, list[str]]:
     """Parse doorway/passage width and height in cm, respecting self-corrections ('80... no, 76')."""
+    text = _normalize_metre_dimensions_to_cm(text)
     superseded: list[str] = []
     width: int | None = None
     height: int | None = None
@@ -213,45 +280,42 @@ def _extract_passage_dimensions(text: str) -> tuple[int | None, int | None, list
         w_s, h_s = m_pair[-1]
         return int(w_s), int(h_s), superseded
 
-    # Handle width mentions (last number before/after 'wide'/'width' wins!)
-    w_matches = re.findall(
+    # Handle width mentions in true chronological text order (last mention wins!)
+    w_pairs: list[tuple[int, int]] = []
+    for pat in (
         r"(?:width\s*(?:is|of)?\s*|about\s*|actually\s*|no,?\s*)?(\d{2,3})\s*(?:cm|centimetres?|centimeters?)?\s*(?:clear\s*)?(?:wide|width)",
-        text,
-        re.I,
-    )
-    w_matches_after = re.findall(
         r"(?:wide|width)\s*(?:is|of|:)?\s*(?:about\s*)?(\d{2,3})\s*(?:cm|centimetres?|centimeters?)?",
-        text,
-        re.I,
-    )
-    # Self-correction like "eighty... no, 76" or "80, wait 76"
-    corr = re.findall(
-        r"(?:eighty|80|\d{2,3})\s*(?:\.\.\.|,|—|-)?\s*(?:no|wait|actually|sorry|correction)[,\s]+(\d{2,3})",
-        text,
-        re.I,
-    )
-    all_w = [int(x) for x in (w_matches + w_matches_after)]
+    ):
+        for m in re.finditer(pat, text, re.I):
+            w_pairs.append((m.start(), int(m.group(1))))
+    w_pairs.sort(key=lambda pair: pair[0])
+    all_w = [val for _, val in w_pairs]
     if all_w:
         if len(all_w) > 1:
             superseded.append(f"Earlier width stated: {all_w[0]} cm")
         width = all_w[-1]
 
-    h_matches = re.findall(
+    h_pairs: list[tuple[int, int]] = []
+    for pat in (
         r"(\d{2,3})\s*(?:cm|centimetres?|centimeters?)?\s*(?:high|tall|height)",
-        text,
-        re.I,
-    )
-    h_matches_after = re.findall(
         r"(?:height|high|tall)\s*(?:is|of|:)?\s*(?:about\s*)?(\d{2,3})\s*(?:cm|centimetres?|centimeters?)?",
-        text,
-        re.I,
-    )
-    all_h = [int(x) for x in (h_matches + h_matches_after)]
+    ):
+        for m in re.finditer(pat, text, re.I):
+            h_pairs.append((m.start(), int(m.group(1))))
+    h_pairs.sort(key=lambda pair: pair[0])
+    all_h = [val for _, val in h_pairs]
     if all_h:
         if len(all_h) > 1:
             superseded.append(f"Earlier height stated: {all_h[0]} cm")
         height = all_h[-1]
 
+    # Self-correction like "eighty... no, 76" or "180 cm... wait, actually 195"
+    corr = re.findall(
+        r"(?:eighty|80|\d{2,3})\s*(?:cm|centimetres?|centimeters?)?\s*(?:\.\.\.|,|—|-)?\s*"
+        r"(?:(?:no|wait|actually|sorry|correction)[,\s]+)+(\d{2,3})",
+        text,
+        re.I,
+    )
     if corr:
         corrected = int(corr[-1])
         if corrected < 140:
@@ -289,9 +353,26 @@ def _heuristic_extract(
             for o in pc.observations:
                 obs[o.key] = (o.value, pc.file, o.confidence)
 
+    image_items_on_point = [i for i in items if i.type == "Image"]
     for item in items:
         if item.type == "Image":
             accepted = [pc for pc in photo_checks if pc.clear and pc.on_target]
+            slot_ids = {p.id for p in item.parts}
+            if len(image_items_on_point) > 1 and slot_ids:
+                matched = [pc for pc in accepted if pc.slot_part_id in slot_ids]
+                if not matched and item.required:
+                    other_slots = {
+                        p.id
+                        for other in image_items_on_point
+                        if other.id != item.id
+                        for p in other.parts
+                    }
+                    matched = [
+                        pc
+                        for pc in accepted
+                        if not pc.slot_part_id or pc.slot_part_id not in other_slots
+                    ]
+                accepted = matched
             if accepted:
                 files = [pc.file for pc in accepted]
                 filled[item.id] = FilledItem(
@@ -312,8 +393,30 @@ def _heuristic_extract(
         if iid == "hp_hot_water_type":
             vals: list[str] = []
             labels: list[str] = []
-            has_tank = any(k in low for k in ("storage tank", "hot water tank", "tank", "cylinder", "boiler tank")) and "no tank" not in low and "no storage tank" not in low
-            has_inst = any(k in low for k in ("instantaneous", "electric heater", "durchlauferhitzer", "electric only", "flow heater"))
+            tank_negated = bool(
+                re.search(
+                    r"\b(?:no|not|without|removed|don't have|do not have|no longer have)\s+"
+                    r"(?:a\s+|an\s+|the\s+|our\s+|any\s+)?(?:old\s+|existing\s+)?"
+                    r"(?:hot\s+water\s+)?(?:storage\s+)?(?:tank|cylinder)\b",
+                    low,
+                )
+            )
+            inst_negated = bool(
+                re.search(
+                    r"\b(?:no|not|without|don't have|do not have|no longer have)\s+"
+                    r"(?:an?\s+|any\s+)?(?:electric\s+)?"
+                    r"(?:instantaneous|flow\s+heater|durchlauferhitzer)\b",
+                    low,
+                )
+            )
+            has_tank = (
+                any(k in low for k in ("storage tank", "hot water tank", "tank", "cylinder", "boiler tank"))
+                and not tank_negated
+            )
+            has_inst = (
+                any(k in low for k in ("instantaneous", "electric heater", "durchlauferhitzer", "electric only", "flow heater"))
+                and not inst_negated
+            )
             if has_tank:
                 vals.append("hot_water_storage_tank")
                 labels.append("Hot water storage tank")
@@ -531,7 +634,10 @@ def _heuristic_extract(
                     break
 
         elif iid == "pv_ownership":
-            if any(k in low for k in ("own", "owner", "bought", "our house", "we live")):
+            owns_negated = bool(re.search(r"\b(?:don't|do not|not)\s+own\b", low))
+            if not owns_negated and re.search(
+                r"\b(?:own|owns|owned|owner|owners|homeowner|bought|our house|we live)\b", low
+            ):
                 filled[iid] = FilledItem(
                     item_id=iid,
                     title=item.title,
@@ -542,7 +648,7 @@ def _heuristic_extract(
                     status="complete",
                     source="ai",
                 )
-            elif "tenant" in low or "renting" in low:
+            elif re.search(r"\b(?:tenant|renting)\b", low):
                 filled[iid] = FilledItem(
                     item_id=iid,
                     title=item.title,
@@ -669,7 +775,14 @@ def _heuristic_extract(
 
         elif iid == "pv_smart_energy":
             if "smart energy" in low or "energy manage" in low:
-                val = "no" if "no smart energy" in low else "yes"
+                smart_negated = bool(
+                    re.search(
+                        r"\b(?:no|not|don't|do not|without|skip|never)\b[^.?!,\n]{0,30}\b(?:smart\s+energy|energy\s+manage)"
+                        r"|(?:smart\s+energy|energy\s+manage)[^.?!,\n]{0,20}\b(?:no|not needed|not interested|disabled)\b",
+                        low,
+                    )
+                )
+                val = "no" if smart_negated else "yes"
                 filled[iid] = FilledItem(
                     item_id=iid,
                     title=item.title,
@@ -795,7 +908,13 @@ async def extract_point_answers(
             model_name=model_name,
             temperature=0.05,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Gemini structured extraction failed for point %s (model=%s); falling back to heuristic extractor: %s",
+            point.point_id,
+            model_name,
+            exc,
+        )
         return heuristic
 
     items_by_id = {i.id: i for i in items}

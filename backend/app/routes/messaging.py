@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import hmac
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
-from app.deps import AppContainer, get_container, get_ws_container, require_backoffice_user
+from app.deps import (
+    HOMEOWNER_COOKIE_NAME,
+    ActorContext,
+    AppContainer,
+    assert_actor_can_access_installation,
+    get_container,
+    get_ws_container,
+    require_backoffice_or_homeowner,
+    require_backoffice_user,
+)
 from app.store import UserRecord
 from app.models import (
     MessageListResponse,
@@ -30,6 +40,8 @@ router = APIRouter(tags=["messaging"])
 @router.post("/api/v1/messaging/register", response_model=RegisterMessagingResponse)
 def register_messaging(
     req: RegisterMessagingRequest,
+    request: Request,
+    response: Response,
     container: AppContainer = Depends(get_container),
 ) -> RegisterMessagingResponse:
     """Register or resume a homeowner demo phone number and return active threads."""
@@ -42,6 +54,18 @@ def register_messaging(
     homeowner = container.store.upsert_homeowner(normalized, req.display_name)
     threads = container.store.list_threads_for_phone(
         homeowner.phone_number, online_phones=container.hub.online_phones()
+    )
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+    )
+    response.set_cookie(
+        key=HOMEOWNER_COOKIE_NAME,
+        value=homeowner.session_token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
     )
     ws_url = (
         f"/ws/messaging?phone={quote(homeowner.phone_number, safe='')}"
@@ -74,12 +98,14 @@ def get_thread_messages(
     thread_id: str,
     before: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    actor: ActorContext | None = Depends(require_backoffice_or_homeowner),
     container: AppContainer = Depends(get_container),
 ) -> MessageListResponse:
     """Return paginated messages for a homeowner thread in chronological order."""
     audit = container.store.get_installation_by_thread(thread_id)
     if audit is None:
         raise HTTPException(status_code=404, detail=f"Thread not found: {thread_id}")
+    assert_actor_can_access_installation(actor, homeowner_phone=audit.homeowner_phone)
     return container.store.get_thread_messages(thread_id, before=before, limit=limit)
 
 
@@ -98,7 +124,7 @@ async def messaging_websocket(
         homeowner = container.store.get_homeowner_by_phone(f"+{normalized}")
     await websocket.accept()
 
-    if homeowner is None or homeowner.session_token != token:
+    if homeowner is None or not hmac.compare_digest(homeowner.session_token, token):
         await container.hub.send_frame(
             websocket,
             "error",
@@ -229,6 +255,32 @@ async def messaging_websocket(
                         WsErrorPayload(
                             code="INVALID_PAYLOAD",
                             message=str(exc),
+                            ref_event_id=frame.id,
+                            retryable=False,
+                        ),
+                    )
+                    continue
+
+                target_audit = container.store.get_installation_by_thread(payload.thread_id)
+                if target_audit is None:
+                    await container.hub.send_frame(
+                        websocket,
+                        "error",
+                        WsErrorPayload(
+                            code="NOT_FOUND",
+                            message=f"Unknown thread: {payload.thread_id}",
+                            ref_event_id=frame.id,
+                            retryable=False,
+                        ),
+                    )
+                    continue
+                if target_audit.homeowner_phone != homeowner.phone_number:
+                    await container.hub.send_frame(
+                        websocket,
+                        "error",
+                        WsErrorPayload(
+                            code="FORBIDDEN",
+                            message="Thread does not belong to this homeowner phone.",
                             ref_event_id=frame.id,
                             retryable=False,
                         ),

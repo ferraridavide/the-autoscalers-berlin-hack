@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -44,6 +45,7 @@ from app.services.property_intel import (
 from app.services.voice_memo import VoiceMemoProcessor
 from app.store import (
     LocalObjectStore,
+    MediaRecord,
     SQLiteStore,
     compute_checklist_summary,
     to_audit_summary,
@@ -52,6 +54,18 @@ from app.store import (
 from app.ws import WsHub
 
 logger = logging.getLogger(__name__)
+
+
+def _assert_media_belongs_to_audit(record: MediaRecord, audit: AuditDetail) -> None:
+    """Reject cross-audit/cross-thread media attachment (IDOR guard)."""
+    if record.installation_id is not None and record.installation_id != audit.audit_id:
+        raise PermissionError(
+            f"Media {record.media_id} belongs to a different installation."
+        )
+    if record.thread_id is not None and record.thread_id != audit.thread_id:
+        raise PermissionError(
+            f"Media {record.media_id} belongs to a different thread."
+        )
 
 
 class AgentOrchestrator:
@@ -77,7 +91,8 @@ class AgentOrchestrator:
         self._auto_enrich_property = auto_enrich_property
         self._voice_processor = voice_processor
         self._auto_transcribe_voice_memos = auto_transcribe_voice_memos
-        self._audit_locks: dict[str, asyncio.Lock] = {}
+        self._max_audit_locks: int = 512
+        self._audit_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
     @property
     def agent(self) -> SessionAgent:
@@ -99,11 +114,26 @@ class AgentOrchestrator:
         """Swap the active VoiceMemoProcessor implementation at runtime."""
         self._voice_processor = processor
 
+    def lock_for(self, audit_id: str) -> asyncio.Lock:
+        """Public per-audit lock used by routes and orchestrator to serialize all state mutations."""
+        return self._lock_for(audit_id)
+
     def _lock_for(self, audit_id: str) -> asyncio.Lock:
         lock = self._audit_locks.get(audit_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._audit_locks[audit_id] = lock
+        if lock is not None:
+            self._audit_locks.move_to_end(audit_id)
+            return lock
+        lock = asyncio.Lock()
+        self._audit_locks[audit_id] = lock
+        if len(self._audit_locks) > self._max_audit_locks:
+            # Evict only oldest idle (unlocked) entries so active locks are never split across instances.
+            for candidate_id in list(self._audit_locks.keys()):
+                if len(self._audit_locks) <= self._max_audit_locks:
+                    break
+                if candidate_id == audit_id:
+                    continue
+                if not self._audit_locks[candidate_id].locked():
+                    self._audit_locks.pop(candidate_id, None)
         return lock
 
     def _persist_enrichment_result(
@@ -312,6 +342,20 @@ class AgentOrchestrator:
                 )
             )
 
+        if req.mode == "bulk_upload":
+            candidate_media_ids: list[str] = []
+            if req.bulk_audio_media_id:
+                candidate_media_ids.append(req.bulk_audio_media_id)
+            candidate_media_ids.extend(req.bulk_photo_media_ids)
+            for mid in candidate_media_ids:
+                rec = self._store.get_media_record(mid)
+                if rec is not None and (
+                    rec.installation_id is not None or rec.thread_id is not None
+                ):
+                    raise PermissionError(
+                        f"Media {rec.media_id} already belongs to a different installation."
+                    )
+
         audit = self._store.create_installation(
             homeowner_phone=req.homeowner_phone,
             homeowner_name=req.homeowner_name,
@@ -506,6 +550,7 @@ class AgentOrchestrator:
                 record = self._store.get_media_record(ref.media_id)
                 if record is None:
                     raise LookupError(f"Unknown media_id: {ref.media_id}")
+                _assert_media_belongs_to_audit(record, audit)
                 resolved_role = record.role or (
                     "homeowner_photo"
                     if record.kind == "image"
@@ -566,7 +611,10 @@ class AgentOrchestrator:
             )
             self._store.add_message(homeowner_msg)
 
-            # Intercept homeowner Accept / Reject replies to a scheduled call before running the checklist AI agent.
+            was_paused = audit.session.agent.state == "paused"
+
+            # Intercept homeowner Accept / Reject replies to a scheduled call before running the checklist AI agent
+            # (unless the installer explicitly paused automation to handle the thread manually).
             normalized_reply = (payload.text or "").strip().lower()
             is_call_accept = normalized_reply in {
                 "accept scheduled call",
@@ -580,7 +628,7 @@ class AgentOrchestrator:
                 "reject",
             } and audit.status in ("call", "call_confirmed")
 
-            if is_call_accept or is_call_reject:
+            if (is_call_accept or is_call_reject) and not was_paused:
                 call_next_status: AuditStatus = (
                     "call_confirmed" if is_call_accept else "call_rejected"
                 )
@@ -675,7 +723,6 @@ class AgentOrchestrator:
                 )
                 return homeowner_msg
 
-            was_paused = audit.session.agent.state == "paused"
             next_status: AuditStatus = (
                 "in_progress"
                 if audit.status in ("pending_contact", "more_requested")
@@ -971,27 +1018,166 @@ class AgentOrchestrator:
         item_id: str,
         req: UploadItemPhotoRequest,
     ) -> AuditDetail:
-        """Inspect and attach an individual correction photo to a checklist item."""
+        """Inspect and attach an individual correction photo to a checklist item, or attach installer documentation photos."""
         async with self._lock_for(audit_id):
             audit = self._store.get_installation(
                 audit_id, online_phones=self._hub.online_phones()
             )
             if audit is None:
                 raise KeyError(f"Installation not found: {audit_id}")
-            if audit.mode != "bulk_upload":
+
+            # Locate item to see whether it belongs to an installer-only point or installer_todo item
+            target_point_id: str | None = None
+            target_item = None
+            for pid, pcheck in audit.checklist.points.items():
+                if item_id in pcheck.items:
+                    target_point_id = pid
+                    target_item = pcheck.items[item_id]
+                    break
+
+            is_installer_field = bool(
+                (target_point_id and target_point_id.endswith("_installer"))
+                or (target_item is not None and target_item.status == "installer_todo")
+            )
+            if audit.mode != "bulk_upload" and not is_installer_field:
                 raise ValueError(
-                    "Direct back-office photo upload is only available for bulk upload audits."
+                    "Direct back-office photo upload is only available for bulk upload audits or installer-only fields."
                 )
 
             record = self._store.get_media_record(req.media_id)
             if record is None or not self._object_store.exists(record.storage_key):
                 raise LookupError(f"Media not found: {req.media_id}")
+            _assert_media_belongs_to_audit(record, audit)
             if record.kind != "image":
                 raise ValueError("Only image uploads are supported for item photo corrections.")
 
             self._store.attach_media_to_installation(
                 [record.media_id], audit.audit_id, audit.thread_id
             )
+
+            # Fast direct-attach path for installer-only fields (works in both self-guided and bulk_upload modes)
+            if is_installer_field and target_point_id is not None and target_item is not None:
+                from app.checklist.schema import default_checklist_items
+                from app.models import Evidence
+
+                items_by_id = {it.id: it for it in default_checklist_items()}
+                item_meta = items_by_id.get(item_id)
+
+                base_name = record.original_filename or f"{record.media_id}.jpg"
+                existing_captions = {
+                    att.caption
+                    for msg in audit.messages
+                    for att in msg.attachments
+                    if att.caption and att.media_id != record.media_id
+                }
+                display_name = (
+                    f"{record.media_id[-6:]}_{base_name}"
+                    if base_name in existing_captions
+                    else base_name
+                )
+
+                photo_att = record.to_chat_attachment(
+                    caption=display_name,
+                    role="homeowner_photo",
+                )
+                item_title = target_item.title or (item_meta.title if item_meta else item_id)
+                point_title = audit.checklist.points[target_point_id].title or target_point_id
+                installer_msg = ChatMessage(
+                    message_id=f"msg_{uuid4().hex[:12]}",
+                    thread_id=audit.thread_id,
+                    audit_id=audit.audit_id,
+                    sender=MessageSender(role="installer", name="Reonic Engineer"),
+                    text=f"Uploaded installer photo for {item_title} ({point_title}).",
+                    attachments=[photo_att],
+                    point_id=target_point_id,
+                    delivery_status="read",
+                    created_at=utc_now(),
+                )
+                self._store.add_message(installer_msg)
+
+                next_checklist = audit.checklist.model_copy(deep=True)
+                pcheck = next_checklist.points[target_point_id]
+                edited = pcheck.items[item_id]
+
+                is_image_item = bool(
+                    (item_meta and item_meta.type == "Image")
+                    or isinstance(edited.value, list)
+                    or "photo" in item_id.lower()
+                    or "penetration" in item_id.lower()
+                )
+                if is_image_item:
+                    existing_files = [
+                        f for f in (edited.value if isinstance(edited.value, list) else [])
+                        if isinstance(f, str)
+                    ]
+                    if display_name not in existing_files:
+                        existing_files.append(display_name)
+                    edited.value = existing_files
+                    edited.display_value = ", ".join(existing_files)
+                else:
+                    if edited.value in (None, "", []):
+                        edited.value = (req.note or "").strip() or display_name
+                    if not edited.display_value:
+                        edited.display_value = (req.note or "").strip() or f"Photo attached ({display_name})"
+
+                if req.note is not None and req.note.strip():
+                    edited.note = req.note.strip()
+                elif edited.note and edited.note.startswith("Installer-only field"):
+                    edited.note = None
+
+                edited.status = "complete"
+                edited.source = "installer"
+                edited.confidence = 1.0
+                if not any(ev.type == "photo" and ev.file == display_name for ev in edited.evidence):
+                    edited.evidence.append(
+                        Evidence(
+                            type="photo",
+                            file=display_name,
+                            quote=(req.note or "").strip() or "Installer documentation photo",
+                        )
+                    )
+
+                if pcheck.items and all(
+                    it.status in ("complete", "not_applicable", "hidden")
+                    for it in pcheck.items.values()
+                ):
+                    pcheck.verdict = "complete"
+                    pcheck.missing = []
+                    pcheck.retake = []
+
+                summary = compute_checklist_summary(
+                    next_checklist.points, max(next_checklist.total_points, len(next_checklist.points))
+                )
+                next_checklist.total_points = summary.total_points
+                next_checklist.completed_points = summary.completed_points
+
+                updated = self._store.save_installation_state(
+                    audit_id=audit_id,
+                    checklist=next_checklist,
+                    online_phones=self._hub.online_phones(),
+                )
+                await self._hub.broadcast_platform(
+                    "audit.message_added",
+                    {"audit_id": audit_id, "message": installer_msg.model_dump(mode="json")},
+                    audit_id=audit_id,
+                )
+                await self._hub.broadcast_platform(
+                    "checklist.point_updated",
+                    {
+                        "audit_id": audit_id,
+                        "point_id": pcheck.point_id,
+                        "point_check": pcheck.model_dump(mode="json"),
+                        "checklist_summary": updated.session.checklist_summary.model_dump(mode="json"),
+                    },
+                    audit_id=audit_id,
+                )
+                await self._hub.broadcast_platform(
+                    "audit.state_changed",
+                    {"state": updated.session.model_dump(mode="json")},
+                    audit_id=audit_id,
+                )
+                return updated
+
             image_path = self._object_store.resolve_path(record.storage_key)
 
             use_llm = bool(getattr(self._agent, "use_llm", False))
@@ -1205,9 +1391,22 @@ class AgentOrchestrator:
         default_status: AuditStatus | None = None,
     ) -> tuple[AuditDetail, list[ChatMessage]]:
         now = utc_now()
-        checklist = audit.checklist.model_copy(deep=True)
+        # Re-read the freshest DB snapshot so concurrent installer edits/pauses are never clobbered.
+        latest = (
+            self._store.get_installation(
+                audit.audit_id, online_phones=self._hub.online_phones()
+            )
+            or audit
+        )
+        checklist = latest.checklist.model_copy(deep=True)
         for point_id, point_check in result.updated_points.items():
-            checklist.points[point_id] = point_check
+            merged_point = point_check.model_copy(deep=True)
+            existing_pt = checklist.points.get(point_id)
+            if existing_pt is not None:
+                for iid, existing_item in existing_pt.items.items():
+                    if existing_item.source == "installer":
+                        merged_point.items[iid] = existing_item.model_copy(deep=True)
+            checklist.points[point_id] = merged_point
             if point_id not in checklist.ordered_point_ids:
                 checklist.ordered_point_ids.append(point_id)
 
@@ -1216,9 +1415,13 @@ class AgentOrchestrator:
         checklist.total_points = summary.total_points
         checklist.completed_points = summary.completed_points
 
-        agent_state = audit.session.agent.model_copy(deep=True)
-        agent_state.state = result.agent_state
-        if result.status_detail is not None:
+        agent_state = latest.session.agent.model_copy(deep=True)
+        concurrently_paused = (
+            latest.session.agent.state == "paused" and audit.session.agent.state != "paused"
+        )
+        if not concurrently_paused:
+            agent_state.state = result.agent_state
+        if result.status_detail is not None and not concurrently_paused:
             agent_state.status_detail = result.status_detail
         if result.current_point_id is not None:
             agent_state.current_point_id = result.current_point_id

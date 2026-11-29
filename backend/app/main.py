@@ -65,12 +65,26 @@ def create_app(
     # Also attach immediately so TestClient without context manager or direct inspection works.
     application.state.container = container
 
+    allowed_origins = [
+        o.strip().rstrip("/")
+        for o in container.settings.cors_allow_origins
+        if o.strip() and o.strip() != "*"
+    ]
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=allowed_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "X-Homeowner-Token",
+            "X-API-Key",
+            "X-Webhook-Secret",
+            "X-Scene3D-Webhook-Secret",
+            "X-Scene3D-Secret",
+        ],
     )
 
     @application.get("/health")

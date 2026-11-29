@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import wave
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 GRADIUM_TARGET_SAMPLE_RATE = 24_000
 DEFAULT_GRADIUM_TTS_VOICE_ID = "YTpq7expH9539ERJ"
+DEFAULT_TTS_CACHE_MAX_ENTRIES = 64
+DEFAULT_TTS_CACHE_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB cap for in-memory WAV blobs
 
 
 class VoiceTranscriptionError(RuntimeError):
@@ -255,6 +258,7 @@ class GradiumVoiceService:
                     provider="gradium",
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     status="ok",
+                    audio_duration_s=duration_seconds,
                 )
                 return TranscriptionResult(
                     text=cleaned_text,
@@ -311,6 +315,7 @@ class GradiumVoiceService:
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     status="ok",
                     cached=False,
+                    text_chars=len(cleaned),
                 )
                 return result.raw_data
             except Exception as exc:
@@ -336,12 +341,39 @@ class VoiceMemoProcessor:
         object_store: LocalObjectStore,
         provider: VoiceTranscriptionProvider | None = None,
         default_language: str = "en,de",
+        tts_cache_max_entries: int = DEFAULT_TTS_CACHE_MAX_ENTRIES,
+        tts_cache_max_bytes: int = DEFAULT_TTS_CACHE_MAX_BYTES,
     ) -> None:
         self._store = store
         self._object_store = object_store
         self._provider = provider
         self._default_language = default_language
-        self._tts_cache: dict[str, bytes] = {}
+        self._tts_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._tts_cache_bytes: int = 0
+        self._tts_cache_max_entries: int = max(1, tts_cache_max_entries)
+        self._tts_cache_max_bytes: int = max(1024, tts_cache_max_bytes)
+
+    def _get_cached_tts(self, cache_key: str) -> bytes | None:
+        wav_bytes = self._tts_cache.get(cache_key)
+        if wav_bytes is not None:
+            self._tts_cache.move_to_end(cache_key)
+        return wav_bytes
+
+    def _put_cached_tts(self, cache_key: str, wav_bytes: bytes) -> None:
+        size = len(wav_bytes)
+        if size > self._tts_cache_max_bytes:
+            return
+        existing = self._tts_cache.pop(cache_key, None)
+        if existing is not None:
+            self._tts_cache_bytes -= len(existing)
+        self._tts_cache[cache_key] = wav_bytes
+        self._tts_cache_bytes += size
+        while (
+            len(self._tts_cache) > self._tts_cache_max_entries
+            or self._tts_cache_bytes > self._tts_cache_max_bytes
+        ):
+            _, evicted = self._tts_cache.popitem(last=False)
+            self._tts_cache_bytes -= len(evicted)
 
     @property
     def provider(self) -> VoiceTranscriptionProvider | None:
@@ -424,7 +456,7 @@ class VoiceMemoProcessor:
             return None
 
         cache_key = f"{voice_id or ''}::{cleaned}"
-        wav_bytes = self._tts_cache.get(cache_key)
+        wav_bytes = self._get_cached_tts(cache_key)
         if wav_bytes is not None:
             record_voice_metrics(
                 operation="tts",
@@ -442,9 +474,10 @@ class VoiceMemoProcessor:
             if not wav_bytes or len(wav_bytes) <= 44:
                 return None
             wav_bytes = _fix_streaming_wav_header(wav_bytes)
-            self._tts_cache[cache_key] = wav_bytes
+            self._put_cached_tts(cache_key, wav_bytes)
 
-        stored = self._object_store.put_bytes(
+        stored = await asyncio.to_thread(
+            self._object_store.put_bytes,
             wav_bytes,
             mime_type="audio/wav",
             original_filename="agent_instruction.wav",
