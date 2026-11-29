@@ -15,7 +15,7 @@ SiteCheck is a pre-installation site visit copilot for solar, battery, and heat 
 
 Live demo: [Backoffice dashboard](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/login), [Homeowner app](https://sitecheck-copilot.endpoints.berlinhack26ber-4183.cloud.goog/)
 
-Video: [YouTube](https://www.youtube.com/watch?v=Vprj_waeaT4)
+Video: [YouTube](https://youtu.be/MoO_lgArk-E)
 
 ## What it does
 
