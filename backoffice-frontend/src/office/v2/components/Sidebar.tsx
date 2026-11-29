@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   LayoutDashboard,
   List,
@@ -7,8 +7,6 @@ import {
   MapPin,
   PanelLeftClose,
   PanelLeftOpen,
-  Phone,
-  Sun,
   User,
   X,
 } from 'lucide-react'
@@ -21,7 +19,7 @@ type SidebarFilterKey = 'all' | AuditStatus
 const SIDEBAR_STATUS_ORDER: Array<{ key: AuditStatus; label: string; dotClass: string }> = [
   { key: 'in_progress', label: 'In progress', dotClass: 'bg-sky-500' },
   { key: 'submitted', label: 'Ready for review', dotClass: 'bg-amber-500' },
-  { key: 'more_requested', label: 'More requested', dotClass: 'bg-orange-500' },
+  { key: 'more_requested', label: 'Requires more data', dotClass: 'bg-orange-500' },
   { key: 'pending_contact', label: 'Pending contact', dotClass: 'bg-slate-400' },
   { key: 'approved', label: 'Approved', dotClass: 'bg-emerald-500' },
   { key: 'call', label: 'Call scheduled', dotClass: 'bg-indigo-500' },
@@ -56,6 +54,28 @@ export function Sidebar({
   onLogout,
 }: SidebarProps) {
   const [statusFilter, setStatusFilter] = useState<SidebarFilterKey>('all')
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
+  const logoutMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!logoutConfirmOpen) return
+    const handlePointerDown = (e: MouseEvent) => {
+      if (logoutMenuRef.current && !logoutMenuRef.current.contains(e.target as Node)) {
+        setLogoutConfirmOpen(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLogoutConfirmOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [logoutConfirmOpen])
 
   const filterCounts = useMemo(() => {
     const counts = new Map<AuditStatus, number>()
@@ -76,27 +96,20 @@ export function Sidebar({
       if (isMobileDrawer) onCloseMobile()
     }
 
-    const handleQuick = (patch: Partial<ProjectFilters>) => {
-      onQuickFilter(patch)
+    const handleProjectClick = (auditId: string) => {
+      onSelectProject(auditId)
       if (isMobileDrawer) onCloseMobile()
     }
 
-    const handleNew = () => {
-      onOpenNewAudit()
-      if (isMobileDrawer) onCloseMobile()
-    }
-
-    const handleCmd = () => {
-      onOpenCommandPalette()
-      if (isMobileDrawer) onCloseMobile()
-    }
+    const isDashboardActive = activeSection === 'dashboard'
+    const isMapActive = activeSection === 'projects' && !selectedAuditId
 
     const navItemClass = (active: boolean) =>
-      `group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
+      `group relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900/30 ${
         isCompact ? 'justify-center px-0' : ''
       } ${
         active
-          ? 'bg-emerald-50/90 font-semibold text-emerald-800 ring-1 ring-inset ring-emerald-200/80'
+          ? 'bg-slate-900 font-semibold text-white shadow-2xs'
           : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
       }`
 
@@ -105,7 +118,7 @@ export function Sidebar({
         {/* Brand Header */}
         <div
           className={`flex h-14 shrink-0 items-center border-b border-slate-200/90 ${
-            isCompact ? 'justify-center px-2' : 'justify-between px-4'
+            isCompact ? 'justify-center px-2' : 'justify-between px-3.5'
           }`}
         >
           <button
@@ -114,8 +127,11 @@ export function Sidebar({
             title="SiteCheck · Solar & Site Ops"
             className="flex min-w-0 items-center gap-2.5 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
           >
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white shadow-xs">
-              <Sun className="h-4 w-4" />
+            <span
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-base font-bold leading-none text-white shadow-xs"
+              style={{ fontFamily: 'ui-rounded, "SF Pro Rounded", system-ui, sans-serif' }}
+            >
+              R
             </span>
             {!isCompact && (
               <div className="min-w-0">
@@ -129,7 +145,7 @@ export function Sidebar({
             )}
           </button>
 
-          {isMobileDrawer && (
+          {isMobileDrawer ? (
             <button
               type="button"
               onClick={onCloseMobile}
@@ -164,7 +180,7 @@ export function Sidebar({
             <LayoutDashboard
               className={`h-4 w-4 shrink-0 ${
                 isDashboardActive
-                  ? 'text-emerald-600'
+                  ? 'text-white'
                   : 'text-slate-400 group-hover:text-slate-600'
               }`}
             />
@@ -180,7 +196,7 @@ export function Sidebar({
             <MapIcon
               className={`h-4 w-4 shrink-0 ${
                 isMapActive
-                  ? 'text-emerald-600'
+                  ? 'text-white'
                   : 'text-slate-400 group-hover:text-slate-600'
               }`}
             />
@@ -198,7 +214,7 @@ export function Sidebar({
               <List
                 className={`h-4 w-4 shrink-0 ${
                   selectedAuditId
-                    ? 'text-emerald-600'
+                    ? 'text-white'
                     : 'text-slate-400 group-hover:text-slate-600'
                 }`}
               />
@@ -278,7 +294,7 @@ export function Sidebar({
                       title={`${audit.address} · ${statusMeta.label}`}
                       className={`group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 ${
                         isActive
-                          ? 'bg-emerald-50/90 text-emerald-900 ring-1 ring-inset ring-emerald-200/80'
+                          ? 'bg-slate-900 text-white shadow-2xs'
                           : 'text-slate-700 hover:bg-slate-100/80 hover:text-slate-900'
                       }`}
                     >
@@ -289,12 +305,12 @@ export function Sidebar({
                         <div className="flex items-center gap-1">
                           <MapPin
                             className={`h-3 w-3 shrink-0 ${
-                              isActive ? 'text-emerald-600' : 'text-slate-400'
+                              isActive ? 'text-white' : 'text-slate-800'
                             }`}
                           />
                           <p
                             className={`truncate text-xs leading-snug ${
-                              isActive ? 'font-semibold text-emerald-900' : 'font-medium text-slate-800'
+                              isActive ? 'font-semibold text-white' : 'font-medium text-slate-800'
                             }`}
                           >
                             {parsedAddr.street}
@@ -303,7 +319,11 @@ export function Sidebar({
                         {subtitle && (
                           <div className="mt-0.5 flex items-center gap-1">
                             <User className="h-3 w-3 shrink-0 text-slate-400" />
-                            <p className="truncate text-[10.5px] leading-snug text-slate-400">
+                            <p
+                              className={`truncate text-[10.5px] leading-snug ${
+                                isActive ? 'text-white/70' : 'text-slate-400'
+                              }`}
+                            >
                               {subtitle}
                             </p>
                           </div>
@@ -315,47 +335,96 @@ export function Sidebar({
               )}
             </div>
 
-            {userPhone && (
-              <div className="shrink-0 border-t border-slate-200/90 p-2.5">
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-50 text-emerald-600">
-                      <Phone className="h-3.5 w-3.5" />
-                    </span>
-                    <div className="min-w-0">
-                      <p className="truncate font-mono text-[11px] font-semibold text-slate-800">
-                        {userPhone}
-                      </p>
-                      <p className="truncate text-[10px] text-slate-400">Vonage 2FA verified</p>
+            {userPhone && onLogout && (
+              <div ref={logoutMenuRef} className="relative shrink-0 border-t border-slate-200/90 p-2.5">
+                {logoutConfirmOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Confirm logout"
+                    className="absolute right-2.5 bottom-full left-2.5 z-30 mb-1.5 rounded-xl border border-slate-200 bg-white p-2.5 shadow-lg"
+                  >
+                    <p className="text-[11px] font-medium text-slate-700">
+                      Sign out of <span className="font-mono font-semibold">{userPhone}</span>?
+                    </p>
+                    <div className="mt-2 flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setLogoutConfirmOpen(false)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLogoutConfirmOpen(false)
+                          onLogout()
+                        }}
+                        className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                      >
+                        Logout
+                      </button>
                     </div>
                   </div>
-                  {onLogout && (
-                    <button
-                      type="button"
-                      onClick={onLogout}
-                      title="Sign out"
-                      aria-label="Sign out"
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLogoutConfirmOpen((prev) => !prev)}
+                  aria-expanded={logoutConfirmOpen}
+                  title={`Logout (${userPhone})`}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-600 transition-colors hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                >
+                  <LogOut className="h-4 w-4 shrink-0" />
+                  <span>Logout</span>
+                </button>
               </div>
             )}
           </div>
         ) : (
           <div className="mt-auto flex shrink-0 flex-col items-center gap-1.5 border-t border-slate-100 p-2.5">
             {userPhone && onLogout && (
-              <button
-                type="button"
-                onClick={onLogout}
-                title={`Signed in as ${userPhone} — Sign out`}
-                aria-label="Sign out"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 cursor-pointer"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
+              <div ref={logoutMenuRef} className="relative">
+                {logoutConfirmOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Confirm logout"
+                    className="absolute bottom-0 left-full z-30 ml-2 w-48 rounded-xl border border-slate-200 bg-white p-2.5 shadow-lg"
+                  >
+                    <p className="text-[11px] font-medium text-slate-700">
+                      Sign out of <span className="font-mono font-semibold">{userPhone}</span>?
+                    </p>
+                    <div className="mt-2 flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setLogoutConfirmOpen(false)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLogoutConfirmOpen(false)
+                          onLogout()
+                        }}
+                        className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 cursor-pointer"
+                      >
+                        Logout
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLogoutConfirmOpen((prev) => !prev)}
+                  aria-expanded={logoutConfirmOpen}
+                  title="Logout"
+                  aria-label="Logout"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 cursor-pointer"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              </div>
             )}
             {!isMobileDrawer && (
               <button

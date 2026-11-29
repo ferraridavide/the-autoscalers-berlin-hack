@@ -99,6 +99,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Global 401 listener from LivePlatformClient / scenes3dClient / SolarPropertyCard
   useEffect(() => {
     const handleExpired = () => {
+      if (apiMode === 'mock') return
       setUser(null)
       setToken(null)
       setExpiresAt(null)
@@ -108,7 +109,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpired)
     }
-  }, [])
+  }, [apiMode])
 
   const switchApiMode = useCallback((nextMode: ApiMode) => {
     setApiMode(nextMode)

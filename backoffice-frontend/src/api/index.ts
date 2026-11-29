@@ -24,10 +24,6 @@ export function getApiMode(): ApiMode {
   if (typeof window !== 'undefined') {
     const urlMode = new URLSearchParams(window.location.search).get('api')
     if (urlMode === 'mock' || urlMode === 'live') return urlMode
-  }
-  const envMode = import.meta.env.VITE_API_MODE as string | undefined
-  if (envMode === 'live' || envMode === 'mock') return envMode
-  if (typeof window !== 'undefined') {
     try {
       const stored = window.localStorage.getItem(MODE_STORAGE_KEY)
       if (stored === 'mock' || stored === 'live') return stored
@@ -35,6 +31,8 @@ export function getApiMode(): ApiMode {
       // Ignore storage access errors
     }
   }
+  const envMode = import.meta.env.VITE_API_MODE as string | undefined
+  if (envMode === 'live' || envMode === 'mock') return envMode
   return 'live'
 }
 

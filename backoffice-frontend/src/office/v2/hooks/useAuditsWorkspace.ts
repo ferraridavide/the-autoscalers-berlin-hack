@@ -30,7 +30,6 @@ import {
   computeDashboardMetrics,
   filterAndSortAudits,
 } from '../utils/analytics'
-import { isAuditClosed } from '../utils/formatters'
 
 const DEFAULT_OPERATOR_NAME = 'Planner'
 const FALLBACK_POLL_INTERVAL_MS = 15_000
@@ -94,7 +93,6 @@ export interface UseAuditsWorkspaceResult {
   // Mutations
   createAudit: (req: CreateAuditRequest) => Promise<AuditDetail>
   toggleAgentPause: (auditId: string, paused: boolean) => Promise<AuditDetail>
-  updateDeadline: (auditId: string, deadlineAt: string) => Promise<AuditDetail>
   updateInstallerNote: (
     auditId: string,
     note: string | null
@@ -144,13 +142,6 @@ function summarizeFlags(flags: AuditDetail['flags']): FlagsSummary {
 }
 
 function detailToSummary(detail: AuditDetail): AuditSummary {
-  const deadlineMs = Date.parse(detail.deadline_at)
-  const remainingSec = Number.isNaN(deadlineMs)
-    ? 0
-    : Math.round((deadlineMs - Date.now()) / 1000)
-  const isOverdue =
-    (detail.is_overdue || remainingSec < 0) && !isAuditClosed(detail.status)
-
   return {
     audit_id: detail.audit_id,
     thread_id: detail.thread_id,
@@ -158,9 +149,6 @@ function detailToSummary(detail: AuditDetail): AuditSummary {
     homeowner_name: detail.homeowner_name,
     homeowner_phone: detail.homeowner_phone,
     status: detail.status,
-    deadline_at: detail.deadline_at,
-    is_overdue: isOverdue,
-    time_remaining_seconds: remainingSec,
     session_state: {
       homeowner_online: detail.session.connection.homeowner_online,
       agent_state: detail.session.agent.state,
@@ -170,10 +158,6 @@ function detailToSummary(detail: AuditDetail): AuditSummary {
     },
     checklist_summary: detail.session.checklist_summary,
     flags_summary: summarizeFlags(detail.flags),
-    mismatch: {
-      score: detail.mismatch.score,
-      suggestion: detail.mismatch.suggestion,
-    },
     property_metadata: detail.property_metadata ?? null,
     created_at: detail.created_at,
     updated_at: detail.updated_at,
@@ -337,11 +321,24 @@ export function useAuditsWorkspace(
         setLoadingList(true)
         setError(null)
       }
-      try {
-        const [auditsRes, phonesRes] = await Promise.all([
+      const fetchOnce = () =>
+        Promise.all([
           client.listAudits({ status: 'all', sort: 'updated_desc' }),
           client.listOnlinePhones().catch(() => ({ phones: [] as OnlinePhone[] })),
         ])
+      try {
+        let result: Awaited<ReturnType<typeof fetchOnce>>
+        try {
+          result = await fetchOnce()
+        } catch (firstErr) {
+          const firstMsg = getErrorMessage(firstErr, '')
+          if (silent || firstMsg.includes('(401)')) {
+            throw firstErr
+          }
+          await new Promise((r) => window.setTimeout(r, 400))
+          result = await fetchOnce()
+        }
+        const [auditsRes, phonesRes] = result
         setAudits(auditsRes.items)
         setOnlinePhones(phonesRes.phones)
         setError(null)
@@ -350,7 +347,7 @@ export function useAuditsWorkspace(
         if (client.mode === 'live') {
           setWsConnected(false)
         }
-        if (!silent) {
+        if (!silent && !message.includes('(401)')) {
           setError(message)
         }
       } finally {
@@ -461,10 +458,6 @@ export function useAuditsWorkspace(
 
         case 'audit.state_changed': {
           const { state } = event.payload
-          const deadlineMs = Date.parse(state.deadline_at)
-          const remainingSec = Number.isNaN(deadlineMs)
-            ? 0
-            : Math.round((deadlineMs - Date.now()) / 1000)
 
           setAudits((prev) =>
             prev.map((item) => {
@@ -472,9 +465,6 @@ export function useAuditsWorkspace(
               return {
                 ...item,
                 status: state.status,
-                deadline_at: state.deadline_at,
-                is_overdue: state.is_overdue,
-                time_remaining_seconds: remainingSec,
                 checklist_summary: state.checklist_summary,
                 session_state: {
                   homeowner_online: state.connection.homeowner_online,
@@ -493,8 +483,6 @@ export function useAuditsWorkspace(
             return {
               ...prev,
               status: state.status,
-              deadline_at: state.deadline_at,
-              is_overdue: state.is_overdue,
               session: state,
               checklist: {
                 ...prev.checklist,
@@ -588,7 +576,7 @@ export function useAuditsWorkspace(
         }
 
         case 'audit.flags_updated': {
-          const { audit_id, flags, mismatch } = event.payload
+          const { audit_id, flags } = event.payload
           const flagsSummary = summarizeFlags(flags)
 
           setAudits((prev) =>
@@ -597,10 +585,6 @@ export function useAuditsWorkspace(
                 ? {
                     ...item,
                     flags_summary: flagsSummary,
-                    mismatch: {
-                      score: mismatch.score,
-                      suggestion: mismatch.suggestion,
-                    },
                     updated_at: event.ts,
                   }
                 : item
@@ -612,7 +596,6 @@ export function useAuditsWorkspace(
             return {
               ...prev,
               flags,
-              mismatch,
               updated_at: event.ts,
             }
           })
@@ -697,7 +680,7 @@ export function useAuditsWorkspace(
     }
   }, [client, handlePlatformEvent])
 
-  // Gentle fallback sync while tab is visible (keeps SLA timers & live state fresh)
+  // Gentle fallback sync while tab is visible (keeps live state fresh)
   useEffect(() => {
     if (fallbackPollMs <= 0) return
     const interval = window.setInterval(() => {
@@ -797,35 +780,6 @@ export function useAuditsWorkspace(
       })
     },
     [applyUpdatedDetail, client, pushToast, runAction]
-  )
-
-  const updateDeadline = useCallback(
-    async (auditId: string, deadlineAt: string): Promise<AuditDetail> => {
-      return runAction(async () => {
-        try {
-          const updated = await client.updateAudit(auditId, {
-            deadline_at: deadlineAt,
-          })
-          applyUpdatedDetail(updated)
-          pushToast({
-            tone: 'success',
-            title: 'Deadline updated',
-            detail: updated.address,
-          })
-          void refreshAudits({ silent: true })
-          return updated
-        } catch (err) {
-          const message = getErrorMessage(err, 'Failed to update deadline')
-          pushToast({
-            tone: 'error',
-            title: 'Deadline update failed',
-            detail: message,
-          })
-          throw err
-        }
-      })
-    },
-    [applyUpdatedDetail, client, pushToast, refreshAudits, runAction]
   )
 
   const updateInstallerNote = useCallback(
@@ -1115,7 +1069,6 @@ export function useAuditsWorkspace(
 
     createAudit,
     toggleAgentPause,
-    updateDeadline,
     updateInstallerNote,
     patchItem,
     requestMore,

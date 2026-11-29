@@ -7,6 +7,7 @@
  * backend or GCP Cloud Run GPU pipeline running.
  */
 
+import { getApiMode } from './index'
 import { getStoredAuthToken, notifyUnauthorized } from './authClient'
 
 export type Scene3DStatus =
@@ -347,6 +348,9 @@ class BackendUnavailableError extends Error {
 }
 
 async function fetchJsonOrFallback<T>(path: string, init?: RequestInit): Promise<T> {
+  if (getApiMode() === 'mock') {
+    throw new BackendUnavailableError(`Mock mode active — skipping ${path}`)
+  }
   const token = getStoredAuthToken()
   const authHeader: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
   let res: Response

@@ -1,25 +1,17 @@
 /**
- * Pure formatting, status metadata, SLA countdown, and readiness scoring helpers
+ * Pure formatting and status metadata helpers
  * shared across Backoffice Platform v2 views.
  */
 
 import type {
   AgentState,
-  AuditDetail,
   AuditStatus,
   AuditSummary,
   ChatAttachment,
-  ChecklistSummary,
-  FlagsSummary,
 } from '../../../api/contracts'
 import type {
   AgentStateMeta,
-  DeadlineBucket,
-  DeadlineCountdown,
   ParsedAddress,
-  ReadinessBreakdown,
-  RiskTierMeta,
-  SlaUrgency,
   StatusMeta,
 } from '../types'
 
@@ -44,98 +36,6 @@ export function isAuditReadyForReview(
   if (audit.status === 'submitted') return true
   const { total_points, completed_points } = audit.checklist_summary
   return total_points > 0 && completed_points >= total_points
-}
-
-// ---------------------------------------------------------------------------
-// Deadline & SLA Helpers
-// ---------------------------------------------------------------------------
-
-function formatDurationCompact(absHours: number): { long: string; short: string } {
-  const totalMinutes = Math.max(1, Math.round(absHours * 60))
-  if (totalMinutes < 60) {
-    return { long: `${totalMinutes}m`, short: `${totalMinutes}m` }
-  }
-  const totalHours = Math.floor(totalMinutes / 60)
-  if (totalHours < 48) {
-    return { long: `${totalHours}h`, short: `${totalHours}h` }
-  }
-  const days = Math.floor(totalHours / 24)
-  const remHours = totalHours % 24
-  if (remHours === 0 || days >= 7) {
-    return { long: `${days}d`, short: `${days}d` }
-  }
-  return { long: `${days}d ${remHours}h`, short: `${days}d` }
-}
-
-export function formatDeadlineCountdown(
-  deadlineAt: string,
-  isOverdue?: boolean
-): DeadlineCountdown {
-  const deadlineMs = Date.parse(deadlineAt)
-  if (Number.isNaN(deadlineMs)) {
-    return {
-      label: 'No deadline',
-      shortLabel: '—',
-      urgency: 'normal',
-      hoursRemaining: Number.POSITIVE_INFINITY,
-    }
-  }
-
-  const diffMs = deadlineMs - Date.now()
-  const hoursRemaining = diffMs / 3_600_000
-
-  if (isOverdue === true || diffMs < 0) {
-    const absHours = Math.abs(hoursRemaining)
-    const dur = formatDurationCompact(absHours)
-    return {
-      label: absHours < 1 / 60 ? 'Overdue' : `Overdue by ${dur.long}`,
-      shortLabel: `-${dur.short}`,
-      urgency: 'overdue',
-      hoursRemaining,
-    }
-  }
-
-  const dur = formatDurationCompact(hoursRemaining)
-  let urgency: SlaUrgency = 'normal'
-  if (hoursRemaining <= 24) {
-    urgency = 'critical'
-  } else if (hoursRemaining <= 48) {
-    urgency = 'soon'
-  }
-
-  return {
-    label: `Due in ${dur.long}`,
-    shortLabel: dur.short,
-    urgency,
-    hoursRemaining,
-  }
-}
-
-export function matchesDeadlineBucket(
-  audit: Pick<AuditSummary, 'deadline_at' | 'is_overdue' | 'status'>,
-  bucket: DeadlineBucket
-): boolean {
-  if (bucket === 'all') return true
-  if (DONE_STATUSES.has(audit.status)) return false
-
-  const deadlineMs = Date.parse(audit.deadline_at)
-  const hoursRemaining = Number.isNaN(deadlineMs)
-    ? Number.POSITIVE_INFINITY
-    : (deadlineMs - Date.now()) / 3_600_000
-  const overdue = audit.is_overdue || hoursRemaining < 0
-
-  switch (bucket) {
-    case 'overdue':
-      return overdue
-    case 'due_24h':
-      return !overdue && hoursRemaining <= 24
-    case 'due_48h':
-      return !overdue && hoursRemaining <= 48
-    case 'due_7d':
-      return !overdue && hoursRemaining <= 168
-    default:
-      return true
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +135,7 @@ const STATUS_META_MAP: Record<AuditStatus, StatusMeta> = {
     badgeClass: 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20',
   },
   more_requested: {
-    label: 'More Requested',
+    label: 'Requires more data',
     tone: 'orange',
     dotClass: 'bg-orange-500',
     badgeClass: 'bg-orange-50 text-orange-800 ring-1 ring-inset ring-orange-600/20',
@@ -260,17 +160,7 @@ const STATUS_META_MAP: Record<AuditStatus, StatusMeta> = {
   },
 }
 
-const OVERDUE_STATUS_META: StatusMeta = {
-  label: 'Overdue',
-  tone: 'rose',
-  dotClass: 'bg-rose-500',
-  badgeClass: 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/25',
-}
-
-export function getStatusMeta(status: AuditStatus, isOverdue = false): StatusMeta {
-  if (isOverdue && !DONE_STATUSES.has(status)) {
-    return OVERDUE_STATUS_META
-  }
+export function getStatusMeta(status: AuditStatus): StatusMeta {
   return STATUS_META_MAP[status] ?? STATUS_META_MAP.pending_contact
 }
 
@@ -342,123 +232,6 @@ const AGENT_STATE_META_MAP: Record<AgentState, AgentStateMeta> = {
 
 export function getAgentStateMeta(state: AgentState): AgentStateMeta {
   return AGENT_STATE_META_MAP[state] ?? AGENT_STATE_META_MAP.queued
-}
-
-export function getRiskTier(mismatchScore: number): RiskTierMeta {
-  if (mismatchScore >= 3) {
-    return {
-      tier: 'high',
-      label: 'High Risk',
-      colorClass: 'text-rose-700',
-      dotClass: 'bg-rose-500',
-      badgeClass: 'bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20',
-    }
-  }
-  if (mismatchScore >= 1.5) {
-    return {
-      tier: 'medium',
-      label: 'Medium Risk',
-      colorClass: 'text-amber-700',
-      dotClass: 'bg-amber-500',
-      badgeClass: 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-600/20',
-    }
-  }
-  return {
-    tier: 'low',
-    label: 'Low Risk',
-    colorClass: 'text-emerald-700',
-    dotClass: 'bg-emerald-500',
-    badgeClass: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20',
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Composite Install Readiness Score (0-100)
-// ---------------------------------------------------------------------------
-
-function extractAuditSummaries(audit: AuditSummary | AuditDetail): {
-  checklist: ChecklistSummary
-  flags: FlagsSummary
-  mismatchScore: number
-} {
-  if ('checklist_summary' in audit && 'flags_summary' in audit) {
-    return {
-      checklist: audit.checklist_summary,
-      flags: audit.flags_summary,
-      mismatchScore: audit.mismatch.score,
-    }
-  }
-
-  let high = 0
-  let medium = 0
-  let low = 0
-  let needsSiteVisit = false
-  for (const flag of audit.flags) {
-    if (flag.level === 'high') high += 1
-    else if (flag.level === 'medium') medium += 1
-    else low += 1
-    if (flag.needs_site_visit) needsSiteVisit = true
-  }
-
-  return {
-    checklist: audit.session.checklist_summary,
-    flags: { high, medium, low, needs_site_visit: needsSiteVisit },
-    mismatchScore: audit.mismatch.score,
-  }
-}
-
-export function computeReadinessBreakdown(
-  audit: AuditSummary | AuditDetail
-): ReadinessBreakdown {
-  const { checklist, flags, mismatchScore } = extractAuditSummaries(audit)
-
-  const totalPts = Math.max(checklist.total_points, 0)
-  const completedRatio =
-    totalPts > 0 ? Math.min(1, checklist.completed_points / totalPts) : 0
-  const checklistPct = Math.round(completedRatio * 100)
-
-  // Photo clarity / verification pillar (penalize pending retakes & conflicts)
-  const clarityPenalty =
-    checklist.pending_retakes * 18 + checklist.conflict_points * 20
-  const clarityPct = Math.max(
-    0,
-    Math.min(100, (totalPts > 0 && checklist.completed_points === 0 && clarityPenalty === 0 ? 40 : 100) - clarityPenalty)
-  )
-
-  // Flag & risk clearance pillar
-  const flagPenalty =
-    flags.high * 28 +
-    flags.medium * 12 +
-    flags.low * 4 +
-    (flags.needs_site_visit ? 18 : 0)
-  const flagsPct = Math.max(0, Math.min(100, 100 - flagPenalty))
-
-  // Mismatch alignment pillar (0 score = 100%, >=5 score = 0%)
-  const alignmentPct = Math.max(
-    0,
-    Math.min(100, Math.round((1 - Math.min(mismatchScore, 5) / 5) * 100))
-  )
-
-  // Weighted composite: 50% checklist, 15% clarity, 20% flags, 15% alignment
-  const rawScore =
-    checklistPct * 0.5 +
-    clarityPct * 0.15 +
-    flagsPct * 0.2 +
-    alignmentPct * 0.15
-
-  const score = Math.max(0, Math.min(100, Math.round(rawScore)))
-
-  return {
-    score,
-    checklistPct,
-    clarityPct,
-    flagsPct,
-    alignmentPct,
-  }
-}
-
-export function computeReadinessScore(audit: AuditSummary | AuditDetail): number {
-  return computeReadinessBreakdown(audit).score
 }
 
 // ---------------------------------------------------------------------------
