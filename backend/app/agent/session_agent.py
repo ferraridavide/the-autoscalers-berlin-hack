@@ -49,6 +49,7 @@ from app.models import (
 )
 from app.vision.inspector import inspect_photos_parallel
 from app.vision.references import build_reference_attachment
+from app.telemetry import get_tracer, record_span_exception
 
 
 class SiteCheckSessionAgent:
@@ -355,6 +356,22 @@ class SiteCheckSessionAgent:
 
     async def start_session(self, audit: AuditDetail) -> AgentResult:
         """Start an audit session: send greeting + first point prompt + optional reference image."""
+        tracer = get_tracer("app.agent.session_agent")
+        with tracer.start_as_current_span("agent.start_session") as span:
+            span.set_attribute("audit.id", audit.audit_id)
+            span.set_attribute("audit.mode", audit.mode)
+            try:
+                result = await self._start_session_inner(audit)
+                if result.current_point_id:
+                    span.set_attribute("point.id", result.current_point_id)
+                span.set_attribute("steps.total", result.total_steps)
+                span.set_attribute("audit.status", result.audit_status)
+                return result
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
+
+    async def _start_session_inner(self, audit: AuditDetail) -> AgentResult:
         interactive = self._ordered_interactive_points(audit)
         if not interactive:
             return AgentResult(
@@ -435,7 +452,32 @@ class SiteCheckSessionAgent:
         media_paths: list[Path],
     ) -> AgentResult:
         """Run full per-point AI pipeline: STT -> photo quality + Gemini vision -> extract -> judge -> reply."""
+        tracer = get_tracer("app.agent.session_agent")
+        with tracer.start_as_current_span("agent.handle_turn") as span:
+            span.set_attribute("audit.id", audit.audit_id)
+            span.set_attribute("audit.mode", audit.mode)
+            span.set_attribute("message.id", message.message_id)
+            span.set_attribute("media.count", len(media_paths))
+            try:
+                result = await self._handle_homeowner_message_inner(audit, message, media_paths, span)
+                span.set_attribute("audit.status", result.audit_status)
+                span.set_attribute("agent.state", result.agent_state)
+                if result.current_point_id:
+                    span.set_attribute("point.next_id", result.current_point_id)
+                return result
+            except Exception as exc:
+                record_span_exception(span, exc)
+                raise
+
+    async def _handle_homeowner_message_inner(
+        self,
+        audit: AuditDetail,
+        message: ChatMessage,
+        media_paths: list[Path],
+        turn_span: Any,
+    ) -> AgentResult:
         t0 = time.perf_counter()
+        tracer = get_tracer("app.agent.session_agent")
 
         interactive = self._ordered_interactive_points(audit)
         current_pid = audit.session.agent.current_point_id or message.point_id
@@ -465,6 +507,7 @@ class SiteCheckSessionAgent:
             )
 
         point = self._points_by_id[current_pid]
+        turn_span.set_attribute("point.id", current_pid)
         point_items = self._items_for_point(point)
         candidate_slots = self._candidate_slots_for_point(point)
 
@@ -475,6 +518,8 @@ class SiteCheckSessionAgent:
         image_paths = [
             p for p in media_paths if p.exists() and p.suffix.lower() in image_exts
         ]
+        turn_span.set_attribute("media.audio_count", len(audio_paths))
+        turn_span.set_attribute("media.image_count", len(image_paths))
 
         audio_attachments = [a for a in message.attachments if a.kind == "audio"]
         pre_transcribed = [
@@ -495,33 +540,44 @@ class SiteCheckSessionAgent:
                 transcript_parts.append(att_text)
 
         if audio_paths and not all_audio_already_transcribed:
-            for ap in audio_paths:
-                txt = await transcribe_audio(ap)
-                if txt and txt not in existing_msg_text:
-                    transcript_parts.append(txt)
+            with tracer.start_as_current_span("agent.stt") as stt_span:
+                stt_span.set_attribute("audio.files_count", len(audio_paths))
+                for ap in audio_paths:
+                    txt = await transcribe_audio(ap)
+                    if txt and txt not in existing_msg_text:
+                        transcript_parts.append(txt)
         extra_transcript = " ".join(transcript_parts)
 
         # 2. Inspect uploaded photos concurrently (code quality + cached Gemini Vision)
         photo_checks: list[PhotoCheck] = []
         if image_paths:
-            photo_checks = await inspect_photos_parallel(
-                image_paths,
-                point,
-                candidate_slots,
-                use_llm=self.use_llm,
-                use_cache=self.use_vision_cache,
-            )
+            with tracer.start_as_current_span("agent.vision_inspect") as vis_span:
+                vis_span.set_attribute("point.id", current_pid)
+                vis_span.set_attribute("image.files_count", len(image_paths))
+                photo_checks = await inspect_photos_parallel(
+                    image_paths,
+                    point,
+                    candidate_slots,
+                    use_llm=self.use_llm,
+                    use_cache=self.use_vision_cache,
+                )
+                vis_span.set_attribute("vision.results_count", len(photo_checks))
 
         # 3. Extract structured answers from chronological text + photo observations
         combined_text = self._collect_point_text(audit, current_pid, message, extra_transcript)
-        extraction = await extract_point_answers(
-            point,
-            point_items,
-            combined_text,
-            photo_checks,
-            turn_id=message.message_id,
-            use_llm=self.use_llm,
-        )
+        with tracer.start_as_current_span("agent.extract") as ext_span:
+            ext_span.set_attribute("point.id", current_pid)
+            ext_span.set_attribute("extract.use_llm", self.use_llm)
+            extraction = await extract_point_answers(
+                point,
+                point_items,
+                combined_text,
+                photo_checks,
+                turn_id=message.message_id,
+                use_llm=self.use_llm,
+            )
+            ext_span.set_attribute("extract.items_count", len(extraction.filled_items))
+            ext_span.set_attribute("extract.skip_requested", extraction.skip_requested)
 
         # 4. Handle block-level "not applicable" (e.g., "heat pump only, no PV")
         na_blocks = {b.lower() for b in extraction.not_applicable_blocks}
@@ -585,15 +641,21 @@ class SiteCheckSessionAgent:
         else:
             # 5. Completeness judge (code rules + criteria + derive + conflicts + max-2-retake cap)
             existing_pc = all_points.get(current_pid)
-            point_check = judge_point(
-                point,
-                point_items,
-                extraction,
-                photo_checks,
-                existing_point_check=existing_pc,
-                combined_text=combined_text,
-                turn_id=message.message_id,
-            )
+            with tracer.start_as_current_span("agent.judge") as judge_span:
+                judge_span.set_attribute("point.id", current_pid)
+                point_check = judge_point(
+                    point,
+                    point_items,
+                    extraction,
+                    photo_checks,
+                    existing_point_check=existing_pc,
+                    combined_text=combined_text,
+                    turn_id=message.message_id,
+                )
+                judge_span.set_attribute("point.verdict", point_check.verdict)
+                judge_span.set_attribute("point.retakes_count", len(point_check.retake))
+                judge_span.set_attribute("point.missing_count", len(point_check.missing))
+        turn_span.set_attribute("point.verdict", point_check.verdict)
 
         updated_points[current_pid] = point_check
         all_points[current_pid] = point_check
@@ -682,9 +744,17 @@ class SiteCheckSessionAgent:
             )
 
         # All interactive points finished -> run mirroring, cross-check, flags!
-        checked_points = run_cross_checks(all_points)
-        checked_points = self._apply_mirroring_and_photo_quality(checked_points)
-        flags = evaluate_flags(checked_points, allow_live_tavily=self.allow_live_tavily)
+        with tracer.start_as_current_span("agent.finalize_checks") as fin_span:
+            checked_points = run_cross_checks(
+                all_points, property_metadata=audit.property_metadata
+            )
+            checked_points = self._apply_mirroring_and_photo_quality(checked_points)
+            flags = evaluate_flags(
+                checked_points,
+                allow_live_tavily=self.allow_live_tavily,
+                property_metadata=audit.property_metadata,
+            )
+            fin_span.set_attribute("flags.count", len(flags))
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         log_analytics_event(

@@ -247,7 +247,6 @@ def test_agent_prefills_measured_roof_pitch_and_runs_property_crosschecks() -> N
     assert measured_meta.roof.estimated_pv_capacity_kwp < 11.0
 
     # 1. Verify SessionAgent pre-fills pv_roof_pitch when 3D pitch is measured
-    now = datetime.now(timezone.utc)
     audit = AuditDetail(
         audit_id="aud_lod2_test",
         thread_id="thr_lod2_test",
@@ -255,12 +254,10 @@ def test_agent_prefills_measured_roof_pitch_and_runs_property_crosschecks() -> N
         homeowner_name="Test Owner",
         homeowner_phone="+4915100001111",
         mode="homeowner",
-        deadline_at=now + timedelta(hours=24),
         property_metadata=measured_meta,
         session=AuditSessionState(
             audit_id="aud_lod2_test",
             thread_id="thr_lod2_test",
-            deadline_at=now + timedelta(hours=24),
             connection=AuditConnectionState(homeowner_phone="+4915100001111"),
         ),
         checklist=AuditChecklist(),

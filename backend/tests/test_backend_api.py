@@ -966,3 +966,69 @@ def test_schedule_call_decision_automatically_messages_homeowner(tmp_path: Path)
             assert after_reject["status"] == "call_rejected"
 
 
+def test_bulk_after_visit_upload_processes_audio_and_photos(tmp_path: Path) -> None:
+    settings = _build_settings(tmp_path)
+    app = create_app(settings=settings, agent=RecordingAgent())
+
+    with TestClient(app) as client:
+        # Upload a bulk visit audio file and two visit photos
+        audio_res = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("site_visit_conversation.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
+            data={"role": "homeowner_voice", "uploaded_by": "installer"},
+        )
+        assert audio_res.status_code == 200, audio_res.text
+        audio_media_id = audio_res.json()["media_id"]
+
+        img_bytes = _make_png_bytes()
+        photo1_res = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("meter_cabinet_open.png", img_bytes, "image/png")},
+            data={"role": "homeowner_photo", "uploaded_by": "homeowner"},
+        )
+        assert photo1_res.status_code == 200, photo1_res.text
+        photo2_res = client.post(
+            "/api/v1/media/upload",
+            files={"file": ("roof_tiles_south.png", img_bytes, "image/png")},
+            data={"role": "homeowner_photo", "uploaded_by": "homeowner"},
+        )
+        assert photo2_res.status_code == 200, photo2_res.text
+
+        created = client.post(
+            "/api/v1/audits",
+            json={
+                "homeowner_phone": "+4915112340000",
+                "homeowner_name": "Fam. Weber",
+                "address": "Schönhauser Allee 55, 10437 Berlin",
+                "mode": "bulk_upload",
+                "enrich_property": False,
+                "bulk_audio_media_id": audio_media_id,
+                "bulk_photo_media_ids": [
+                    photo1_res.json()["media_id"],
+                    photo2_res.json()["media_id"],
+                ],
+            },
+        )
+        assert created.status_code == 201, created.text
+        audit = created.json()
+        assert audit["mode"] == "bulk_upload"
+        assert audit["status"] == "submitted"
+        assert audit["session"]["agent"]["state"] == "ready_for_review"
+        assert audit["checklist"]["total_points"] >= 9
+        # Audio message + homeowner photo batch message + summary message
+        assert len(audit["messages"]) == 3
+        assert any(
+            att["media_id"] == audio_media_id
+            for msg in audit["messages"]
+            for att in msg["attachments"]
+        )
+        photo_msg = next(
+            msg for msg in audit["messages"] if msg["sender"]["role"] == "homeowner"
+        )
+        assert len(photo_msg["attachments"]) == 2
+        # Attached media records are linked to this audit
+        media_list = client.get(f"/api/v1/audits/{audit['audit_id']}/media").json()
+        assert len(media_list) == 3
+
+
+

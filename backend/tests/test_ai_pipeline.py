@@ -110,12 +110,10 @@ def test_schema_mirror_map_and_visibility() -> None:
     assert mirrored["grid_hp_meter_number"].source == "mirrored"
 
 
-def test_points_audience_and_consultant_mode() -> None:
+def test_points_audience_filters_installer_points() -> None:
     all_pts = load_points()
     homeowner_pts = get_interactive_points("homeowner")
-    consultant_pts = get_interactive_points("consultant")
-    assert len(consultant_pts) == len(all_pts)
-    assert len(homeowner_pts) < len(consultant_pts)
+    assert len(homeowner_pts) < len(all_pts)
     assert all(p.audience != "installer" for p in homeowner_pts)
 
 

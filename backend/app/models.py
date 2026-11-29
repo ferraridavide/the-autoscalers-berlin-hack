@@ -36,7 +36,7 @@ ChecklistItemType = Literal[
 ]
 
 Audience = Literal["homeowner", "guided", "installer"]
-CheckMode = Literal["homeowner", "consultant"]
+CheckMode = Literal["homeowner", "bulk_upload"]
 
 
 class ChecklistPart(BaseModel):
@@ -94,7 +94,7 @@ class Point(BaseModel):
 # Conversation turns & photo inspection (B -> C)
 # ---------------------------------------------------------------------------
 
-Speaker = Literal["bot", "homeowner", "consultant"]
+Speaker = Literal["bot", "homeowner", "installer"]
 
 
 class Turn(BaseModel):
@@ -773,6 +773,8 @@ class CreateAuditRequest(BaseModel):
     longitude: float | None = None
     roof_pitch_deg: float | None = Field(default=None, ge=0.0, le=75.0)
     enrich_property: bool = True
+    bulk_audio_media_id: str | None = None
+    bulk_photo_media_ids: list[str] = Field(default_factory=list)
 
 
 class UpdateAuditRequest(BaseModel):

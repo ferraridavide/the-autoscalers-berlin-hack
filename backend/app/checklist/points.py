@@ -68,19 +68,14 @@ def get_interactive_points(
     *,
     not_applicable_blocks: set[str] | None = None,
 ) -> list[Point]:
-    """Return ordered list of points that the bot asks in the given mode.
-
-    If `ordered_point_ids` is provided and non-empty (e.g., a custom/demo subset), preserve that order
-    while still filtering out installer-only points in homeowner mode.
-    """
+    """Return ordered list of interactive homeowner points."""
+    del mode
     na_blocks = {b.lower() for b in (not_applicable_blocks or set())}
     all_by_id = get_points_by_id()
 
     if ordered_point_ids:
         candidates = [all_by_id[pid] for pid in ordered_point_ids if pid in all_by_id]
-        has_interactive = any(
-            (mode != "homeowner" or pt.audience != "installer") for pt in candidates
-        )
+        has_interactive = any(pt.audience != "installer" for pt in candidates)
         if not has_interactive:
             candidates = load_points()
     else:
@@ -90,7 +85,7 @@ def get_interactive_points(
     for pt in candidates:
         if pt.block.lower() in na_blocks:
             continue
-        if mode == "homeowner" and pt.audience == "installer":
+        if pt.audience == "installer":
             continue
         selected.append(pt)
     return selected

@@ -1,0 +1,764 @@
+"""Bulk After-Visit Upload processor.
+
+Ingests one bulk installer/client visit audio recording and a batch of site visit
+photos in one shot:
+1. Transcribes the visit audio recording (via Gradium STT / voice processor).
+2. Classifies and inspects all uploaded visit photos in parallel across the entire
+   checklist (Gemini Vision + OpenCV quality checks, with deterministic fallback).
+3. Extracts and judges all checklist points (including installer-technical points)
+   from the combined conversation transcript and matched photos.
+4. Runs cross-checks, mirroring, derived photo quality, and risk flag evaluation,
+   leaving the project ready for installer review (`submitted`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import mimetypes
+import os
+import re
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+from app.agent.extract import extract_point_answers
+from app.agent.judge import judge_point
+from app.agent.voice import transcribe_audio
+from app.checklist.crosscheck import run_cross_checks
+from app.checklist.derive import derive_photo_quality_checkbox
+from app.checklist.flags import evaluate_flags
+from app.checklist.points import load_points
+from app.checklist.schema import build_mirror_map, default_checklist_items, mirror_filled_items
+from app.models import (
+    AuditAgentState,
+    AuditDetail,
+    ChatAttachment,
+    ChatMessage,
+    ChecklistItem,
+    ChecklistPart,
+    Flag,
+    MessageSender,
+    Observation,
+    PhotoCheck,
+    PhotoQuality,
+    Point,
+    PointCheck,
+    utc_now,
+)
+from app.services.voice_memo import VoiceMemoProcessor
+from app.store import MediaRecord, SQLiteStore
+from app.vision.quality import SPOKEN_REASON_MAP, check_photo_quality, is_severely_unreadable
+from app.vision.vocab import vocab_prompt_block
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_VISION_MODEL = os.environ.get("GEMINI_VISION_MODEL", "gemini-2.5-flash")
+
+# Keyword routing hints for splitting long visit transcripts & filename fallback matching
+_POINT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "pv_meter_cabinet": (
+        "cabinet",
+        "meter",
+        "fuse",
+        "breaker",
+        "ferraris",
+        "zähler",
+        "zaehler",
+        "schrank",
+        "sls",
+        "rcd",
+        "panel",
+    ),
+    "pv_roof_surfaces": (
+        "roof",
+        "tile",
+        "beaver",
+        "frankfurt",
+        "pantile",
+        "asbestos",
+        "chimney",
+        "dach",
+        "ziegel",
+        "shading",
+        "dormer",
+        "velux",
+    ),
+    "hp_hot_water": (
+        "hot water",
+        "tank",
+        "instantaneous",
+        "solar thermal",
+        "shower",
+        "litre",
+        "liter",
+        "warmwasser",
+        "speicher",
+        "durchlauferhitzer",
+    ),
+    "hp_indoor_passage": (
+        "door",
+        "wide",
+        "width",
+        "height",
+        "stairs",
+        "passage",
+        "centimetre",
+        "cm",
+        "beam",
+        "tür",
+        "flur",
+        "treppe",
+    ),
+    "hp_heating_system": (
+        "boiler",
+        "oil",
+        "gas",
+        "vaillant",
+        "viessmann",
+        "buderus",
+        "basement",
+        "ceiling",
+        "heating",
+        "heizung",
+        "kessel",
+        "nameplate",
+        "typenschild",
+    ),
+    "hp_outdoor_area": (
+        "neighbour",
+        "neighbor",
+        "outdoor",
+        "garden",
+        "distance",
+        "metres",
+        "meters",
+        "außen",
+        "aussen",
+        "garten",
+        "nachbar",
+        "facade",
+        "fassade",
+    ),
+    "grid_connection_box": (
+        "meter number",
+        "1esy",
+        "1ebz",
+        "1itr",
+        "1.8.0",
+        "2.8.0",
+        "connection box",
+        "hak",
+        "hausanschluss",
+        "grid",
+        "reading",
+    ),
+    "pv_building_scaffolding": (
+        "listed",
+        "monument",
+        "owner",
+        "bought",
+        "scaffold",
+        "built",
+        "insulated",
+        "denkmal",
+        "gerüst",
+        "geruest",
+        "eigentümer",
+    ),
+    "pv_project_basics": (
+        "kwp",
+        "battery",
+        "wallbox",
+        "month",
+        "balcony",
+        "existing pv",
+        "energy manager",
+        "single-family",
+        "timeline",
+        "install",
+        "speicher",
+    ),
+    "pv_roof_pitch_installer": (
+        "pitch",
+        "degree",
+        "degrees",
+        "angle",
+        "slope",
+        "neigung",
+        "grad",
+    ),
+    "hp_wall_penetrations_installer": (
+        "penetration",
+        "drill",
+        "bore",
+        "core",
+        "wanddurchbruch",
+        "durchbruch",
+        "wall",
+        "pipe",
+    ),
+    "grid_technical_installer": (
+        "14a",
+        "§14a",
+        "eebus",
+        "relay",
+        "control box",
+        "steuerbox",
+        "meter change",
+        "merging",
+        "separate meter",
+        "zählerwechsel",
+    ),
+}
+
+
+class _BulkVisionObservationOut(BaseModel):
+    key: str
+    value: str | bool | int | float | list[str] | None = None
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+
+class _BulkPhotoInspectionOut(BaseModel):
+    point_id: str | None = Field(
+        default=None,
+        description="Best matching checklist point_id from the provided list, or null if unrelated.",
+    )
+    slot_part_id: str | None = Field(
+        default=None,
+        description="Best matching image slot_part_id for that point, or null.",
+    )
+    slot_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    on_target: bool = True
+    what_is_wrong: str | None = None
+    visual_issues: list[str] = Field(default_factory=list)
+    clear: bool = True
+    observations: list[_BulkVisionObservationOut] = Field(default_factory=list)
+
+
+def _candidate_slots_by_point(
+    points: list[Point],
+    items_by_id: dict[str, ChecklistItem],
+) -> dict[str, list[ChecklistPart]]:
+    slots_map: dict[str, list[ChecklistPart]] = {}
+    for pt in points:
+        slots: list[ChecklistPart] = []
+        for iid in pt.item_ids:
+            item = items_by_id.get(iid)
+            if item and item.type == "Image":
+                slots.extend(item.parts)
+        slots_map[pt.point_id] = slots
+    return slots_map
+
+
+def _guess_point_from_filename(filename: str, valid_point_ids: set[str]) -> str:
+    low = filename.lower()
+    for pid, keywords in _POINT_KEYWORDS.items():
+        if pid in valid_point_ids and any(kw in low for kw in keywords):
+            return pid
+    return "pv_roof_surfaces" if "pv_roof_surfaces" in valid_point_ids else next(iter(valid_point_ids))
+
+
+def _build_bulk_vision_prompt(
+    points: list[Point],
+    slots_by_point: dict[str, list[ChecklistPart]],
+    code_quality: PhotoQuality,
+) -> str:
+    catalog_lines: list[str] = []
+    for pt in points:
+        slots = slots_by_point.get(pt.point_id) or []
+        slot_desc = (
+            ", ".join(f"{s.id} ({s.title or s.text or s.id})" for s in slots)
+            if slots
+            else "general evidence"
+        )
+        catalog_lines.append(f"- {pt.point_id} ({pt.title}): slots = [{slot_desc}]")
+
+    catalog_text = "\n".join(catalog_lines)
+    return f"""You are a solar PV and heat pump site-audit vision inspector for Reonic.
+An installer uploaded a batch of photos taken during an on-site customer visit.
+Identify which checklist point and image slot this photo belongs to, evaluate photo quality,
+and extract all visible technical observations.
+
+Available checklist points and image slots:
+{catalog_text}
+
+Code-level image metrics already measured:
+- blur_laplacian_variance: {code_quality.blur} (higher is sharper; < 55 is blurry)
+- brightness_mean: {code_quality.brightness} (0-255; < 55 too dark, > 232 overexposed)
+- resolution: {code_quality.width}x{code_quality.height}
+- code_issues: {code_quality.issues}
+
+{vocab_prompt_block()}
+
+Rules:
+1. Pick the single best matching `point_id` and `slot_part_id` from the list above.
+2. Only mark `on_target=false` if the photo is completely unrelated to solar/heat-pump site inspection or unreadable.
+3. Extract concrete technical observations using the exact vocabulary keys above whenever visible (e.g., meter cabinet type, free fields, roof tile type, shading obstacles, boiler brand/fuel, meter readings, etc.).
+4. Return concise, practical `what_is_wrong` if there are quality or framing issues.
+"""
+
+
+def _call_gemini_bulk_vision_sync(
+    image_path: Path,
+    prompt: str,
+    model_name: str,
+) -> _BulkPhotoInspectionOut:
+    from google import genai
+    from google.genai import types
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+
+    client = genai.Client(api_key=api_key)
+    mime_type, _ = mimetypes.guess_type(str(image_path))
+    mime_type = mime_type or "image/jpeg"
+    img_bytes = image_path.read_bytes()
+
+    resp = client.models.generate_content(
+        model=model_name,
+        contents=[
+            types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=_BulkPhotoInspectionOut,
+            temperature=0.1,
+        ),
+    )
+    if not resp.text:
+        raise RuntimeError("Empty Gemini bulk vision response")
+    return _BulkPhotoInspectionOut.model_validate_json(resp.text)
+
+
+async def _classify_and_inspect_photo(
+    record: MediaRecord,
+    image_path: Path,
+    points: list[Point],
+    slots_by_point: dict[str, list[ChecklistPart]],
+    *,
+    use_llm: bool,
+    model_name: str = DEFAULT_VISION_MODEL,
+) -> tuple[str, PhotoCheck]:
+    """Classify one bulk-uploaded photo to its checklist point and return (point_id, PhotoCheck)."""
+    filename = record.original_filename or record.media_id
+    valid_point_ids = {p.point_id for p in points}
+    code_quality, sha = await asyncio.to_thread(check_photo_quality, image_path)
+
+    fallback_pid = _guess_point_from_filename(filename, valid_point_ids)
+    fallback_slots = slots_by_point.get(fallback_pid) or []
+    fallback_slot_id = fallback_slots[0].id if fallback_slots else None
+
+    if is_severely_unreadable(code_quality):
+        reason = (
+            code_quality.spoken_reasons[0]
+            if code_quality.spoken_reasons
+            else "The photo is unreadable — please retake with better lighting."
+        )
+        return (
+            fallback_pid,
+            PhotoCheck(
+                file=filename,
+                sha=sha,
+                slot_part_id=fallback_slot_id,
+                slot_confidence=0.25,
+                on_target=False,
+                what_is_wrong=reason,
+                quality=code_quality,
+                clear=False,
+                observations=[],
+            ),
+        )
+
+    if not use_llm or not os.environ.get("GEMINI_API_KEY", "").strip():
+        is_clear = len(code_quality.issues) == 0
+        return (
+            fallback_pid,
+            PhotoCheck(
+                file=filename,
+                sha=sha,
+                slot_part_id=fallback_slot_id,
+                slot_confidence=0.8 if is_clear else 0.4,
+                on_target=is_clear,
+                what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
+                quality=code_quality,
+                clear=is_clear,
+                observations=[],
+            ),
+        )
+
+    prompt = _build_bulk_vision_prompt(points, slots_by_point, code_quality)
+    try:
+        vision = await asyncio.to_thread(
+            _call_gemini_bulk_vision_sync, image_path, prompt, model_name
+        )
+        chosen_pid = vision.point_id if vision.point_id in valid_point_ids else fallback_pid
+        chosen_slots = slots_by_point.get(chosen_pid) or []
+        valid_slot_ids = {s.id for s in chosen_slots}
+        chosen_slot = (
+            vision.slot_part_id
+            if vision.slot_part_id in valid_slot_ids
+            else (chosen_slots[0].id if chosen_slots else None)
+        )
+
+        merged_issues = list(code_quality.issues)
+        merged_reasons = list(code_quality.spoken_reasons)
+        for issue in vision.visual_issues:
+            norm = issue.strip().lower()
+            if norm and norm not in merged_issues:
+                merged_issues.append(norm)
+                if norm in SPOKEN_REASON_MAP and SPOKEN_REASON_MAP[norm] not in merged_reasons:
+                    merged_reasons.append(SPOKEN_REASON_MAP[norm])
+
+        quality = PhotoQuality(
+            blur=code_quality.blur,
+            brightness=code_quality.brightness,
+            width=code_quality.width,
+            height=code_quality.height,
+            issues=merged_issues,
+            spoken_reasons=merged_reasons,
+        )
+        blocking = {
+            "too_dark",
+            "blurry",
+            "too_small",
+            "finger_in_frame",
+            "glare",
+            "glare_or_overexposed",
+            "door_closed",
+            "wrong_subject",
+        }
+        has_blocking = any(i in blocking for i in merged_issues)
+        is_clear = bool(vision.clear) and not has_blocking
+        on_target = bool(vision.on_target) and ("wrong_subject" not in merged_issues)
+        what_is_wrong = vision.what_is_wrong
+        if not what_is_wrong and (not is_clear or not on_target):
+            what_is_wrong = (
+                merged_reasons[0]
+                if merged_reasons
+                else "Photo quality or framing needs review."
+            )
+        observations = [
+            Observation(key=o.key, value=o.value, confidence=o.confidence)
+            for o in vision.observations
+            if o.value is not None
+        ]
+        return (
+            chosen_pid,
+            PhotoCheck(
+                file=filename,
+                sha=sha,
+                slot_part_id=chosen_slot,
+                slot_confidence=vision.slot_confidence,
+                on_target=on_target,
+                what_is_wrong=what_is_wrong,
+                quality=quality,
+                clear=is_clear,
+                observations=observations,
+            ),
+        )
+    except Exception as exc:
+        logger.warning("Bulk vision inspection failed for %s: %s", filename, exc)
+        is_clear = len(code_quality.issues) == 0
+        return (
+            fallback_pid,
+            PhotoCheck(
+                file=filename,
+                sha=sha,
+                slot_part_id=fallback_slot_id,
+                slot_confidence=0.6 if is_clear else 0.3,
+                on_target=is_clear,
+                what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
+                quality=code_quality,
+                clear=is_clear,
+                observations=[],
+            ),
+        )
+
+
+def _route_transcript_to_points(
+    transcript_text: str,
+    point_ids: list[str],
+) -> dict[str, str]:
+    """Split a bulk visit transcript into sentences/segments and route relevant lines per point.
+
+    If a transcript is short (< 1800 chars), pass the full transcript to each point as fallback
+    so no context is lost; for longer recordings, route keyword-matching sentences plus a concise
+    context slice.
+    """
+    cleaned = transcript_text.strip()
+    if not cleaned:
+        return {pid: "" for pid in point_ids}
+
+    sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned)
+        if s.strip()
+    ]
+    if not sentences:
+        sentences = [cleaned]
+
+    routed: dict[str, str] = {}
+    for pid in point_ids:
+        kws = _POINT_KEYWORDS.get(pid, ())
+        matched = [s for s in sentences if any(kw in s.lower() for kw in kws)]
+        if matched:
+            routed[pid] = "\n".join(matched[-30:])
+        elif len(cleaned) <= 2000:
+            routed[pid] = cleaned
+        else:
+            routed[pid] = ""
+    return routed
+
+
+class BulkVisitResult(BaseModel):
+    outbound_messages: list[ChatMessage] = Field(default_factory=list)
+    updated_points: dict[str, PointCheck] = Field(default_factory=dict)
+    flags: list[Flag] = Field(default_factory=list)
+    agent_state: AuditAgentState
+    transcript_text: str = ""
+    photos_processed: int = 0
+
+
+async def process_bulk_after_visit(
+    *,
+    audit: AuditDetail,
+    audio_item: tuple[MediaRecord, Path] | None,
+    photo_items: list[tuple[MediaRecord, Path]],
+    voice_processor: VoiceMemoProcessor | None,
+    store: SQLiteStore,
+    use_llm: bool = True,
+    allow_live_tavily: bool = False,
+) -> BulkVisitResult:
+    """Process a bulk after-visit audio recording + photo batch into a complete audit dossier."""
+    points = load_points()
+    items = default_checklist_items()
+    items_by_id = {it.id: it for it in items}
+    mirror_map = build_mirror_map(items)
+    slots_by_point = _candidate_slots_by_point(points, items_by_id)
+
+    now = utc_now()
+    homeowner_sender = MessageSender(
+        role="homeowner",
+        name=audit.homeowner_name or f"Homeowner {audit.homeowner_phone[-4:]}",
+    )
+    created_messages: list[ChatMessage] = []
+
+    # 1. Transcribe bulk visit audio recording (if provided)
+    transcript_text = ""
+    if audio_item is not None:
+        audio_rec, audio_path = audio_item
+        trn_status: str | None = None
+        if voice_processor is not None:
+            try:
+                trn = await voice_processor.transcribe_media(
+                    audio_rec.media_id,
+                    audit_id=audit.audit_id,
+                    thread_id=audit.thread_id,
+                )
+                trn_status = trn.status
+                if trn.status == "completed" and trn.text:
+                    transcript_text = trn.text.strip()
+            except Exception as exc:
+                logger.warning("VoiceMemoProcessor failed on bulk audio %s: %s", audio_rec.media_id, exc)
+
+        if not transcript_text and audio_path.exists():
+            try:
+                fallback_txt = await transcribe_audio(audio_path)
+                if fallback_txt:
+                    transcript_text = fallback_txt.strip()
+                    trn_status = "completed"
+            except Exception as exc:
+                logger.warning("Fallback STT failed on bulk audio %s: %s", audio_rec.media_id, exc)
+
+        audio_att = audio_rec.to_chat_attachment(
+            caption=audio_rec.original_filename or "Visit conversation recording",
+            role="homeowner_voice",
+            transcript=transcript_text or None,
+            transcription_status=(
+                "completed"
+                if transcript_text
+                else (trn_status if trn_status in ("pending", "processing", "completed", "failed") else None)
+            ),
+        )
+        audio_msg = ChatMessage(
+            message_id=f"msg_{uuid4().hex[:12]}",
+            thread_id=audit.thread_id,
+            audit_id=audit.audit_id,
+            sender=MessageSender(role="installer", name="Reonic Engineer"),
+            text=(
+                f"Uploaded after-visit conversation recording ({audio_rec.original_filename or 'audio'})."
+                + (f"\n\nTranscript:\n{transcript_text}" if transcript_text else "")
+            ),
+            attachments=[audio_att],
+            delivery_status="read",
+            created_at=now,
+        )
+        store.add_message(audio_msg)
+        created_messages.append(audio_msg)
+
+    # 2. Classify and inspect all uploaded site visit photos in parallel
+    photos_by_point: dict[str, list[PhotoCheck]] = {p.point_id: [] for p in points}
+    photo_attachments: list[ChatAttachment] = []
+
+    if photo_items:
+        inspect_tasks = [
+            _classify_and_inspect_photo(
+                rec,
+                path,
+                points,
+                slots_by_point,
+                use_llm=use_llm,
+            )
+            for rec, path in photo_items
+        ]
+        classified = await asyncio.gather(*inspect_tasks)
+
+        for (rec, _path), (pid, photo_check) in zip(photo_items, classified):
+            photos_by_point.setdefault(pid, []).append(photo_check)
+            photo_attachments.append(
+                rec.to_chat_attachment(
+                    caption=rec.original_filename or rec.media_id,
+                    role="homeowner_photo",
+                )
+            )
+
+        # Store as homeowner_photo batch so all visit photos populate the Photo Gallery
+        photos_msg = ChatMessage(
+            message_id=f"msg_{uuid4().hex[:12]}",
+            thread_id=audit.thread_id,
+            audit_id=audit.audit_id,
+            sender=homeowner_sender,
+            text=f"Site visit photos uploaded ({len(photo_attachments)}).",
+            attachments=photo_attachments,
+            delivery_status="read",
+            created_at=utc_now(),
+        )
+        store.add_message(photos_msg)
+        created_messages.append(photos_msg)
+
+    # 3. Extract & judge every checklist point in parallel from transcript + matched photos
+    routed_text = _route_transcript_to_points(
+        transcript_text, [p.point_id for p in points]
+    )
+
+    async def _evaluate_point(pt: Point) -> tuple[str, PointCheck]:
+        pt_items = [items_by_id[iid] for iid in pt.item_ids if iid in items_by_id]
+        pt_photos = photos_by_point.get(pt.point_id, [])
+        pt_text = routed_text.get(pt.point_id, "")
+
+        if not pt_text and not pt_photos:
+            return (
+                pt.point_id,
+                PointCheck(
+                    point_id=pt.point_id,
+                    title=pt.title,
+                    verdict="needs_more",
+                    missing=[f"No evidence found in visit upload for {pt.title.lower()}"],
+                    items={},
+                    photo_checks=[],
+                    attempts=0,
+                ),
+            )
+
+        extraction = await extract_point_answers(
+            pt,
+            pt_items,
+            pt_text,
+            pt_photos,
+            turn_id=f"bulk_{pt.point_id}",
+            use_llm=use_llm,
+        )
+        judged = judge_point(
+            pt,
+            pt_items,
+            extraction,
+            pt_photos,
+            combined_text=pt_text,
+            turn_id=f"bulk_{pt.point_id}",
+        )
+        return pt.point_id, judged
+
+    evaluated_pairs = await asyncio.gather(*[_evaluate_point(pt) for pt in points])
+    all_points: dict[str, PointCheck] = dict(evaluated_pairs)
+
+    # 4. Run cross-checks, mirroring, derived photo quality, and risk flags
+    checked_points = run_cross_checks(all_points, property_metadata=audit.property_metadata)
+
+    flat_items = {}
+    all_photo_checks: list[PhotoCheck] = []
+    for pc in checked_points.values():
+        flat_items.update(pc.items)
+        all_photo_checks.extend(pc.photo_checks)
+
+    if "grid_technical_installer" in checked_points and all_photo_checks:
+        pq_item = derive_photo_quality_checkbox(all_photo_checks)
+        checked_points["grid_technical_installer"].items["grid_pv_photo_quality"] = pq_item
+        flat_items["grid_pv_photo_quality"] = pq_item
+
+    mirrored = mirror_filled_items(flat_items, items_by_id, mirror_map)
+    for pc in checked_points.values():
+        for iid in list(pc.items.keys()):
+            if iid in mirrored:
+                pc.items[iid] = mirrored[iid]
+
+    flags = evaluate_flags(
+        checked_points,
+        allow_live_tavily=allow_live_tavily,
+        property_metadata=audit.property_metadata,
+    )
+
+    completed_count = sum(1 for pc in checked_points.values() if pc.verdict == "complete")
+    total_count = len(checked_points)
+
+    summary_parts = [
+        f"Bulk after-visit upload processed for {audit.address}.",
+        f"Checklist: {completed_count}/{total_count} points verified.",
+    ]
+    if audio_item is not None:
+        summary_parts.append(
+            "Visit audio transcribed and extracted."
+            if transcript_text
+            else "Visit audio saved (no transcript extracted)."
+        )
+    if photo_items:
+        summary_parts.append(f"{len(photo_items)} visit photo(s) classified and analyzed.")
+    if flags:
+        summary_parts.append(f"{len(flags)} technical/safety flag(s) raised for review.")
+
+    summary_msg = ChatMessage(
+        message_id=f"msg_{uuid4().hex[:12]}",
+        thread_id=audit.thread_id,
+        audit_id=audit.audit_id,
+        sender=MessageSender(role="agent", name="Reonic Site Assistant"),
+        text=" ".join(summary_parts),
+        attachments=[],
+        delivery_status="read",
+        created_at=utc_now(),
+    )
+    store.add_message(summary_msg)
+    created_messages.append(summary_msg)
+
+    agent_state = AuditAgentState(
+        state="ready_for_review",
+        status_detail=f"Bulk after-visit upload processed ({completed_count}/{total_count} points, {len(photo_items)} photos).",
+        current_point_id=None,
+        current_point_title=None,
+        step_index=total_count,
+        total_steps=total_count,
+        attempts_on_current_point=0,
+        last_turn_at=utc_now(),
+    )
+
+    return BulkVisitResult(
+        outbound_messages=created_messages,
+        updated_points=checked_points,
+        flags=flags,
+        agent_state=agent_state,
+        transcript_text=transcript_text,
+        photos_processed=len(photo_items),
+    )

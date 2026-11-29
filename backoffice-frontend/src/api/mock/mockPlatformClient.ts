@@ -4,6 +4,7 @@
  */
 
 import type {
+  AttachmentRole,
   AuditDetail,
   AuditListQuery,
   AuditListResponse,
@@ -12,6 +13,7 @@ import type {
   ChatMessage,
   CreateAuditRequest,
   DecisionRequest,
+  MediaUploadResponse,
   NudgeRequest,
   OnlinePhonesResponse,
   PatchItemRequest,
@@ -19,6 +21,7 @@ import type {
   PlatformEventHandler,
   PlatformServerEvent,
   RequestMoreRequest,
+  SenderRole,
   SendInstallerMessageRequest,
   UpdateAuditRequest,
 } from '../contracts'
@@ -69,6 +72,25 @@ export class MockPlatformClient implements PlatformClient {
     filtered.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
 
     return { items: filtered, total: filtered.length, counts_by_status: counts }
+  }
+
+  async uploadMedia(
+    file: File,
+    _opts?: { role?: AttachmentRole; uploadedBy?: SenderRole }
+  ): Promise<MediaUploadResponse> {
+    const mediaId = `med_${Math.random().toString(36).slice(2, 10)}`
+    const url = URL.createObjectURL(file)
+    const isAudio = file.type.startsWith('audio/')
+    const isImage = file.type.startsWith('image/')
+    return {
+      media_id: mediaId,
+      kind: isAudio ? 'audio' : isImage ? 'image' : 'document',
+      mime_type: file.type || 'application/octet-stream',
+      url,
+      thumbnail_url: isImage ? url : null,
+      size_bytes: file.size,
+      sha256: `mock_${mediaId}`,
+    }
   }
 
   async createAudit(req: CreateAuditRequest): Promise<AuditDetail> {

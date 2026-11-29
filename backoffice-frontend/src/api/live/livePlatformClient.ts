@@ -5,6 +5,7 @@
 
 import { getStoredAuthToken, notifyUnauthorized } from '../authClient'
 import type {
+  AttachmentRole,
   AuditDetail,
   AuditListQuery,
   AuditListResponse,
@@ -12,6 +13,7 @@ import type {
   ChatMessage,
   CreateAuditRequest,
   DecisionRequest,
+  MediaUploadResponse,
   NudgeRequest,
   OnlinePhonesResponse,
   PatchItemRequest,
@@ -19,6 +21,7 @@ import type {
   PlatformEventHandler,
   PlatformServerEvent,
   RequestMoreRequest,
+  SenderRole,
   SendInstallerMessageRequest,
   UpdateAuditRequest,
 } from '../contracts'
@@ -77,6 +80,31 @@ export class LivePlatformClient implements PlatformClient {
       method: 'POST',
       body: JSON.stringify(req),
     })
+  }
+
+  async uploadMedia(
+    file: File,
+    opts?: { role?: AttachmentRole; uploadedBy?: SenderRole }
+  ): Promise<MediaUploadResponse> {
+    const token = getStoredAuthToken()
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    const form = new FormData()
+    form.append('file', file)
+    if (opts?.role) form.append('role', opts.role)
+    if (opts?.uploadedBy) form.append('uploaded_by', opts.uploadedBy)
+
+    const res = await fetch(`${this.apiBase}/api/v1/media/upload`, {
+      method: 'POST',
+      headers,
+      body: form,
+    })
+    if (res.status === 401) {
+      notifyUnauthorized()
+    }
+    if (!res.ok) {
+      throw new Error(`Upload failed (${res.status}): ${await res.text()}`)
+    }
+    return (await res.json()) as MediaUploadResponse
   }
 
   async listOnlinePhones(): Promise<OnlinePhonesResponse> {

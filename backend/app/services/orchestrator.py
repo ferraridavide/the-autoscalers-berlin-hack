@@ -34,6 +34,7 @@ from app.models import (
     normalize_phone_number,
     utc_now,
 )
+from app.services.bulk_visit import process_bulk_after_visit
 from app.services.property_intel import (
     PropertyEnrichmentResult,
     PropertyIntelProvider,
@@ -355,46 +356,116 @@ class AgentOrchestrator:
                     )
 
             outbound_messages: list[ChatMessage] = []
-            try:
-                result = await self._agent.start_session(audit)
-                result = await self._enrich_outbound_with_voice(audit, result)
-                audit, outbound_messages = self._apply_agent_result(
-                    audit,
-                    result,
-                    default_status=None,
-                )
-            except Exception as exc:  # pragma: no cover - defensive agent isolation
-                logger.exception("Agent start_session failed for %s", audit.audit_id)
-                err_agent = audit.session.agent.model_copy(
-                    update={
-                        "state": "error",
-                        "status_detail": "Failed to start agent session.",
-                        "last_error": str(exc),
-                    }
-                )
-                audit = self._store.save_installation_state(
-                    audit_id=audit.audit_id,
-                    agent_state=err_agent,
-                    online_phones=self._hub.online_phones(),
-                )
+            if req.mode == "bulk_upload":
+                try:
+                    attach_ids: list[str] = []
+                    audio_item = None
+                    if req.bulk_audio_media_id:
+                        rec = self._store.get_media_record(req.bulk_audio_media_id)
+                        if rec is not None and self._object_store.exists(rec.storage_key):
+                            audio_item = (rec, self._object_store.resolve_path(rec.storage_key))
+                            attach_ids.append(rec.media_id)
 
-        installer_company = self._store.get_installer_name(audit.audit_id)
-        thread = to_thread_summary(audit, installer_company=installer_company)
-        await self._hub.send_to_phone(
-            audit.homeowner_phone,
-            "notification.incoming_audit",
-            WsIncomingAuditNotificationPayload(
-                thread=thread,
-                title="New Site Check Request",
-                body=f"{thread.installer_company} started a site check for {audit.address}.",
-            ),
-        )
-        for msg in outbound_messages:
+                    photo_items = []
+                    for pid_media in req.bulk_photo_media_ids:
+                        rec = self._store.get_media_record(pid_media)
+                        if rec is not None and self._object_store.exists(rec.storage_key):
+                            photo_items.append(
+                                (rec, self._object_store.resolve_path(rec.storage_key))
+                            )
+                            attach_ids.append(rec.media_id)
+
+                    if attach_ids:
+                        self._store.attach_media_to_installation(
+                            attach_ids, audit.audit_id, audit.thread_id
+                        )
+
+                    bulk_use_llm = bool(getattr(self._agent, "use_llm", False))
+                    allow_tavily = bool(getattr(self._agent, "allow_live_tavily", False))
+                    bulk_res = await process_bulk_after_visit(
+                        audit=audit,
+                        audio_item=audio_item,
+                        photo_items=photo_items,
+                        voice_processor=self._voice_processor,
+                        store=self._store,
+                        use_llm=bulk_use_llm,
+                        allow_live_tavily=allow_tavily,
+                    )
+
+                    next_checklist = audit.checklist.model_copy(deep=True)
+                    for pid, pcheck in bulk_res.updated_points.items():
+                        next_checklist.points[pid] = pcheck
+                        if pid not in next_checklist.ordered_point_ids:
+                            next_checklist.ordered_point_ids.append(pid)
+                    next_checklist.total_points = len(next_checklist.points)
+                    next_checklist.completed_points = sum(
+                        1 for p in next_checklist.points.values() if p.verdict == "complete"
+                    )
+
+                    audit = self._store.save_installation_state(
+                        audit_id=audit.audit_id,
+                        status="submitted",
+                        checklist=next_checklist,
+                        agent_state=bulk_res.agent_state,
+                        flags=bulk_res.flags,
+                        online_phones=self._hub.online_phones(),
+                    )
+                except Exception as exc:
+                    logger.exception("Bulk after-visit upload processing failed for %s", audit.audit_id)
+                    err_agent = audit.session.agent.model_copy(
+                        update={
+                            "state": "error",
+                            "status_detail": "Failed to process bulk after-visit upload.",
+                            "last_error": str(exc),
+                        }
+                    )
+                    audit = self._store.save_installation_state(
+                        audit_id=audit.audit_id,
+                        agent_state=err_agent,
+                        online_phones=self._hub.online_phones(),
+                    )
+            else:
+                try:
+                    result = await self._agent.start_session(audit)
+                    result = await self._enrich_outbound_with_voice(audit, result)
+                    audit, outbound_messages = self._apply_agent_result(
+                        audit,
+                        result,
+                        default_status=None,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive agent isolation
+                    logger.exception("Agent start_session failed for %s", audit.audit_id)
+                    err_agent = audit.session.agent.model_copy(
+                        update={
+                            "state": "error",
+                            "status_detail": "Failed to start agent session.",
+                            "last_error": str(exc),
+                        }
+                    )
+                    audit = self._store.save_installation_state(
+                        audit_id=audit.audit_id,
+                        agent_state=err_agent,
+                        online_phones=self._hub.online_phones(),
+                    )
+
+        if req.mode != "bulk_upload":
+            installer_company = self._store.get_installer_name(audit.audit_id)
+            thread = to_thread_summary(audit, installer_company=installer_company)
             await self._hub.send_to_phone(
                 audit.homeowner_phone,
-                "message.received",
-                WsMessageReceivedPayload(message=msg),
+                "notification.incoming_audit",
+                WsIncomingAuditNotificationPayload(
+                    thread=thread,
+                    title="New Site Check Request",
+                    body=f"{thread.installer_company} started a site check for {audit.address}.",
+                ),
             )
+            for msg in outbound_messages:
+                await self._hub.send_to_phone(
+                    audit.homeowner_phone,
+                    "message.received",
+                    WsMessageReceivedPayload(message=msg),
+                )
 
         await self._hub.broadcast_platform(
             "audit.created",

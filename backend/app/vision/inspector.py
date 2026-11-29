@@ -6,6 +6,7 @@ import asyncio
 import json
 import mimetypes
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,12 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from app.models import ChecklistPart, Observation, PhotoCheck, PhotoQuality, Point
+from app.telemetry import (
+    get_tracer,
+    record_llm_metrics,
+    record_span_exception,
+    record_vision_metrics,
+)
 from app.vision.quality import (
     SPOKEN_REASON_MAP,
     check_photo_quality,
@@ -141,30 +148,64 @@ def _call_gemini_vision_sync(
     from google import genai
     from google.genai import types
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured")
+    tracer = get_tracer("app.vision.inspector")
+    t0 = time.perf_counter()
+    with tracer.start_as_current_span("llm.gemini_vision") as span:
+        span.set_attribute("gen_ai.system", "gemini")
+        span.set_attribute("gen_ai.request.model", model_name)
+        span.set_attribute("vision.file", image_path.name)
+        try:
+            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("GEMINI_API_KEY is not configured")
 
-    client = genai.Client(api_key=api_key)
-    mime_type, _ = mimetypes.guess_type(str(image_path))
-    mime_type = mime_type or "image/jpeg"
-    img_bytes = image_path.read_bytes()
+            client = genai.Client(api_key=api_key)
+            mime_type, _ = mimetypes.guess_type(str(image_path))
+            mime_type = mime_type or "image/jpeg"
+            img_bytes = image_path.read_bytes()
+            span.set_attribute("vision.bytes", len(img_bytes))
+            span.set_attribute("vision.mime_type", mime_type)
 
-    resp = client.models.generate_content(
-        model=model_name,
-        contents=[
-            types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=_VisionInspectionOut,
-            temperature=0.1,
-        ),
-    )
-    if not resp.text:
-        raise RuntimeError("Empty Gemini vision response")
-    return _VisionInspectionOut.model_validate_json(resp.text)
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=img_bytes, mime_type=mime_type),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=_VisionInspectionOut,
+                    temperature=0.1,
+                ),
+            )
+            usage = getattr(resp, "usage_metadata", None)
+            if usage is not None:
+                in_tokens = getattr(usage, "prompt_token_count", None)
+                out_tokens = getattr(usage, "candidates_token_count", None)
+                if in_tokens is not None:
+                    span.set_attribute("gen_ai.usage.input_tokens", int(in_tokens))
+                if out_tokens is not None:
+                    span.set_attribute("gen_ai.usage.output_tokens", int(out_tokens))
+
+            if not resp.text:
+                raise RuntimeError("Empty Gemini vision response")
+            out = _VisionInspectionOut.model_validate_json(resp.text)
+            record_llm_metrics(
+                model=model_name,
+                operation="gemini_vision",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                status="ok",
+            )
+            return out
+        except Exception as exc:
+            record_span_exception(span, exc)
+            record_llm_metrics(
+                model=model_name,
+                operation="gemini_vision",
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                status="error",
+            )
+            raise
 
 
 def _merge_quality_and_vision(
@@ -231,72 +272,107 @@ async def inspect_photo(
 ) -> PhotoCheck:
     """Inspect a single homeowner photo: fast code quality check + cached Gemini Vision."""
     filename = display_name or image_path.name
-    code_quality, sha = await asyncio.to_thread(check_photo_quality, image_path)
+    tracer = get_tracer("app.vision.inspector")
+    t0 = time.perf_counter()
+    with tracer.start_as_current_span("vision.inspect_photo") as span:
+        span.set_attribute("point.id", point.point_id)
+        span.set_attribute("vision.file", filename)
+        span.set_attribute("vision.use_llm", use_llm)
+        span.set_attribute("vision.use_cache", use_cache)
 
-    # Instant code short-circuit for pitch-black / tiny / severely blurred images (< 50 ms)
-    if is_severely_unreadable(code_quality):
-        reason = (
-            code_quality.spoken_reasons[0]
-            if code_quality.spoken_reasons
-            else "The photo is unreadable — please take another photo with better lighting."
-        )
-        default_slot = candidate_slots[0].id if candidate_slots else None
-        return PhotoCheck(
-            file=filename,
-            sha=sha,
-            slot_part_id=default_slot,
-            slot_confidence=0.25,
-            on_target=False,
-            what_is_wrong=reason,
-            quality=code_quality,
-            clear=False,
-            observations=[],
-        )
+        code_quality, sha = await asyncio.to_thread(check_photo_quality, image_path)
+        span.set_attribute("vision.code_issues", ",".join(code_quality.issues))
 
-    if use_cache:
-        cached = _load_cached(sha, point.point_id, filename)
-        if cached is not None:
-            return cached
+        def _finish(result: PhotoCheck, *, cached: bool, short_circuit: bool = False) -> PhotoCheck:
+            span.set_attribute("vision.cached", cached)
+            span.set_attribute("vision.code_short_circuit", short_circuit)
+            span.set_attribute("vision.clear", result.clear)
+            span.set_attribute("vision.on_target", result.on_target)
+            span.set_attribute("vision.observations_count", len(result.observations))
+            record_vision_metrics(
+                point_id=point.point_id,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                cached=cached,
+                clear=result.clear,
+                on_target=result.on_target,
+            )
+            return result
 
-    if not use_llm or not os.environ.get("GEMINI_API_KEY", "").strip():
-        default_slot = candidate_slots[0].id if candidate_slots else None
-        is_clear = len(code_quality.issues) == 0
-        return PhotoCheck(
-            file=filename,
-            sha=sha,
-            slot_part_id=default_slot,
-            slot_confidence=0.8 if is_clear else 0.35,
-            on_target=is_clear,
-            what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
-            quality=code_quality,
-            clear=is_clear,
-            observations=[],
-        )
+        # Instant code short-circuit for pitch-black / tiny / severely blurred images (< 50 ms)
+        if is_severely_unreadable(code_quality):
+            reason = (
+                code_quality.spoken_reasons[0]
+                if code_quality.spoken_reasons
+                else "The photo is unreadable — please take another photo with better lighting."
+            )
+            default_slot = candidate_slots[0].id if candidate_slots else None
+            return _finish(
+                PhotoCheck(
+                    file=filename,
+                    sha=sha,
+                    slot_part_id=default_slot,
+                    slot_confidence=0.25,
+                    on_target=False,
+                    what_is_wrong=reason,
+                    quality=code_quality,
+                    clear=False,
+                    observations=[],
+                ),
+                cached=False,
+                short_circuit=True,
+            )
 
-    prompt = _build_vision_prompt(point, candidate_slots or [], code_quality)
-    try:
-        vision_out = await asyncio.to_thread(
-            _call_gemini_vision_sync, image_path, prompt, model_name
-        )
-        result = _merge_quality_and_vision(filename, sha, code_quality, vision_out)
         if use_cache:
-            _save_cached(sha, point.point_id, result)
-        return result
-    except Exception:
-        # Graceful degradation: return code-quality verdict rather than failing the turn
-        default_slot = candidate_slots[0].id if candidate_slots else None
-        is_clear = len(code_quality.issues) == 0
-        return PhotoCheck(
-            file=filename,
-            sha=sha,
-            slot_part_id=default_slot,
-            slot_confidence=0.6 if is_clear else 0.3,
-            on_target=is_clear,
-            what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
-            quality=code_quality,
-            clear=is_clear,
-            observations=[],
-        )
+            cached_res = _load_cached(sha, point.point_id, filename)
+            if cached_res is not None:
+                return _finish(cached_res, cached=True)
+
+        if not use_llm or not os.environ.get("GEMINI_API_KEY", "").strip():
+            default_slot = candidate_slots[0].id if candidate_slots else None
+            is_clear = len(code_quality.issues) == 0
+            return _finish(
+                PhotoCheck(
+                    file=filename,
+                    sha=sha,
+                    slot_part_id=default_slot,
+                    slot_confidence=0.8 if is_clear else 0.35,
+                    on_target=is_clear,
+                    what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
+                    quality=code_quality,
+                    clear=is_clear,
+                    observations=[],
+                ),
+                cached=False,
+            )
+
+        prompt = _build_vision_prompt(point, candidate_slots or [], code_quality)
+        try:
+            vision_out = await asyncio.to_thread(
+                _call_gemini_vision_sync, image_path, prompt, model_name
+            )
+            result = _merge_quality_and_vision(filename, sha, code_quality, vision_out)
+            if use_cache:
+                _save_cached(sha, point.point_id, result)
+            return _finish(result, cached=False)
+        except Exception as exc:
+            record_span_exception(span, exc)
+            # Graceful degradation: return code-quality verdict rather than failing the turn
+            default_slot = candidate_slots[0].id if candidate_slots else None
+            is_clear = len(code_quality.issues) == 0
+            return _finish(
+                PhotoCheck(
+                    file=filename,
+                    sha=sha,
+                    slot_part_id=default_slot,
+                    slot_confidence=0.6 if is_clear else 0.3,
+                    on_target=is_clear,
+                    what_is_wrong=code_quality.spoken_reasons[0] if not is_clear else None,
+                    quality=code_quality,
+                    clear=is_clear,
+                    observations=[],
+                ),
+                cached=False,
+            )
 
 
 async def inspect_photos_parallel(

@@ -1,4 +1,4 @@
-"""Friendly, concise reply builder for homeowner and consultant modes."""
+"""Friendly, concise reply builder for homeowner site checks."""
 
 from __future__ import annotations
 
@@ -6,8 +6,7 @@ from app.models import CheckMode, Point, PointCheck
 
 
 def script_for_point(point: Point, mode: CheckMode = "homeowner") -> str:
-    if mode == "consultant" and point.consultant_script:
-        return point.consultant_script
+    del mode
     return point.script
 
 
@@ -20,11 +19,7 @@ def build_greeting(
     initial_note: str | None = None,
 ) -> str:
     who = homeowner_name or "there"
-    intro = (
-        f"Hi {who}! I'm your Reonic site check assistant for {address}."
-        if mode == "homeowner"
-        else f"Site check started (consultant mode) for {address}."
-    )
+    intro = f"Hi {who}! I'm your Reonic site check assistant for {address}."
     note_part = f" Note from your installer: {initial_note}" if initial_note else ""
     return f"{intro}{note_part}\n\n{script_for_point(first_point, mode)}"
 

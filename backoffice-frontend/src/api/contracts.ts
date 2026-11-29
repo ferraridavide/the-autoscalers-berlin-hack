@@ -473,6 +473,8 @@ export interface CreateAuditRequest {
   mode?: CheckMode
   installer_name?: string | null
   initial_note?: string | null
+  bulk_audio_media_id?: string | null
+  bulk_photo_media_ids?: string[]
 }
 
 export interface UpdateAuditRequest {
@@ -562,6 +564,10 @@ export interface PlatformClient {
   readonly mode: ApiMode
   listAudits(query?: AuditListQuery): Promise<AuditListResponse>
   createAudit(req: CreateAuditRequest): Promise<AuditDetail>
+  uploadMedia(
+    file: File,
+    opts?: { role?: AttachmentRole; uploadedBy?: SenderRole }
+  ): Promise<MediaUploadResponse>
   listOnlinePhones(): Promise<OnlinePhonesResponse>
   getAudit(auditId: string): Promise<AuditDetail>
   getAuditState(auditId: string): Promise<AuditSessionState>

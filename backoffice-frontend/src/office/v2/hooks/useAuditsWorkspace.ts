@@ -7,15 +7,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPlatformClient, normalizePhoneNumber } from '../../../api'
 import type {
   ApiMode,
+  AttachmentRole,
   AuditDetail,
   AuditSummary,
   ChatMessage,
   CreateAuditRequest,
   DecisionRequest,
   FlagsSummary,
+  MediaUploadResponse,
   OnlinePhone,
   PatchItemRequest,
   PlatformServerEvent,
+  SenderRole,
 } from '../../../api/contracts'
 import type {
   DashboardMetrics,
@@ -92,6 +95,10 @@ export interface UseAuditsWorkspaceResult {
 
   // Mutations
   createAudit: (req: CreateAuditRequest) => Promise<AuditDetail>
+  uploadMedia: (
+    file: File,
+    opts?: { role?: AttachmentRole; uploadedBy?: SenderRole }
+  ) => Promise<MediaUploadResponse>
   toggleAgentPause: (auditId: string, paused: boolean) => Promise<AuditDetail>
   updateInstallerNote: (
     auditId: string,
@@ -722,6 +729,16 @@ export function useAuditsWorkspace(
     }
   }, [])
 
+  const uploadMedia = useCallback(
+    async (
+      file: File,
+      opts?: { role?: AttachmentRole; uploadedBy?: SenderRole }
+    ): Promise<MediaUploadResponse> => {
+      return client.uploadMedia(file, opts)
+    },
+    [client]
+  )
+
   const createAudit = useCallback(
     async (req: CreateAuditRequest): Promise<AuditDetail> => {
       return runAction(async () => {
@@ -733,7 +750,10 @@ export function useAuditsWorkspace(
           applyUpdatedDetail(created)
           pushToast({
             tone: 'success',
-            title: 'Site audit created',
+            title:
+              req.mode === 'bulk_upload'
+                ? 'After-visit upload processed'
+                : 'Site audit created',
             detail: created.address,
           })
           void refreshAudits({ silent: true })
@@ -1071,6 +1091,7 @@ export function useAuditsWorkspace(
     refreshSelectedAudit,
 
     createAudit,
+    uploadMedia,
     toggleAgentPause,
     updateInstallerNote,
     patchItem,

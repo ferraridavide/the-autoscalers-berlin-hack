@@ -1226,7 +1226,11 @@ class SQLiteStore:
             address=row["address"],
             homeowner_name=row["homeowner_name"],
             homeowner_phone=row["homeowner_phone"],
-            mode=row["mode"],
+            mode=(
+                row["mode"]
+                if row["mode"] in ("homeowner", "bulk_upload")
+                else "bulk_upload"
+            ),
             status=status,
             installer_note=row["installer_note"],
             requested_point_ids=requested_point_ids,
